@@ -19,7 +19,6 @@ import (
 
 func TestIndependentJawCLIWithSimulator(t *testing.T) {
 	t.Setenv("CNCDECK_API_TOKEN", "")
-	t.Setenv("CARVERA_API_TOKEN", "")
 	sim, err := simulator.Start(simulator.Faults{})
 	if err != nil {
 		t.Fatal(err)

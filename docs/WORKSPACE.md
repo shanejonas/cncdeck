@@ -40,9 +40,8 @@ Use `--listen 127.0.0.1:8081` if the preview should be local-only.
 
 This command has no `--target` or hardware profile. It starts its own simulator.
 Do not restart the hardware daemon just to inspect a workspace preview.
-If an existing preview uses `.carvera/workspace-preview/state.db`, continue to
-pass that exact path; its saved setup and model cache remain valid. See the
-[rename compatibility notes](../README.md#existing-installations).
+To reopen a saved preview, pass its database path with `--db`. The model cache
+defaults to a directory beside that database.
 
 The initial setup contains an SMW Carvera Air M6 plate, one Gen3 Hobby Mod Vise,
 and **example** 120 × 80 × 20 mm stock. Edit dimensions, bottom-center position,

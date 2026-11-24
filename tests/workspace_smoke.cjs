@@ -1,5 +1,5 @@
 // Real browser checks against an owned simulator. No hardware URL is accepted.
-const {chromium}=require(process.env.CNCDECK_PLAYWRIGHT_MODULE||process.env.CARVERA_PLAYWRIGHT_MODULE||'playwright');
+const {chromium}=require(process.env.CNCDECK_PLAYWRIGHT_MODULE||'playwright');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {spawn}=require('node:child_process');
 const assert=require('node:assert/strict');
@@ -7,12 +7,12 @@ const assert=require('node:assert/strict');
 async function main(){
   const root=path.resolve(__dirname,'..'),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cncdeck-workspace-test-'));
   const env={...process.env,CNCDECK_API_TOKEN:'workspace-browser-test'};
-  delete env.CARVERA_API_TOKEN;delete env.CNCDECK_DATA_DIR;
+  delete env.CNCDECK_DATA_DIR;
   const proc=spawn(path.join(root,'bin/cncdeck'),['serve','--require-api-token','--listen','127.0.0.1:0','--db',path.join(dir,'state.db')],{cwd:dir,env,stdio:['ignore','ignore','pipe']});
   let browser;
   try{
     const base=await new Promise((resolve,reject)=>{let text='';const timer=setTimeout(()=>reject(Error('Daemon startup timed out')),15000);proc.stderr.on('data',b=>{text+=b;const m=text.match(/http:\/\/127\.0\.0\.1:\d+/);if(m){clearTimeout(timer);resolve(m[0])}});proc.on('error',reject)});
-    const executablePath=process.env.CNCDECK_TEST_BROWSER||process.env.CARVERA_TEST_BROWSER;
+    const executablePath=process.env.CNCDECK_TEST_BROWSER;
     browser=await chromium.launch(executablePath?{executablePath}:{});
     const page=await browser.newPage({viewport:{width:1600,height:1100}}),errors=[],requests=[];
     page.on('pageerror',e=>errors.push(String(e)));page.on('console',m=>{if(m.type()==='error')errors.push(m.text())});page.on('request',r=>requests.push({method:r.method(),url:r.url()}));

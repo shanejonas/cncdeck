@@ -22,7 +22,6 @@ def daemon(token=""):
     with tempfile.TemporaryDirectory(prefix="cncdeck-browser-") as directory:
         env = dict(os.environ)
         env.pop("CNCDECK_API_TOKEN", None)
-        env.pop("CARVERA_API_TOKEN", None)
         env.pop("CNCDECK_DATA_DIR", None)
         if token:
             env["CNCDECK_API_TOKEN"] = token
@@ -54,7 +53,7 @@ def main():
     artifacts.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as pw:
         options = {}
-        executable = os.environ.get("CNCDECK_TEST_BROWSER") or os.environ.get("CARVERA_TEST_BROWSER")
+        executable = os.environ.get("CNCDECK_TEST_BROWSER")
         if executable:
             options["executable_path"] = executable
         browser = pw.chromium.launch(**options)

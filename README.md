@@ -13,36 +13,17 @@ The project name is **CNCdeck**; its command and Go module are `cncdeck`.
 The project domain is `cncdeck.com`. The application runs locally and does not
 depend on that domain.
 
-## Existing installations
+## Local data
 
-The rename preserves settings, profiles, workspace revisions, CAD caches, firmware
-artifacts and operation history. No data directory or database schema is renamed.
+CNCdeck stores its SQLite database, configuration backups, and firmware cache
+under `.cncdeck/` by default. Set `CNCDECK_DATA_DIR` to use another directory.
+The `--db`, `--config-directory`, and `--firmware-directory` flags override
+individual paths. The model cache defaults to a directory beside the selected
+database. Use `--model-directory` to select another cache.
 
-- New installations default to `.cncdeck/`. When `.carvera` already exists in the
-  working directory, CNCdeck continues to use it, even if `.cncdeck` also exists.
-  `CNCDECK_DATA_DIR` overrides that choice; explicit `--db`, `--config-directory`
-  and `--firmware-directory` flags override their respective defaults. The model
-  cache remains beside the selected database unless `--model-directory` is set.
-- Use `CNCDECK_API_TOKEN` for new configurations. `CARVERA_API_TOKEN` remains
-  supported. A nonempty new variable takes precedence; an empty new variable
-  does not disable a token supplied through the old name when `--require-api-token`
-  is enabled.
-- Existing JSON files and their recorded paths remain valid. Keep using explicit
-  paths such as `.carvera/air.json` for existing profiles. The examples below use
-  `.cncdeck` for new installations. Do not move a live database or its associated
-  files. A later directory relocation must preserve old path references, such as
-  with a compatibility symlink, because saved backup records contain file paths.
-- `make build` creates `bin/cncdeck` and a `bin/carvera` compatibility symlink.
-  `go run ./cmd/carvera` also remains an alias for existing scripts. New examples
-  and output use `cncdeck`.
-- The per-machine lock keeps its original `carvera-headless/locks` cache location
-  so old and new daemons cannot both take the same connection. Existing databases
-  retain their locks. No running hardware daemon needs to be restarted for this rename.
-- Browser requests now use `X-CNCdeck-Client`; the server still accepts
-  `X-Carvera-Client` with the same origin, host and token checks.
-
-The machine-specific controller remains in `cncdeck/carvera`; machine model names,
-firmware repositories and vendor model URLs retain their actual names.
+To reuse an existing data directory, set `CNCDECK_DATA_DIR` to that directory
+and pass the saved machine profile with `--profile`. Keep saved configuration
+backups at their recorded paths.
 
 ## Build and try it
 
@@ -108,13 +89,11 @@ export CNCDECK_API_TOKEN='your-private-token'
 cncdeck serve --require-api-token
 ```
 
-Set the same variable for CLI clients and enter it at the web login. Setting the
-variable alone no longer enables authentication; existing launches that require
-a token must add `--require-api-token`. The legacy `CARVERA_API_TOKEN` still works
-with this flag; a nonempty `CNCDECK_API_TOKEN` takes precedence.
-Client URLs still default to `http://127.0.0.1:8080`.
-New-installation state defaults to `.cncdeck/state.db`
-(existing `.carvera` data is reused as described above).
+Set the same variable for CLI clients and enter it at the web login. Both the
+flag and the variable are required to enable authentication. Client URLs
+default to `http://127.0.0.1:8080`.
+
+The state database defaults to `.cncdeck/state.db`.
 Use `--db` to select a separate store. The simulator's files are ephemeral; its
 SQLite records survive, but previously prepared files must be prepared again
 after restarting the simulator. Incomplete operations become `unknown` on

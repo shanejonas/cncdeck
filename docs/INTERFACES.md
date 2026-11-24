@@ -55,12 +55,9 @@ cncdeck serve --require-api-token
 
 Add the flag to your existing `serve` command when using a saved profile or other
 options. Enter the token at the web login and set the same variable for CLI clients.
-The flag fails at startup if neither token variable is set. Setting a token variable
-alone no longer enables authentication; add the flag to existing authenticated
-launch commands. `--require-api-token=false` explicitly leaves authentication off.
-The legacy `CARVERA_API_TOKEN` variable is still accepted; a nonempty new variable wins.
-The token is kept in memory,
-not a URL, cookie, or browser storage; reloading requires login again. Static
+The daemon requires a nonempty `CNCDECK_API_TOKEN` when `--require-api-token`
+is set. Use `--require-api-token=false` to explicitly leave authentication off.
+The browser keeps the token in memory and prompts for it again on reload. Static
 assets contain no token or machine data. Browser API requests must originate
 from this interface's own origin; cross-origin access is rejected. Loopback
 listeners accept only localhost/loopback Host names at the listening port.
@@ -136,14 +133,8 @@ The default UI uses the approved orange-on-black palette in
 fixture materials use matching neutral colors in `workspace-scene.js`; stock
 material and axis colors retain their meanings. No browser override is needed.
 
-`node tests/rename_smoke.cjs` checks existing data, profiles, backups, CAD cache,
-history, old/new command aliases, token precedence and data-path selection using
-temporary simulator daemons. It accepts no hardware URL. `make build` creates
-both command names needed by that check. The browser tests also accept the former
-`CARVERA_TEST_BROWSER` name; the workspace test accepts `CARVERA_PLAYWRIGHT_MODULE`.
-
 `tests/auth_smoke.cjs` verifies the all-interface no-token default, explicit
 `--require-api-token` and `--require-api-token=false`, missing-token startup errors,
-current/legacy variables, API/CLI access, browser login and same-origin checks.
+API/CLI access, browser login and same-origin checks.
 It starts isolated simulators; run with `CNCDECK_PLAYWRIGHT_MODULE` pointing to
 your Playwright module and `CNCDECK_TEST_BROWSER` pointing to Chromium.

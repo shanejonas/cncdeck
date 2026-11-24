@@ -6,7 +6,7 @@ const assert=require('node:assert/strict'), {spawn}=require('node:child_process'
 async function main(){
   const root=path.resolve(__dirname,'..'), dir=fs.mkdtempSync(path.join(os.tmpdir(),'cncdeck-orientation-'));
   const env={...process.env};
-  for(const key of ['CNCDECK_API_TOKEN','CARVERA_API_TOKEN','CNCDECK_DATA_DIR'])delete env[key];
+  for(const key of ['CNCDECK_API_TOKEN','CNCDECK_DATA_DIR'])delete env[key];
   const proc=spawn(path.join(root,'bin/cncdeck'),['serve','--listen','127.0.0.1:0','--db',path.join(dir,'state.db')],{cwd:dir,env,stdio:['ignore','ignore','pipe']});
   let browser;
   try{

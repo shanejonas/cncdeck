@@ -2,7 +2,7 @@
 const {chromium}=require(process.env.CNCDECK_PLAYWRIGHT_MODULE||'playwright');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),assert=require('node:assert/strict'),{spawn}=require('node:child_process');
 async function main(){
- const root=path.resolve(__dirname,'..'),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cncdeck-wizard-test-')),token='wizard-browser-test',env={...process.env,CNCDECK_API_TOKEN:token};delete env.CARVERA_API_TOKEN;delete env.CNCDECK_DATA_DIR;
+ const root=path.resolve(__dirname,'..'),dir=fs.mkdtempSync(path.join(os.tmpdir(),'cncdeck-wizard-test-')),token='wizard-browser-test',env={...process.env,CNCDECK_API_TOKEN:token};delete env.CNCDECK_DATA_DIR;
  const proc=spawn(path.join(root,'bin/cncdeck'),['serve','--require-api-token','--listen','127.0.0.1:0','--db',path.join(dir,'state.db')],{cwd:dir,env,stdio:['ignore','ignore','pipe']});let browser;
  try{
   const base=await new Promise((resolve,reject)=>{let text='';const timer=setTimeout(()=>reject(Error('Simulator startup timed out')),15000);proc.stderr.on('data',b=>{text+=b;const m=text.match(/http:\/\/127\.0\.0\.1:\d+/);if(m){clearTimeout(timer);resolve(m[0])}});proc.on('error',reject)});

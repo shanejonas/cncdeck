@@ -102,9 +102,7 @@ func (s Server) authorizeHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	if !public && (origin != "" || site != "") {
-		// Accept the former application header for already-open browser clients.
-		// It does not relax origin, host, authentication or machine access checks.
-		if s.DisableWeb || site == "cross-site" || site == "same-site" || site == "none" || (r.Header.Get("X-CNCdeck-Client") != "web" && r.Header.Get("X-Carvera-Client") != "web") {
+		if s.DisableWeb || site == "cross-site" || site == "same-site" || site == "none" || r.Header.Get("X-CNCdeck-Client") != "web" {
 			return deny("use the same-origin CNCdeck web interface", http.StatusForbidden)
 		}
 	}

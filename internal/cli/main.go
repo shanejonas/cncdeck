@@ -101,7 +101,7 @@ func (a *cli) serve(args []string) error {
 	firmwareUpdates := flags.Bool("firmware-updates", false, "enable firmware installation and reset; startup may move axes")
 	firmwareDirectory := flags.String("firmware-directory", appconfig.DataPath("firmware"), "firmware cache and private configuration backup directory")
 	disableWeb := flags.Bool("disable-web-ui", false, "serve only the HTTP API")
-	requireToken := flags.Bool("require-api-token", false, "require CNCDECK_API_TOKEN for API and web access (legacy CARVERA_API_TOKEN also accepted)")
+	requireToken := flags.Bool("require-api-token", false, "require CNCDECK_API_TOKEN for API and web access")
 	listen := flags.String("listen", "0.0.0.0:8080", "HTTP listen address (all interfaces by default)")
 	db := flags.String("db", appconfig.DataPath("state.db"), "SQLite state file")
 	directory := flags.String("directory", "/sd/headless-tests", "dedicated storage directory")
@@ -141,7 +141,7 @@ func (a *cli) serve(args []string) error {
 	if *requireToken {
 		token = appconfig.APIToken()
 		if token == "" {
-			return errors.New("--require-api-token requires CNCDECK_API_TOKEN (CARVERA_API_TOKEN is also accepted)")
+			return errors.New("--require-api-token requires CNCDECK_API_TOKEN")
 		}
 	}
 	host, _, err := net.SplitHostPort(*listen)

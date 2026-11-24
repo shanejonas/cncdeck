@@ -96,25 +96,13 @@ func TestWebCanBeDisabled(t *testing.T) {
 	}
 }
 
-func TestLegacyAndCurrentBrowserHeadersKeepAccessChecks(t *testing.T) {
-	for _, header := range []string{"X-CNCdeck-Client", "X-Carvera-Client"} {
-		for _, test := range []struct {
-			origin, token string
-			allowed       bool
-		}{
-			{"http://localhost:8080", "Bearer rename-test", true},
-			{"https://elsewhere.example", "Bearer rename-test", false},
-			{"http://localhost:8080", "", false},
-		} {
-			r := httptest.NewRequest("GET", "http://localhost:8080/status", nil)
-			r.Header.Set(header, "web")
-			r.Header.Set("Origin", test.origin)
-			r.Header.Set("Sec-Fetch-Site", "same-origin")
-			r.Header.Set("Authorization", test.token)
-			w := httptest.NewRecorder()
-			if got := (Server{Token: "rename-test", AllowedHosts: []string{"localhost:8080"}}).authorizeHTTP(w, r); got != test.allowed {
-				t.Fatalf("%s origin %s: allowed %v", header, test.origin, got)
-			}
-		}
+func TestBrowserRejectsFormerClientHeader(t *testing.T) {
+	r := httptest.NewRequest("GET", "http://localhost:8080/status", nil)
+	r.Header.Set("Origin", "http://localhost:8080")
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	r.Header.Set("X-Carvera-Client", "web")
+	w := httptest.NewRecorder()
+	if allowed := (Server{}).authorizeHTTP(w, r); allowed || w.Code != 403 {
+		t.Fatalf("former client header: allowed=%v, status=%d", allowed, w.Code)
 	}
 }

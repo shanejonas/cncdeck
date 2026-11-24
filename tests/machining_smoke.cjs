@@ -174,7 +174,7 @@ const {chromium} = require(process.env.CNCDECK_PLAYWRIGHT_MODULE || 'playwright'
     await button('Home').click();
     await confirm();
     await page.waitForFunction(()=>Array.from(document.querySelectorAll('.axis-value')).every(axis=>axis.textContent==='0.000'));
-    await button('Calibrate cutter').waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-action="calibrate-machine-tool"]')?.disabled === false);
     const staleCalibration=await page.request.post(base+'/machining/tools/calibrate',{data:{tool:12,confirmed:true}});
     assert.equal(staleCalibration.status(),400);
     assert.match((await staleCalibration.json()).error,/active tool changed/);

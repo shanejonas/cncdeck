@@ -2,7 +2,6 @@
 
 build:
 	CGO_ENABLED=0 go build -o bin/cncdeck ./cmd/cncdeck
-	ln -sfn cncdeck bin/carvera
 
 test:
 	go test -race ./...

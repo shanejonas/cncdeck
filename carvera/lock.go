@@ -19,8 +19,8 @@ func lockTarget(target string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Keep the original namespace so CNCdeck and an older running daemon
-	// cannot both acquire the same physical machine. Do not rename these locks.
+	// Use the same cache path across builds so a running daemon and a new
+	// process share the lock for the same target.
 	dir = filepath.Join(dir, "carvera-headless", "locks")
 	if err = os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
