@@ -1,0 +1,11 @@
+/bin/
+/.cncdeck/
+/.carvera/
+*.db
+*.db-shm
+*.db-wal
+*.db.lock
+coverage.out
+.DS_Store
+__pycache__/
+*.pyc
