@@ -1,0 +1,46 @@
+{
+  "id": "smw-smooth-m5-s1822-rev1",
+  "source": {
+    "url": "https://saundersmachineworks.com/cdn/shop/files/S1822_Gen3_Smooth_Insert_Bar.step?v=2793658279025027333",
+    "sha256": "d2a726de0b14cfc940cb63335b27f71860cb37855bd1ff6c12cd0466762da6eb",
+    "revision": "S1822 Rev 1; CAD 2024-01-24"
+  },
+  "product_url": "https://saundersmachineworks.com/products/smooth-jaw-insert-for-modular-vise",
+  "drawing_url": "https://saundersmachineworks.com/cdn/shop/files/S1822_Gen3_Smooth_Jaw_Insert_Drawing.pdf?v=15732618098941238702",
+  "size_mm": [
+    95.504,
+    12.7,
+    8.6995
+  ],
+  "source_min": [
+    -47.752,
+    -6.35,
+    -8.6995
+  ],
+  "source_max": [
+    47.752,
+    6.35,
+    -0.0
+  ],
+  "fixed_offset_mm": [
+    0,
+    8.255,
+    29.5275
+  ],
+  "contact_inset_mm": 1.905,
+  "support_height_mm": 25.4,
+  "top_height_mm": 29.5275,
+  "contact_height_mm": 4.1275,
+  "mount_centers_x_mm": [
+    -38.1,
+    -12.7,
+    12.7,
+    38.1
+  ],
+  "notes": [
+    "Nominal dimensions extracted from the pinned insert and Gen3 Hobby vise CAD. Insert body #106; vise M5 axes #383\u2013386; slot floor #4363.",
+    "Matching four M5 axes locate the bar at Y=8.255 in the fixed ledge frame; the adjustable bar is mirrored through its local Y=0.",
+    "Slot floor 20.828 + bar height 8.6995 gives top 29.5275 mm, consistent with published 4.13 mm clamping height above 25.4 mm built-in parallels.",
+    "Nominal assembly inferred from matching geometry; installed seating, fasteners and physical clamping remain unverified."
+  ]
+}

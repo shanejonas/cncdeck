@@ -1,0 +1,124 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"cncdeck/carvera"
+	"cncdeck/gcode"
+	"cncdeck/internal/appconfig"
+)
+
+func readProgram(name string) ([]byte, error) {
+	f, e := os.Open(name)
+	if e != nil {
+		return nil, e
+	}
+	defer f.Close()
+	b, e := io.ReadAll(io.LimitReader(f, gcode.MaxBytes+1))
+	if len(b) > gcode.MaxBytes {
+		return nil, errors.New("program exceeds 32 MiB")
+	}
+	return b, e
+}
+func (a *cli) inspect(args []string) error {
+	f := a.flags("inspect")
+	setup := f.String("setup", "", "optional JSON setup; no machine connection is made")
+	if e := parseFlags(f, args); e != nil {
+		return e
+	}
+	if f.NArg() != 1 {
+		return errors.New("usage: cncdeck inspect [--setup FILE.json] PROGRAM.nc")
+	}
+	var s gcode.Setup
+	if *setup != "" {
+		b, e := os.ReadFile(*setup)
+		if e != nil {
+			return e
+		}
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.DisallowUnknownFields()
+		if e = d.Decode(&s); e != nil {
+			return e
+		}
+		if e = d.Decode(new(any)); e != io.EOF {
+			return errors.New("setup must contain exactly one JSON value")
+		}
+	}
+	b, e := readProgram(f.Arg(0))
+	if e != nil {
+		return e
+	}
+	r, e := gcode.Inspect(b, s)
+	if e != nil {
+		return e
+	}
+	return a.print("inspect", r)
+}
+
+func setupRequest(base, method, path string, body any, out any) error {
+	b, e := json.Marshal(body)
+	if e != nil {
+		return e
+	}
+	req, e := http.NewRequest(method, strings.TrimRight(base, "/")+path, bytes.NewReader(b))
+	if e != nil {
+		return e
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token := appconfig.APIToken(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	r, e := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	if e != nil {
+		return e
+	}
+	defer r.Body.Close()
+	if r.StatusCode >= 400 {
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 65536))
+		return apiError(r.StatusCode, b)
+	}
+	return json.NewDecoder(r.Body).Decode(out)
+}
+
+func (a *cli) inputWizard(args []string, in io.Reader, prompts io.Writer) error {
+	f := a.flags("inputs verify")
+	base := f.String("url", "http://127.0.0.1:8080", "daemon URL")
+	if e := parseFlags(f, args); e != nil {
+		return e
+	}
+	if f.NArg() != 1 {
+		return errors.New("usage: cncdeck inputs verify [--url URL] cover|probe|toolsetter|estop")
+	}
+	var r carvera.Record
+	if e := setupRequest(*base, "POST", "/input-checks", map[string]string{"input": f.Arg(0)}, &r); e != nil {
+		return e
+	}
+	var check carvera.InputVerification
+	if e := json.Unmarshal(r.Result, &check); e != nil {
+		return e
+	}
+	fmt.Fprintf(prompts, "Input check %s. This reads inputs only; it does not move, reset, or unlock the machine.\n", r.ID)
+	if check.Input == "estop" {
+		fmt.Fprintln(prompts, "Pressing the physical emergency stop may leave the machine in Alarm after release; this check will not unlock it.")
+	}
+	reader := bufio.NewReader(in)
+	for _, state := range check.Steps {
+		fmt.Fprintf(prompts, "Place %s in state '%s', keep it there, then press Enter (Ctrl-C cancels): ", check.Input, state)
+		if _, e := reader.ReadString('\n'); e != nil {
+			return fmt.Errorf("input check stopped without confirmation: %w", e)
+		}
+		if e := setupRequest(*base, "POST", "/input-checks/"+r.ID+"/samples", map[string]string{"state": state}, &r); e != nil {
+			return e
+		}
+	}
+	return a.print("inputs-verify", r)
+}

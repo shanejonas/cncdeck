@@ -1,0 +1,622 @@
+package carvera
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"cncdeck/gcode"
+	"cncdeck/protocol"
+	"cncdeck/workspace"
+)
+
+func (c *Controller) persist(r *Record) error {
+	if err := c.store.save(r); err != nil {
+		c.fatal = err
+		c.Events.Publish("storage_error", err.Error())
+		return err
+	}
+	c.Events.Publish(r.Kind, r)
+	return nil
+}
+func (c *Controller) transition(id, state, detail string, result any) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, err := c.store.get(id)
+	if err != nil {
+		return err
+	}
+	r.State = state
+	if state == "unknown" || state == "failed" {
+		r.Error = detail
+	} else if state == "completed" {
+		r.Error = ""
+	}
+	if result != nil {
+		r.Result, err = json.Marshal(result)
+		if err != nil {
+			return err
+		}
+	}
+	r.Observations = append(r.Observations, Observation{time.Now().UTC(), state, detail})
+	if len(r.Observations) > 256 {
+		r.Observations = r.Observations[len(r.Observations)-256:]
+	}
+	return c.persist(&r)
+}
+func (c *Controller) Record(id string) (Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.store.get(id)
+}
+func (c *Controller) Jobs() ([]Record, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.store.list("job")
+}
+func outcome(err error) string {
+	if errors.Is(err, ErrDisconnected) || errors.Is(err, ErrHalted) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return "unknown"
+	}
+	return "failed"
+}
+func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key string) (Record, error) {
+	if err := c.authorize(uploadFile); err != nil {
+		return Record{}, err
+	}
+	if len(data) == 0 || len(data) > MaxFileBytes {
+		return Record{}, errors.New("invalid job size")
+	}
+	if err := c.validatePath(c.cfg.Directory+"/"+strings.Repeat("0", 32)+"-"+name, false); err != nil {
+		return Record{}, err
+	}
+	var requiredTools []int
+	if c.cfg.Capability == Machining {
+		var err error
+		data, err = gcode.SingleToolProgram(data)
+		if err != nil {
+			return Record{}, err
+		}
+		report, err := gcode.Inspect(data, gcode.Setup{})
+		if err != nil {
+			return Record{}, err
+		}
+		requiredTools = report.Tools
+	}
+	checksum := sha256.Sum256(data)
+	fp := fmt.Sprintf("%s:%x", name, checksum)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r, ok, err := c.store.request("prepare", key, fp); ok || err != nil {
+		return r, err
+	}
+	if err := c.acquire(); err != nil {
+		return Record{}, err
+	}
+	job := Record{ID: newID(), Kind: "job", State: "created", Name: name, RequiredTools: requiredTools, SHA256: fmt.Sprintf("%x", checksum), RequestedAction: "prepare"}
+	op := Record{ID: newID(), Kind: "operation", State: "accepted", JobID: job.ID, RequestedAction: "prepare"}
+	if err := c.persist(&job); err != nil {
+		c.release()
+		return Record{}, err
+	}
+	if err := c.persist(&op); err != nil {
+		c.release()
+		return Record{}, err
+	}
+	if err := c.store.remember("prepare", key, fp, op.ID); err != nil {
+		c.release()
+		return Record{}, err
+	}
+	content := append([]byte(nil), data...)
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer c.release()
+		if c.transition(job.ID, "uploading", "upload requested", nil) != nil {
+			return
+		}
+		_ = c.transition(op.ID, "running", "uploading", nil)
+		file, err := c.upload(c.ctx, name, content)
+		if err != nil {
+			_ = c.transition(job.ID, outcome(err), err.Error(), file)
+			_ = c.transition(op.ID, outcome(err), err.Error(), file)
+			return
+		}
+		c.mu.Lock()
+		j, e := c.store.get(job.ID)
+		if e == nil {
+			j.File = file.Path
+			e = c.persist(&j)
+		}
+		c.mu.Unlock()
+		if e != nil {
+			return
+		}
+		_ = c.transition(job.ID, "ready", "remote content verified by byte readback", file)
+		_ = c.transition(op.ID, "completed", "job prepared; execution not requested", file)
+	}()
+	return op, nil
+}
+func (c *Controller) StartJob(ctx context.Context, id, key string) (Record, error) {
+	return c.startJob(id, key, "", false)
+}
+
+func (c *Controller) StartReviewedJob(id, key, review string, confirmed bool) (Record, error) {
+	if c.cfg.Capability != Machining {
+		return Record{}, ErrForbidden
+	}
+	return c.startJob(id, key, review, confirmed)
+}
+
+func (c *Controller) startJob(id, key, review string, confirmed bool) (Record, error) {
+	if err := c.authorize(playJob); err != nil {
+		return Record{}, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r, ok, err := c.store.request("start:"+id, key, id); ok || err != nil {
+		return r, err
+	}
+	var planned *JobReview
+	if c.cfg.Capability == Machining {
+		p := c.jobPreview
+		if !confirmed || p == nil || p.ID != review || p.Job != id || time.Now().After(p.Expires) {
+			return Record{}, errors.New("review the job and confirm the start first")
+		}
+		planned = p
+	}
+	job, err := c.store.get(id)
+	if err != nil {
+		return Record{}, err
+	}
+	if job.Kind != "job" || job.State != "ready" {
+		return Record{}, errors.New("job must be ready; unknown outcomes cannot be restarted")
+	}
+	if err = c.acquire(); err != nil {
+		return Record{}, err
+	}
+	op := Record{ID: newID(), Kind: "operation", State: "accepted", JobID: id, RequestedAction: "start"}
+	if err = c.persist(&op); err != nil {
+		c.release()
+		return Record{}, err
+	}
+	if err = c.store.remember("start:"+id, key, id, op.ID); err != nil {
+		c.release()
+		return Record{}, err
+	}
+	job.State = "starting"
+	job.RequestedAction = "start"
+	if err = c.persist(&job); err != nil {
+		c.release()
+		return Record{}, err
+	}
+	if planned != nil {
+		c.jobPreview = nil
+		c.machiningJob = true
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		defer c.release()
+		defer func() { c.mu.Lock(); c.machiningJob = false; c.mu.Unlock() }()
+		err := c.runJob(job, op, planned)
+		if err != nil {
+			state := outcome(err)
+			jobState := state
+			if planned != nil {
+				if operation, e := c.Record(op.ID); e == nil && operation.State == "accepted" {
+					jobState = "ready" // No play command was sent.
+				}
+			}
+			_ = c.transition(job.ID, jobState, err.Error(), nil)
+			_ = c.transition(op.ID, state, err.Error(), nil)
+		}
+	}()
+	return op, nil
+}
+func (c *Controller) runJob(job, op Record, planned *JobReview) error {
+	data, err := c.download(c.ctx, job.File)
+	if err != nil {
+		return err
+	}
+	hash := sha256.Sum256(data)
+	if fmt.Sprintf("%x", hash) != job.SHA256 {
+		return errors.New("job content changed since preparation")
+	}
+	if planned != nil {
+		current, err := c.inspectJob(c.ctx, job, data)
+		if err != nil {
+			return err
+		}
+		if !sameJobReview(*planned, current) || time.Now().After(planned.Expires) {
+			return errors.New("machine, tool or setup changed; review the job again")
+		}
+	}
+	ctx, cancel := c.timeout(c.ctx)
+	defer cancel()
+	generation := uint64(0)
+	err = c.session.transaction(ctx, func(t *transaction) error {
+		c.trackHalt(t)
+		if err := c.fresh(t); err != nil {
+			return err
+		}
+		if planned != nil {
+			if t.generation != planned.generation || t.haltEpoch != planned.epoch {
+				return ErrDisconnected
+			}
+			r := c.session.snapshot().Report
+			if r == nil || len(r.Machine) < 3 || len(r.Tool) < 3 || workspace.Vec3(r.Machine[:3]) != planned.position ||
+				r.Tool[0] != float64(planned.Tool) || !nearFloat(r.Tool[1], planned.TLO, .002) {
+				return errors.New("position or cutter changed before start")
+			}
+		}
+		generation = t.generation
+		if err := c.transition(op.ID, "transmitting", "start will not be retried", nil); err != nil {
+			return err
+		}
+		if err := c.dispatch(ctx, t, playJob, job.File); err != nil {
+			return err
+		}
+		_, err := readText(t, func(line string) bool { return strings.HasPrefix(line, "Playing ") })
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if err = c.transition(op.ID, "accepted_by_firmware", "Playing report received; awaiting observed execution", nil); err != nil {
+		return err
+	}
+	startDeadline := time.Now().Add(c.cfg.Timeout)
+	seenRunning := false
+	for {
+		select {
+		case <-c.ctx.Done():
+			return c.ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+		if c.session.snapshot().Generation != generation || !c.session.snapshot().Connected {
+			return ErrDisconnected
+		}
+		current, err := c.Record(job.ID)
+		if err != nil {
+			return err
+		}
+		if terminal(current.State) {
+			return c.transition(op.ID, current.State, current.Error, nil)
+		}
+		status, err := c.Refresh(c.ctx)
+		if err != nil {
+			return err
+		}
+		if status.Generation != generation {
+			return ErrDisconnected
+		}
+		if status.Report == nil || status.Stale {
+			continue
+		}
+		state := status.Report.State
+		if state == "Alarm" {
+			_ = c.transition(job.ID, "halted", "alarm observed; position trust unknown", nil)
+			return c.transition(op.ID, "halted", "alarm observed; position trust unknown", nil)
+		}
+		switch state {
+		case "Run":
+			seenRunning = true
+			if current.State != "running" && current.State != "cancel_requested" {
+				_ = c.transition(job.ID, "running", "Run observed", nil)
+			}
+		case "Tool":
+			seenRunning = true
+			if current.State != "tool_change_wait" {
+				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
+			}
+		case "Pause", "Hold", "Wait":
+			if current.State != "paused" && current.State != "cancel_requested" {
+				_ = c.transition(job.ID, "paused", state+" observed", nil)
+			}
+		case "Idle":
+			if seenRunning && current.State != "cancel_requested" {
+				finished, err := c.confirmJobEnd(generation)
+				if err != nil {
+					return err
+				}
+				if finished {
+					_ = c.transition(job.ID, "completed", "player finished and machine is Idle", nil)
+					return c.transition(op.ID, "completed", "job completed", nil)
+				}
+			}
+		}
+		if !seenRunning && time.Now().After(startDeadline) {
+			return fmt.Errorf("start never observed: %w", context.DeadlineExceeded)
+		}
+	}
+}
+func (c *Controller) confirmJobEnd(g uint64) (bool, error) {
+	ctx, cancel := c.timeout(c.ctx)
+	defer cancel()
+	done := false
+	err := c.session.transaction(ctx, func(t *transaction) error {
+		if t.generation != g {
+			return ErrDisconnected
+		}
+		if err := c.dispatch(ctx, t, queryProgress, ""); err != nil {
+			return err
+		}
+		text, err := readText(t, func(line string) bool {
+			return line == "Not currently playing" || strings.HasPrefix(line, "file:") || strings.HasPrefix(line, "SD ")
+		})
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(text, "Not currently playing") {
+			return nil
+		}
+		if err = c.ack(t, jawWait, ""); err != nil {
+			return err
+		}
+		if err = c.fresh(t); err != nil {
+			return err
+		}
+		done = true
+		return nil
+	})
+	return done, err
+}
+
+// readText handles firmware lines split over several TEXT frames. A command
+// acknowledgement and a physical completion observation are distinct.
+func readText(t *transaction, match func(string) bool) (string, error) {
+	return readTextWithAlarm(t, match, false)
+}
+
+func readTextWithAlarm(t *transaction, match func(string) bool, allowAlarm bool) (string, error) {
+	var buf, all string
+	// The Air's Wi-Fi server defaults to a 10-second idle timeout. During a
+	// long jaw move this transaction owns the connection and the usual
+	// status poll is paused. Keep sending realtime status queries while
+	// waiting for the firmware's text reply, including M400 and G38.
+	var ticks <-chan time.Time
+	if t.pollWhileWaiting != nil {
+		timer := time.NewTicker(2 * time.Second)
+		defer timer.Stop()
+		ticks = timer.C
+	}
+	var awaitingStatus time.Time
+	matched := false
+	for !matched || !awaitingStatus.IsZero() {
+		var f protocol.Frame
+		select {
+		case <-t.stop:
+			return all, ErrHalted
+		case <-t.ctx.Done():
+			return all, t.ctx.Err()
+		case now := <-ticks:
+			if awaitingStatus.IsZero() {
+				if err := t.pollWhileWaiting(); err != nil {
+					return all, err
+				}
+				awaitingStatus = now
+			} else if now.Sub(awaitingStatus) >= 6*time.Second {
+				return all, fmt.Errorf("no realtime status during jaw move: %w", ErrDisconnected)
+			}
+			continue
+		case reply := <-t.replies:
+			if reply.err != nil {
+				return all, reply.err
+			}
+			f = reply.frame
+		}
+		if f.Type == protocol.Status {
+			awaitingStatus = time.Time{}
+			r, e := protocol.ParseReport(string(f.Data))
+			if e == nil && r.State == "Alarm" && !allowAlarm {
+				return all, errors.New("machine alarm")
+			}
+			continue
+		}
+		if f.Type != protocol.Text {
+			continue
+		}
+		buf += string(f.Data)
+		all += string(f.Data)
+		if len(all) > 65536 {
+			return all, errors.New("text response too large")
+		}
+		for {
+			line, rest, ok := strings.Cut(buf, "\n")
+			if !ok {
+				break
+			}
+			buf = rest
+			line = strings.TrimSpace(line)
+			lower := strings.ToLower(line)
+			if strings.HasPrefix(lower, "ok -") {
+				return all, errors.New("firmware did not execute command: " + line)
+			}
+			if strings.HasPrefix(lower, "error") || strings.HasPrefix(lower, "alarm") || strings.HasPrefix(line, "File not found") || strings.HasPrefix(line, "Currently printing") {
+				return all, errors.New(line)
+			}
+			if match(line) {
+				// Consume an outstanding poll reply here. The position check
+				// after this command must issue its own fresh query.
+				matched = true
+				break
+			}
+		}
+	}
+	return all, nil
+}
+func (c *Controller) ack(t *transaction, op intent, command string) error {
+	if err := c.dispatch(t.ctx, t, op, command); err != nil {
+		return err
+	}
+	_, err := readText(t, func(line string) bool { return line == "ok" || strings.HasPrefix(line, "ok ") })
+	return err
+}
+func (c *Controller) JobAction(ctx context.Context, id, action string) (Record, error) {
+	op, match := pauseJob, "Suspended, resume to continue playing"
+	switch action {
+	case "pause":
+	case "resume":
+		op = resumeJob
+		match = "Playing file resumed"
+	case "cancel":
+		op = abortJob
+		match = "Aborted playing or paused file."
+	default:
+		return Record{}, errors.New("unknown job action")
+	}
+	if err := c.authorize(op); err != nil {
+		return Record{}, err
+	}
+	job, err := c.Record(id)
+	if err != nil {
+		return Record{}, err
+	}
+	if job.Kind != "job" {
+		return Record{}, errors.New("not a job")
+	}
+	if action == "pause" && job.State != "running" {
+		return Record{}, errors.New("job is not running")
+	}
+	if action == "resume" && job.State != "paused" && job.State != "tool_change_wait" {
+		return Record{}, errors.New("job is not paused or waiting for a tool")
+	}
+	if action == "cancel" && job.State != "running" && job.State != "paused" && job.State != "tool_change_wait" {
+		return Record{}, errors.New("job is not active")
+	}
+	if action == "cancel" {
+		if err = c.transition(id, "cancel_requested", "graceful abort requested; queued motion may drain", nil); err != nil {
+			return Record{}, err
+		}
+	}
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	epoch := c.haltEpoch.Load()
+	err = c.session.transaction(ctx, func(t *transaction) error {
+		c.trackHalt(t)
+		if t.haltEpoch != epoch {
+			return ErrHalted
+		}
+		if err := c.dispatch(ctx, t, op, ""); err != nil {
+			return err
+		}
+		if _, err := readText(t, func(line string) bool { return line == match }); err != nil {
+			return err
+		}
+		if action == "cancel" {
+			return c.fresh(t)
+		}
+		return nil
+	})
+	if err != nil {
+		_ = c.transition(id, outcome(err), err.Error(), nil)
+		return Record{}, err
+	}
+	state := map[string]string{"pause": "paused", "resume": "running", "cancel": "canceled"}[action]
+	if err = c.transition(id, state, match, nil); err != nil {
+		return Record{}, err
+	}
+	return c.Record(id)
+}
+func (c *Controller) Command(ctx context.Context, command string) (map[string]any, error) {
+	if err := c.authorize(rawCommand); err != nil {
+		return nil, err
+	}
+	if err := singleCommand(command); err != nil {
+		return nil, err
+	}
+	if err := c.acquire(); err != nil {
+		return nil, err
+	}
+	defer c.release()
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	err := c.session.transaction(ctx, func(t *transaction) error { return c.dispatch(ctx, t, rawCommand, command) })
+	// An arbitrary command may have no acknowledgement. Quarantine this stream
+	// so a delayed reply cannot satisfy a later typed transaction. No replay.
+	c.session.mu.Lock()
+	conn := c.session.conn
+	c.session.mu.Unlock()
+	if conn != nil {
+		c.session.drop(conn, ErrDisconnected)
+	}
+	return map[string]any{"transmitted": err == nil, "firmware_accepted": nil, "physical_completion": nil}, err
+}
+func (c *Controller) Control(ctx context.Context, action string) (map[string]any, error) {
+	if c.cfg.Capability == JawIndication {
+		c.mu.Lock()
+		running := c.jawRunning
+		c.mu.Unlock()
+		if action != "halt" || !running {
+			return nil, ErrForbidden
+		}
+	}
+	op := haltControl
+	switch action {
+	case "halt":
+	case "hold":
+		op = holdControl
+	case "resume":
+		op = resumeControl
+	default:
+		return nil, errors.New("unknown realtime control")
+	}
+	if err := c.authorize(op); err != nil {
+		return nil, err
+	}
+	g := c.session.snapshot().Generation
+	limit := c.cfg.Timeout
+	if op == haltControl {
+		limit = 200 * time.Millisecond
+		c.mu.Lock()
+		c.haltEpoch.Add(1)
+		close(c.sequenceStop)
+		c.sequenceStop = make(chan struct{})
+		c.armedGeneration = 0
+		c.mu.Unlock()
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	result := map[string]any{"transmitted": false, "stopped_confirmed": false, "action": action, "generation": g}
+	if op == haltControl {
+		c.transferMu.Lock()
+		transferring := c.transfer
+		c.transferMu.Unlock()
+		if transferring && c.wireProtocol() == "legacy" {
+			// Halt is not a control byte inside XMODEM. Do not inject it into payload.
+			c.dropGeneration(g, ErrHalted)
+			result["detail"] = "text file transfer interrupted; halt was not transmitted"
+			return result, ErrHalted
+		}
+		if transferring {
+			if err := c.session.write(ctx, g, protocol.Frame{Type: protocol.FileCancel, Data: []byte("ok\r\n")}); err != nil {
+				c.dropGeneration(g, err)
+				return result, err
+			}
+		}
+	}
+	t := &transaction{s: c.session, ctx: ctx, generation: g}
+	err := c.dispatch(ctx, t, op, "")
+	result["transmitted"] = err == nil
+	if err != nil && op == haltControl {
+		c.dropGeneration(g, err)
+	}
+	result["observation"] = c.Status()
+	c.Events.Publish("control", result)
+	return result, err
+}
+
+func (c *Controller) dropGeneration(g uint64, err error) {
+	c.session.mu.Lock()
+	conn := c.session.conn
+	current := c.session.generation
+	c.session.mu.Unlock()
+	if conn != nil && current == g {
+		c.session.drop(conn, err)
+	}
+}

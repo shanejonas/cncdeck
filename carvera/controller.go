@@ -1,0 +1,692 @@
+// Package carvera provides the machine API independently of HTTP. All wire
+// operations pass through dispatch; hardware motion has no enabling flag yet.
+package carvera
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"cncdeck/firmware"
+	"cncdeck/internal/appconfig"
+	"cncdeck/protocol"
+	"cncdeck/simulator"
+)
+
+type Capability string
+
+const (
+	JawIndication       Capability = "fixed-jaw-indication"
+	Machining           Capability = "machining"
+	ReadOnly            Capability = "stationary-read-only"
+	Storage             Capability = "stationary-storage"
+	FirmwareMaintenance Capability = "firmware-maintenance"
+	Simulation          Capability = "simulator"
+)
+
+type Config struct {
+	Target                 string // host:port; empty starts an owned loopback simulator
+	Protocol               string // framed (default) or legacy
+	Capability             Capability
+	ConfigurationDirectory string
+	ExpectedModel          string
+	ExpectedFirmware       string
+	FirmwareDirectory      string
+	ModelDirectory         string
+	FirmwareClient         *firmware.Client
+	FirmwareRebootTimeout  time.Duration
+	Database               string
+	Directory              string
+	Timeout                time.Duration
+	StaleAfter             time.Duration
+	PollInterval           time.Duration
+	SimulatorFaults        simulator.Faults
+}
+type Controller struct {
+	cfg                  Config
+	session              *session
+	store                *store
+	Events               *Events
+	sim                  *simulator.Server
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	wg                   sync.WaitGroup
+	owner                chan struct{}
+	mu                   sync.Mutex // serializes durable operation/job transitions and submissions
+	transferMu           sync.Mutex
+	dispatchGate         chan struct{} // orders complete command writes
+	haltEpoch            atomic.Uint64
+	sequenceStop         chan struct{}
+	transfer             bool
+	fatal                error
+	identity             map[string]string
+	identityGeneration   uint64
+	identityChanged      bool
+	armedGeneration      uint64
+	armedEpoch           uint64
+	armedUntil           time.Time
+	jawPreview           *JawSweep
+	jawRunning           bool
+	machiningSession     string
+	stockPreview         *StockReview
+	jobPreview           *JobReview
+	toolChangeRunning    bool
+	toolChangeGeneration uint64
+	toolChangeEpoch      uint64
+	toolChangeTarget     int
+	machiningJob         bool
+	targetLock           *os.File
+}
+type Status struct {
+	Snapshot
+	Target        string     `json:"target"`
+	Capability    Capability `json:"capability"`
+	Protocol      string     `json:"protocol"`
+	MotionEnabled bool       `json:"motion_enabled"`
+	StorageError  string     `json:"storage_error,omitempty"`
+}
+
+func Open(ctx context.Context, cfg Config) (*Controller, error) {
+	if cfg.Protocol == "" {
+		cfg.Protocol = "framed"
+	}
+	if cfg.Protocol != "framed" && cfg.Protocol != "legacy" {
+		return nil, errors.New("protocol must be framed or legacy")
+	}
+	if cfg.ConfigurationDirectory == "" {
+		cfg.ConfigurationDirectory = appconfig.DataPath("configuration")
+	}
+	if cfg.FirmwareDirectory == "" {
+		cfg.FirmwareDirectory = appconfig.DataPath("firmware")
+	}
+	if cfg.FirmwareRebootTimeout <= 0 {
+		cfg.FirmwareRebootTimeout = 90 * time.Second
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 5 * time.Second
+	}
+	if cfg.StaleAfter <= 0 {
+		cfg.StaleAfter = 3 * time.Second
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = time.Second
+	}
+	if cfg.Directory == "" {
+		cfg.Directory = "/sd/headless-tests"
+	}
+	if !regexp.MustCompile(`^/sd/headless-[a-z0-9-]{1,32}$`).MatchString(cfg.Directory) {
+		return nil, fmt.Errorf("directory must be /sd/headless- followed by 1–32 lowercase letters, digits or hyphens")
+	}
+	c := &Controller{machiningSession: newID(), cfg: cfg, Events: NewEvents(), owner: make(chan struct{}, 1), dispatchGate: make(chan struct{}, 1), sequenceStop: make(chan struct{})}
+	address := cfg.Target
+	target := cfg.Target
+	if address == "" {
+		s, err := simulator.StartProtocol(cfg.Protocol, cfg.SimulatorFaults)
+		if err != nil {
+			return nil, err
+		}
+		c.sim = s
+		address = s.Address()
+		target = "simulator"
+		c.cfg.Capability = Simulation
+	} else {
+		if _, _, err := net.SplitHostPort(address); err != nil {
+			return nil, fmt.Errorf("target must be host:port: %w", err)
+		}
+		if cfg.Capability == "" {
+			c.cfg.Capability = ReadOnly
+		}
+		if c.canIndicate() && (cfg.Protocol != "framed" || !strings.HasPrefix(cfg.ExpectedModel, "CA1,") || cfg.ExpectedFirmware != "2.2.0c") {
+			return nil, errors.New("fixed-jaw indication requires a saved framed Carvera Air 2.2.0c profile")
+		}
+		if !c.canIndicate() && c.cfg.Capability != ReadOnly && c.cfg.Capability != Storage && c.cfg.Capability != FirmwareMaintenance {
+			return nil, fmt.Errorf("hardware permits stationary-read-only, stationary-storage, firmware-maintenance, fixed-jaw-indication, or machining")
+		}
+	}
+	lock, err := lockTarget(target)
+	if err != nil {
+		if c.sim != nil {
+			c.sim.Close()
+		}
+		return nil, err
+	}
+	c.targetLock = lock
+	opened := false
+	defer func() {
+		if !opened && lock != nil {
+			lock.Close()
+		}
+	}()
+	s, err := openStore(cfg.Database, target)
+	if err != nil {
+		if c.sim != nil {
+			c.sim.Close()
+		}
+		return nil, err
+	}
+	c.store = s
+	if err = s.reconcile(); err != nil {
+		s.close()
+		if c.sim != nil {
+			c.sim.Close()
+		}
+		return nil, err
+	}
+	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.session = newSession(address, cfg.Timeout, cfg.StaleAfter, c.Events)
+	c.session.legacy = cfg.Protocol == "legacy"
+	c.session.allowTextCommands = c.cfg.Capability == Simulation
+	if err = c.session.start(c.ctx); err != nil {
+		c.cancel()
+		s.close()
+		if c.sim != nil {
+			c.sim.Close()
+		}
+		return nil, err
+	}
+	if cfg.ExpectedModel != "" || cfg.ExpectedFirmware != "" {
+		identity, e := c.Identity(c.ctx)
+		if e == nil && (identity["model"] != cfg.ExpectedModel || identity["version"] != cfg.ExpectedFirmware) {
+			e = errors.New("machine identity or firmware differs from saved profile; inspect using an explicit target and save a new profile")
+		}
+		if e != nil {
+			c.Close()
+			return nil, e
+		}
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		tick := time.NewTicker(cfg.PollInterval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-tick.C:
+				if len(c.owner) == 0 {
+					_, _ = c.Refresh(c.ctx)
+				}
+			}
+		}
+	}()
+	opened = true
+	return c, nil
+}
+func (c *Controller) Close() {
+	c.cancel()
+	c.session.close()
+	c.wg.Wait()
+	if c.sim != nil {
+		c.sim.Close()
+	}
+	c.store.close()
+	if c.targetLock != nil {
+		c.targetLock.Close()
+	}
+}
+
+// Reconnect closes only the TCP connection and waits for a new generation.
+// It sends no machine reset, unlock or recovery commands.
+func (c *Controller) Reconnect(ctx context.Context) error {
+	if err := c.acquire(); err != nil {
+		return err
+	}
+	defer c.release()
+	g := c.session.snapshot().Generation
+	c.session.mu.Lock()
+	conn := c.session.conn
+	c.session.mu.Unlock()
+	if conn != nil {
+		c.session.drop(conn, ErrDisconnected)
+	}
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+			s := c.session.snapshot()
+			if s.Connected && s.Generation > g {
+				return nil
+			}
+		}
+	}
+}
+func (c *Controller) canIndicate() bool {
+	return c.cfg.Capability == JawIndication || c.cfg.Capability == Machining
+}
+
+func (c *Controller) Status() Status {
+	c.mu.Lock()
+	err := c.fatal
+	c.mu.Unlock()
+	s := Status{Snapshot: c.session.snapshot(), Target: c.store.target, Capability: c.cfg.Capability, Protocol: c.wireProtocol(), MotionEnabled: c.cfg.Capability == Simulation || c.canIndicate()}
+	if err != nil {
+		s.StorageError = err.Error()
+	}
+	return s
+}
+func (c *Controller) timeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, c.cfg.Timeout)
+}
+func (c *Controller) acquire() error {
+	select {
+	case c.owner <- struct{}{}:
+		return nil
+	default:
+		return ErrBusy
+	}
+}
+func (c *Controller) release() { <-c.owner }
+
+func (c *Controller) trackHalt(t *transaction) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.checkHalt = true
+	t.haltEpoch = c.haltEpoch.Load()
+	t.stop = c.sequenceStop
+}
+
+type intent int
+
+const (
+	queryStatus intent = iota
+	queryModel
+	queryVersion
+	queryDiagnostic
+	queryHoming
+	queryModal
+	queryOffsets
+	queryToolLength
+	listConfiguration
+	readConfiguration
+	listFiles
+	makeDirectory
+	uploadFile
+	downloadFile
+	deleteFile
+	playJob
+	pauseJob
+	resumeJob
+	abortJob
+	queryProgress
+	rawCommand
+	probeCommand
+	holdControl
+	resumeControl
+	haltControl
+	homeAxes
+	moveAxis
+	listFirmware
+	readFirmware
+	publishFirmware
+	resetFirmware
+	jawSeek
+	jawPosition
+	jawWait
+	jawApproachMove
+	jawApproachProbe
+	stockSeek
+	setStockOrigin
+	loadCutter
+	manualCommand
+)
+
+func (c *Controller) authorize(op intent) error {
+	c.mu.Lock()
+	fatal := c.fatal
+	c.mu.Unlock()
+	if fatal != nil && op != queryStatus && op != haltControl {
+		return fmt.Errorf("persistent store failed: %w", fatal)
+	}
+	if op >= listFirmware && op <= resetFirmware && (c.cfg.Capability == FirmwareMaintenance || c.cfg.Capability == Simulation) {
+		return nil
+	}
+	if c.canIndicate() && (op == jawSeek || op == jawPosition || op == jawWait || op == jawApproachMove || op == jawApproachProbe || op == haltControl) {
+		return nil
+	}
+	if c.cfg.Capability == Machining {
+		switch op {
+		case playJob, pauseJob, resumeJob, abortJob, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand:
+			return nil
+		}
+	}
+	if op <= readConfiguration {
+		return nil
+	}
+	if op <= deleteFile && (c.cfg.Capability == Machining || c.cfg.Capability == Storage || c.cfg.Capability == FirmwareMaintenance || c.cfg.Capability == Simulation) {
+		return nil
+	}
+	if c.cfg.Capability == Simulation {
+		return nil
+	}
+	return ErrForbidden
+}
+func (c *Controller) validatePath(name string, dir bool) error {
+	if dir && name == c.cfg.Directory {
+		return nil
+	}
+	if path.Dir(name) != c.cfg.Directory || !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$`).MatchString(path.Base(name)) || strings.Contains(strings.ToLower(name), ".lz") {
+		return fmt.Errorf("path must name an uncompressed file directly in %s", c.cfg.Directory)
+	}
+	return nil
+}
+func singleCommand(s string) error {
+	if len(s) == 0 || len(s) > 480 || strings.TrimSpace(s) != s {
+		return fmt.Errorf("command must contain 1–480 characters with no surrounding whitespace")
+	}
+	for _, r := range s {
+		if r < 32 || r > 126 || strings.ContainsRune(";&|", r) {
+			return fmt.Errorf("command chaining and control characters are forbidden")
+		}
+	}
+	return nil
+}
+
+// dispatch is the only command renderer. Stationary operations are enum values
+// with fixed syntax, never user text classified by its first token.
+func (c *Controller) dispatch(ctx context.Context, t *transaction, op intent, arg string) error {
+	epoch := c.haltEpoch.Load()
+	select {
+	case c.dispatchGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-c.dispatchGate }()
+	if op >= playJob && op != haltControl && epoch != c.haltEpoch.Load() {
+		return ErrHalted
+	}
+	if err := c.authorize(op); err != nil {
+		return err
+	}
+	if t != nil && t.checkHalt && t.haltEpoch != c.haltEpoch.Load() {
+		return ErrHalted
+	}
+	f := protocol.Frame{Type: protocol.Command}
+	switch op {
+	case queryStatus:
+		f.Type = protocol.Realtime
+		f.Data = []byte{'?'}
+	case queryModel:
+		f.Data = []byte("model")
+	case queryVersion:
+		f.Data = []byte("version")
+	case queryDiagnostic:
+		f.Data = []byte("diagnose")
+	case queryHoming:
+		f.Data = []byte("G28.6")
+	case queryModal:
+		f.Data = []byte("$G")
+	case queryOffsets:
+		f.Data = []byte("$#")
+	case queryToolLength:
+		f.Data = []byte("M493.4")
+	case listConfiguration, readConfiguration:
+		command, err := configurationCommand(op, arg, c.wireProtocol())
+		if err != nil {
+			return err
+		}
+		f.Data = []byte(command)
+		if op == readConfiguration {
+			f.Type = protocol.FileStart
+		}
+	case listFiles, makeDirectory, uploadFile, downloadFile, deleteFile:
+		if err := c.validatePath(arg, op == listFiles || op == makeDirectory); err != nil {
+			return err
+		}
+		if op == downloadFile || op == deleteFile {
+			if _, err := c.store.file(arg); err != nil {
+				return fmt.Errorf("file is not owned by this service: %w", err)
+			}
+		}
+		prefix := map[intent]string{listFiles: "ls -s ", makeDirectory: "mkdir ", uploadFile: "upload ", downloadFile: "download ", deleteFile: "rm "}[op]
+		if c.wireProtocol() == "legacy" && op == listFiles {
+			prefix = "ls -s -e "
+		}
+		f.Data = []byte(prefix + arg)
+		if c.wireProtocol() == "legacy" && (op == makeDirectory || op == deleteFile) {
+			f.Data = append(f.Data, []byte(" -e")...)
+		}
+		if op == uploadFile || op == downloadFile {
+			f.Type = protocol.FileStart
+		}
+	case listFirmware, readFirmware, publishFirmware, resetFirmware:
+		if t == nil {
+			return errors.New("firmware operation requires a transaction")
+		}
+		command, err := c.firmwareCommand(op, arg)
+		if err != nil {
+			return err
+		}
+		f.Data = []byte(command)
+		if op == readFirmware {
+			f.Type = protocol.FileStart
+		}
+	case playJob:
+		if err := c.validatePath(arg, false); err != nil {
+			return err
+		}
+		f.Data = []byte("play " + arg)
+	case pauseJob:
+		f.Data = []byte("suspend")
+	case resumeJob:
+		f.Data = []byte("resume")
+	case abortJob:
+		f.Data = []byte("abort")
+	case queryProgress:
+		f.Data = []byte("progress")
+	case jawSeek, jawPosition, jawApproachMove, jawApproachProbe:
+		if t == nil || !t.checkHalt {
+			return ErrForbidden
+		}
+		pattern := jawSeekSyntax
+		if op == jawPosition {
+			pattern = jawPositionSyntax
+		}
+		if op == jawApproachMove {
+			pattern = jawApproachMoveSyntax
+		}
+		if op == jawApproachProbe {
+			pattern = jawApproachProbeSyntax
+		}
+		if !pattern.MatchString(arg) {
+			return errors.New("invalid fixed-jaw motion")
+		}
+		f.Data = []byte(arg)
+	case manualCommand:
+		if t == nil || !t.checkHalt {
+			return ErrForbidden
+		}
+		switch arg {
+		case "$H", "$X", "M851 S100", "M852":
+		default:
+			if !manualJogSyntax.MatchString(arg) {
+				return errors.New("invalid machine control command")
+			}
+		}
+		f.Data = []byte(arg)
+	case stockSeek, setStockOrigin, loadCutter:
+		if t == nil || !t.checkHalt {
+			return ErrForbidden
+		}
+		pattern := stockSeekSyntax
+		if op == setStockOrigin {
+			pattern = stockOriginSyntax
+		}
+		if op == loadCutter {
+			pattern = loadCutterSyntax
+		}
+		if !pattern.MatchString(arg) {
+			return errors.New("invalid machining command")
+		}
+		f.Data = []byte(arg)
+	case jawWait:
+		f.Data = []byte("M400")
+	case rawCommand, probeCommand, homeAxes, moveAxis:
+		if err := singleCommand(arg); err != nil {
+			return err
+		}
+		f.Data = []byte(arg)
+	case holdControl, resumeControl, haltControl:
+		f.Type = protocol.Realtime
+		f.Data = []byte{map[intent]byte{holdControl: '!', resumeControl: '~', haltControl: 0x18}[op]}
+	default:
+		return fmt.Errorf("unknown operation")
+	}
+	if c.wireProtocol() == "legacy" && ((op >= listFiles && op <= deleteFile) || (op >= listFirmware && op <= resetFirmware) || op == listConfiguration || op == readConfiguration) {
+		if t == nil {
+			return errors.New("file operation requires a transaction")
+		}
+		return c.session.writeBytes(ctx, t.generation, append(f.Data, '\n'))
+	}
+	if t != nil {
+		return t.send(f)
+	}
+	return c.session.write(ctx, c.session.snapshot().Generation, f)
+}
+func (c *Controller) fresh(t *transaction) error {
+	if err := c.dispatch(t.ctx, t, queryStatus, ""); err != nil {
+		return err
+	}
+	for {
+		f, err := t.next()
+		if err != nil {
+			return err
+		}
+		if f.Type == protocol.Status {
+			r, e := protocol.ParseReport(string(f.Data))
+			if e != nil {
+				return e
+			}
+			if r.State != "Idle" {
+				return ErrBusy
+			}
+			if c.cfg.Capability != Simulation && (len(r.Spindle) == 0 || r.Spindle[0] != 0) {
+				return errors.New("stationary storage requires confirmed zero spindle speed")
+			}
+			s := c.session.snapshot()
+			if s.Stale || s.Generation != t.generation {
+				return ErrBusy
+			}
+			return nil
+		}
+	}
+}
+func (c *Controller) Refresh(ctx context.Context) (Status, error) {
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	err := c.session.transaction(ctx, func(t *transaction) error {
+		if err := c.dispatch(ctx, t, queryStatus, ""); err != nil {
+			return err
+		}
+		for {
+			f, e := t.next()
+			if e != nil {
+				return e
+			}
+			if f.Type == protocol.Status {
+				return nil
+			}
+		}
+	})
+	return c.Status(), err
+}
+func (c *Controller) Identity(ctx context.Context) (map[string]string, error) {
+	out := map[string]string{}
+	generation := c.session.snapshot().Generation
+	for _, q := range []struct {
+		op  intent
+		key string
+	}{{queryModel, "model"}, {queryVersion, "version"}} {
+		queryCtx, cancel := c.timeout(ctx)
+		err := c.session.transaction(queryCtx, func(t *transaction) error {
+			if err := c.dispatch(queryCtx, t, q.op, ""); err != nil {
+				return err
+			}
+			var text string
+			for {
+				f, e := t.next()
+				if e != nil {
+					return e
+				}
+				if f.Type != protocol.Text {
+					continue
+				}
+				text += string(f.Data)
+				for {
+					line, rest, complete := strings.Cut(text, "\n")
+					if !complete {
+						break
+					}
+					text = rest
+					if strings.HasPrefix(strings.TrimSpace(line), q.key+" = ") {
+						out[q.key] = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), q.key+" = "))
+						return nil
+					}
+				}
+				if len(text) > 16384 {
+					return errors.New("identity response too long")
+				}
+			}
+		})
+		cancel()
+		if err != nil {
+			return out, err
+		}
+	}
+	if c.session.snapshot().Generation != generation || !c.session.snapshot().Connected {
+		return out, ErrDisconnected
+	}
+	c.mu.Lock()
+	if c.identity != nil && (c.identity["model"] != out["model"] || c.identity["version"] != out["version"]) {
+		c.identityChanged = true
+		c.armedGeneration = 0
+	}
+	c.identity = map[string]string{"model": out["model"], "version": out["version"]}
+	c.identityGeneration = generation
+	c.mu.Unlock()
+	return out, nil
+}
+func (c *Controller) Diagnostic(ctx context.Context) (string, error) {
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	var raw string
+	err := c.session.transaction(ctx, func(t *transaction) error {
+		if err := c.dispatch(ctx, t, queryDiagnostic, ""); err != nil {
+			return err
+		}
+		for {
+			f, e := t.next()
+			if e != nil {
+				return e
+			}
+			if f.Type == protocol.Diagnostic {
+				raw += string(f.Data)
+				if len(raw) > 16384 {
+					return errors.New("diagnostic response too large")
+				}
+				if strings.Contains(raw, "}") {
+					return nil
+				}
+			}
+		}
+	})
+	return raw, err
+}
+
+func (c *Controller) wireProtocol() string {
+	if c.session.isLegacy() {
+		return "legacy"
+	}
+	return "framed"
+}

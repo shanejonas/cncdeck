@@ -1,0 +1,527 @@
+package carvera
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"cncdeck/protocol"
+)
+
+const MaxFileBytes = 32 * 1024 * 1024
+
+var errDirectory = errors.New("directory listing rejected by firmware")
+
+type FileEntry struct {
+	Name     string `json:"name"`
+	Size     int64  `json:"size"`
+	Modified string `json:"modified"`
+}
+
+func (c *Controller) listing(t *transaction) ([]FileEntry, error) {
+	return c.listingAt(t, listFiles, c.cfg.Directory)
+}
+func (c *Controller) listingAt(t *transaction, op intent, root string) ([]FileEntry, error) {
+	if err := c.dispatch(t.ctx, t, op, root); err != nil {
+		return nil, err
+	}
+	var data strings.Builder
+	for {
+		f, err := t.next()
+		if err != nil {
+			return nil, err
+		}
+		if c.wireProtocol() == "legacy" && f.Type == protocol.Text {
+			f.Type = protocol.ListData
+		}
+		switch f.Type {
+		case protocol.ListData:
+			if data.Len()+len(f.Data) > 1024*1024 {
+				return nil, errors.New("directory response too large")
+			}
+			data.Write(f.Data)
+		case protocol.ListError:
+			return nil, errDirectory
+		case protocol.ListEnd:
+			out := []FileEntry{}
+			for _, line := range strings.Split(data.String(), "\n") {
+				fields := strings.Fields(strings.TrimSpace(line))
+				if len(fields) == 0 {
+					continue
+				}
+				if len(fields) != 3 {
+					return nil, fmt.Errorf("malformed directory entry %q", line)
+				}
+				size, e := strconv.ParseInt(fields[1], 10, 64)
+				if e != nil || size < 0 {
+					return nil, errors.New("invalid file size")
+				}
+				out = append(out, FileEntry{strings.ReplaceAll(fields[0], "\x01", " "), size, fields[2]})
+			}
+			return out, nil
+		}
+	}
+}
+func (c *Controller) ListFiles(ctx context.Context) ([]FileEntry, error) {
+	if err := c.authorize(listFiles); err != nil {
+		return nil, err
+	}
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	var out []FileEntry
+	err := c.session.transaction(ctx, func(t *transaction) error {
+		if e := c.fresh(t); e != nil {
+			return e
+		}
+		var e error
+		out, e = c.listing(t)
+		return e
+	})
+	return out, err
+}
+func (c *Controller) simpleFile(t *transaction, op intent, name string) error {
+	if err := c.fresh(t); err != nil {
+		return err
+	}
+	if err := c.dispatch(t.ctx, t, op, name); err != nil {
+		return err
+	}
+	for {
+		f, e := t.next()
+		if e != nil {
+			return e
+		}
+		if f.Type == protocol.ListError {
+			return errors.New("file operation rejected")
+		}
+		if f.Type == protocol.ListEnd {
+			if c.wireProtocol() == "legacy" && op == makeDirectory {
+				_, err := readText(t, func(line string) bool { return strings.HasPrefix(line, "created directory ") })
+				return err
+			}
+			return nil
+		}
+	}
+}
+func (c *Controller) Upload(ctx context.Context, name string, data []byte) (File, error) {
+	if err := c.authorize(uploadFile); err != nil {
+		return File{}, err
+	}
+	if err := c.acquire(); err != nil {
+		return File{}, err
+	}
+	defer c.release()
+	return c.upload(ctx, name, data)
+}
+func (c *Controller) upload(ctx context.Context, name string, data []byte) (File, error) {
+	if len(data) == 0 || len(data) > MaxFileBytes {
+		return File{}, fmt.Errorf("file must contain 1–%d bytes", MaxFileBytes)
+	}
+	if path.Base(name) != name {
+		return File{}, errors.New("supply a filename, not a path")
+	}
+	if err := c.validatePath(c.cfg.Directory+"/"+name, false); err != nil {
+		return File{}, err
+	}
+	extension := path.Ext(name)
+	if len(extension) > 8 {
+		return File{}, errors.New("filename extension exceeds 8 characters")
+	}
+	remote := c.cfg.Directory + "/" + newID()[:24] + extension
+	if c.wireProtocol() == "legacy" && len(remote) > 63 {
+		return File{}, errors.New("legacy file paths must fit in 63 characters; choose a shorter dedicated directory")
+	}
+	if err := c.validatePath(remote, false); err != nil {
+		return File{}, err
+	}
+	sum := sha256.Sum256(data)
+	file := File{Path: remote, SHA256: fmt.Sprintf("%x", sum), Bytes: len(data)}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	err := c.session.transaction(ctx, func(t *transaction) error {
+		if err := c.fresh(t); err != nil {
+			return err
+		}
+		entries, err := c.listing(t)
+		if errors.Is(err, errDirectory) {
+			if err = c.simpleFile(t, makeDirectory, c.cfg.Directory); err != nil {
+				return err
+			}
+			entries, err = c.listing(t)
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name, path.Base(remote)) {
+				return errors.New("refusing to overwrite an existing file")
+			}
+		}
+		// Persist ownership before sending the transfer, including uncertain artifacts.
+		if err = c.store.saveFile(file); err != nil {
+			return err
+		}
+		if err = c.fresh(t); err != nil {
+			return err
+		}
+		return c.uploadWire(t, remote, data)
+	})
+	if err != nil {
+		return file, err
+	}
+	readback, err := c.download(ctx, remote)
+	if err != nil {
+		return file, err
+	}
+	if !bytes.Equal(data, readback) {
+		return file, errors.New("remote readback differs from uploaded bytes")
+	}
+	file.Verified = true
+	if err = c.store.saveFile(file); err != nil {
+		return file, err
+	}
+	c.Events.Publish("file_verified", file)
+	return file, nil
+}
+func (c *Controller) transferBegin() { c.transferMu.Lock(); c.transfer = true; c.transferMu.Unlock() }
+func (c *Controller) transferEnd(t *transaction, err *error) {
+	if *err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		if c.wireProtocol() == "legacy" {
+			_ = c.session.writeBytes(ctx, t.generation, []byte{0x16, 0x16})
+		} else {
+			_ = c.session.write(ctx, t.generation, protocol.Frame{Type: protocol.FileCancel, Data: []byte("ok\r\n")})
+		}
+		cancel()
+		c.session.mu.Lock()
+		conn := c.session.conn
+		c.session.mu.Unlock()
+		if conn != nil {
+			c.session.drop(conn, *err)
+		}
+	}
+	c.transferMu.Lock()
+	c.transfer = false
+	c.transferMu.Unlock()
+	c.session.mu.Lock()
+	c.session.legacyTransfer = false
+	c.session.mu.Unlock()
+}
+func (t *transaction) nextTransfer() (protocol.Frame, error) {
+	select {
+	case <-t.ctx.Done():
+		return protocol.Frame{}, t.ctx.Err()
+	case r := <-t.replies:
+		return r.frame, r.err
+	case <-time.After(2 * time.Second):
+		return protocol.Frame{}, errPacketTimeout
+	}
+}
+
+var errPacketTimeout = errors.New("transfer packet timeout")
+
+func (c *Controller) uploadWire(t *transaction, name string, data []byte) (err error) {
+	if c.wireProtocol() == "legacy" {
+		return c.uploadLegacy(t, name, data)
+	}
+	c.transferBegin()
+	defer c.transferEnd(t, &err)
+	if err = c.dispatch(t.ctx, t, uploadFile, name); err != nil {
+		return err
+	}
+	// The firmware enters its transfer reader asynchronously. Only metadata and
+	// numbered packets may be retried; never repeat the upload command.
+	checksum := md5.Sum(data)
+	last := protocol.Frame{Type: protocol.FileMD5, Data: []byte(fmt.Sprintf("%x", checksum))}
+	if err = t.send(last); err != nil {
+		return err
+	}
+	packets := uint32((len(data) + 8191) / 8192)
+	highest := uint32(0)
+	retries := 0
+	ended := false
+	var text string
+	for {
+		f, e := t.nextTransfer()
+		if errors.Is(e, errPacketTimeout) {
+			retries++
+			if retries > 3 {
+				return e
+			}
+			if e = t.send(last); e != nil {
+				return e
+			}
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		switch f.Type {
+		case protocol.Status:
+			r, e := protocol.ParseReport(string(f.Data))
+			if e == nil && r.State == "Alarm" {
+				return errors.New("alarm during upload; transfer interrupted")
+			}
+		case protocol.FileCancel:
+			return errors.New("firmware canceled upload")
+		case protocol.FileMD5:
+			retries++
+			last = protocol.Frame{Type: protocol.FileMD5, Data: []byte(fmt.Sprintf("%x", checksum))}
+			if err = t.send(last); err != nil {
+				return err
+			}
+		case protocol.FileView:
+			b := make([]byte, 6)
+			binary.BigEndian.PutUint32(b, packets)
+			binary.BigEndian.PutUint16(b[4:], 8192)
+			last = protocol.Frame{Type: protocol.FileView, Data: b}
+			if err = t.send(last); err != nil {
+				return err
+			}
+		case protocol.FileRetry:
+			retries++
+			if err = t.send(last); err != nil {
+				return err
+			}
+		case protocol.FileData:
+			if len(f.Data) != 4 {
+				return errors.New("invalid upload sequence request")
+			}
+			seq := binary.BigEndian.Uint32(f.Data)
+			if seq == 0 || seq > packets || seq > highest+1 {
+				return errors.New("out-of-order upload request")
+			}
+			if seq <= highest {
+				retries++
+			} else {
+				highest = seq
+				retries = 0
+			}
+			start := int(seq-1) * 8192
+			b := append(append([]byte(nil), f.Data...), data[start:min(start+8192, len(data))]...)
+			last = protocol.Frame{Type: protocol.FileData, Data: b}
+			if err = t.send(last); err != nil {
+				return err
+			}
+		case protocol.FileEnd:
+			if highest != packets {
+				return errors.New("premature upload completion")
+			}
+			ended = true
+		case protocol.Text:
+			text += string(f.Data)
+			if len(text) > 16384 {
+				return errors.New("transfer response too large")
+			}
+			if strings.Contains(strings.ToLower(text), "error:") || strings.Contains(strings.ToLower(text), "alarm:") {
+				return errors.New(strings.TrimSpace(text))
+			}
+			if ended && strings.Contains(text, "upload success") {
+				return nil
+			}
+		}
+		if retries > 3 {
+			return errors.New("upload retry limit exceeded")
+		}
+	}
+}
+func (c *Controller) Download(ctx context.Context, name string) ([]byte, error) {
+	if err := c.authorize(downloadFile); err != nil {
+		return nil, err
+	}
+	if err := c.acquire(); err != nil {
+		return nil, err
+	}
+	defer c.release()
+	return c.download(ctx, name)
+}
+func (c *Controller) download(ctx context.Context, name string) ([]byte, error) {
+	return c.downloadAs(ctx, name, downloadFile)
+}
+func (c *Controller) downloadAs(ctx context.Context, name string, op intent) (data []byte, err error) {
+	if err := c.authorize(op); err != nil {
+		return nil, err
+	}
+	if op == readConfiguration {
+		if _, err := configurationCommand(op, name, c.wireProtocol()); err != nil {
+			return nil, err
+		}
+		c.session.redact.Store(true)
+	}
+	if op == readFirmware {
+		if _, err := c.firmwareCommand(op, name); err != nil {
+			return nil, err
+		}
+	}
+	if op == downloadFile {
+		if err = c.validatePath(name, false); err != nil {
+			return nil, err
+		}
+		if _, err = c.store.file(name); err != nil {
+			return nil, fmt.Errorf("file not owned: %w", err)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	err = c.session.transaction(ctx, func(t *transaction) (err error) {
+		if err = c.fresh(t); err != nil {
+			return err
+		}
+		if c.wireProtocol() == "legacy" {
+			data, err = c.downloadLegacy(t, name, op)
+			return err
+		}
+		c.transferBegin()
+		defer c.transferEnd(t, &err)
+		if err = c.dispatch(ctx, t, op, name); err != nil {
+			return err
+		}
+		var packets, next uint32
+		var size uint16
+		retries := 0
+		stage := "md5"
+		last := protocol.Frame{Type: protocol.FileMD5, Data: []byte("ok\r\n")}
+		var text string
+		for {
+			f, e := t.nextTransfer()
+			if errors.Is(e, errPacketTimeout) {
+				retries++
+				if retries > 3 {
+					return e
+				}
+				if e = t.send(last); e != nil {
+					return e
+				}
+				continue
+			}
+			if e != nil {
+				return e
+			}
+			switch f.Type {
+			case protocol.Status:
+				r, e := protocol.ParseReport(string(f.Data))
+				if e == nil && r.State == "Alarm" {
+					return errors.New("alarm during download; transfer interrupted")
+				}
+			case protocol.FileCancel:
+				return errors.New("firmware canceled download")
+			case protocol.FileMD5:
+				if stage != "md5" {
+					continue
+				}
+				stage = "view"
+				last = protocol.Frame{Type: protocol.FileView, Data: []byte("ok\r\n")}
+				if err = t.send(last); err != nil {
+					return err
+				}
+			case protocol.FileView:
+				if stage != "view" {
+					continue
+				}
+				if len(f.Data) != 6 {
+					return errors.New("invalid file overview")
+				}
+				packets = binary.BigEndian.Uint32(f.Data)
+				size = binary.BigEndian.Uint16(f.Data[4:])
+				if size == 0 || size > 8192 || uint64(packets)*uint64(size) > MaxFileBytes {
+					return errors.New("file overview exceeds bounds")
+				}
+				next = 1
+				stage = "data"
+				if packets == 0 {
+					stage = "end"
+					last = protocol.Frame{Type: protocol.FileEnd, Data: []byte("ok\r\n")}
+				} else {
+					last = packetRequest(next)
+				}
+				if err = t.send(last); err != nil {
+					return err
+				}
+			case protocol.FileData:
+				if stage != "data" {
+					continue
+				}
+				if len(f.Data) < 4 || len(f.Data) > int(size)+4 {
+					return errors.New("invalid download packet size")
+				}
+				seq := binary.BigEndian.Uint32(f.Data)
+				if seq != next {
+					retries++
+					if retries > 3 {
+						return errors.New("download sequence mismatch")
+					}
+					if err = t.send(last); err != nil {
+						return err
+					}
+					continue
+				}
+				if seq < packets && len(f.Data) != int(size)+4 {
+					return errors.New("short intermediate download packet")
+				}
+				data = append(data, f.Data[4:]...)
+				next++
+				retries = 0
+				if seq == packets {
+					stage = "end"
+					last = protocol.Frame{Type: protocol.FileEnd, Data: []byte("ok\r\n")}
+				} else {
+					last = packetRequest(next)
+				}
+				if err = t.send(last); err != nil {
+					return err
+				}
+			case protocol.FileEnd:
+				if stage != "end" {
+					return errors.New("premature download end")
+				}
+				stage = "success"
+			case protocol.Text:
+				text += string(f.Data)
+				if len(text) > 16384 {
+					return errors.New("transfer response too large")
+				}
+				if strings.Contains(strings.ToLower(text), "error:") || strings.Contains(strings.ToLower(text), "alarm:") {
+					return errors.New(strings.TrimSpace(text))
+				}
+				if stage == "success" && strings.Contains(text, "download success") {
+					return nil
+				}
+			}
+		}
+	})
+	return data, err
+}
+func packetRequest(n uint32) protocol.Frame {
+	b := make([]byte, 4)
+	binary.BigEndian.PutUint32(b, n)
+	return protocol.Frame{Type: protocol.FileData, Data: b}
+}
+func (c *Controller) Delete(ctx context.Context, name string) error {
+	if err := c.authorize(deleteFile); err != nil {
+		return err
+	}
+	if err := c.validatePath(name, false); err != nil {
+		return err
+	}
+	if _, err := c.store.file(name); err != nil {
+		return errors.New("cannot delete a file not created by this service")
+	}
+	if err := c.acquire(); err != nil {
+		return err
+	}
+	defer c.release()
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	if err := c.session.transaction(ctx, func(t *transaction) error { return c.simpleFile(t, deleteFile, name) }); err != nil {
+		return err
+	}
+	return c.store.forgetFile(name)
+}

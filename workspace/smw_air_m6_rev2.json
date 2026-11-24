@@ -1,0 +1,2651 @@
+{
+  "id": "smw-air-m6-rev2-gen3-2025",
+  "plate_source": {
+    "url": "https://saundersmachineworks.com/cdn/shop/files/Makera_Carvera_Air_Fixture_Plate_MM.step",
+    "sha256": "9448b912e058de43393bc18d8e6a522a7f52fc23689038ec575fef0245a1aa37",
+    "revision": "Rev 2, drawing 2025-04-02; CAD 2025-04-02"
+  },
+  "vise_source": {
+    "url": "https://saundersmachineworks.com/cdn/shop/files/Gen3_Hobby_Mod_Vise_Metric.step",
+    "sha256": "e5948ffd5300e7cf046174121026d0d1127014cd4271d0f0f0a66965b71502a0",
+    "revision": "CAD 2025-03-12"
+  },
+  "units": "mm",
+  "plate_size": [
+    306,
+    222,
+    17.78
+  ],
+  "holes": [
+    {
+      "id": "M6-X053-Y011",
+      "position": [
+        53.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12573
+    },
+    {
+      "id": "M6-X073-Y011",
+      "position": [
+        73.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12810
+    },
+    {
+      "id": "M6-X113-Y011",
+      "position": [
+        113.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12811
+    },
+    {
+      "id": "M6-X133-Y011",
+      "position": [
+        133.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12812
+    },
+    {
+      "id": "M6-X173-Y011",
+      "position": [
+        173.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12813
+    },
+    {
+      "id": "M6-X193-Y011",
+      "position": [
+        193.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12814
+    },
+    {
+      "id": "M6-X213-Y011",
+      "position": [
+        213.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12815
+    },
+    {
+      "id": "M6-X233-Y011",
+      "position": [
+        233.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12816
+    },
+    {
+      "id": "M6-X253-Y011",
+      "position": [
+        253.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12817
+    },
+    {
+      "id": "M6-X273-Y011",
+      "position": [
+        273.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12818
+    },
+    {
+      "id": "M6-X293-Y011",
+      "position": [
+        293.0,
+        11.0,
+        0
+      ],
+      "step_entity": 12819
+    },
+    {
+      "id": "M6-X023-Y021",
+      "position": [
+        23.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12923
+    },
+    {
+      "id": "M6-X043-Y021",
+      "position": [
+        43.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12574
+    },
+    {
+      "id": "M6-X063-Y021",
+      "position": [
+        63.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12924
+    },
+    {
+      "id": "M6-X083-Y021",
+      "position": [
+        83.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12925
+    },
+    {
+      "id": "M6-X103-Y021",
+      "position": [
+        103.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12926
+    },
+    {
+      "id": "M6-X123-Y021",
+      "position": [
+        123.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12927
+    },
+    {
+      "id": "M6-X143-Y021",
+      "position": [
+        143.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12928
+    },
+    {
+      "id": "M6-X163-Y021",
+      "position": [
+        163.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12929
+    },
+    {
+      "id": "M6-X183-Y021",
+      "position": [
+        183.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12930
+    },
+    {
+      "id": "M6-X203-Y021",
+      "position": [
+        203.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12931
+    },
+    {
+      "id": "M6-X223-Y021",
+      "position": [
+        223.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12932
+    },
+    {
+      "id": "M6-X243-Y021",
+      "position": [
+        243.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12933
+    },
+    {
+      "id": "M6-X263-Y021",
+      "position": [
+        263.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12934
+    },
+    {
+      "id": "M6-X283-Y021",
+      "position": [
+        283.0,
+        21.0,
+        0
+      ],
+      "step_entity": 12935
+    },
+    {
+      "id": "M6-X013-Y031",
+      "position": [
+        13.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12795
+    },
+    {
+      "id": "M6-X033-Y031",
+      "position": [
+        33.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12796
+    },
+    {
+      "id": "M6-X053-Y031",
+      "position": [
+        53.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12797
+    },
+    {
+      "id": "M6-X073-Y031",
+      "position": [
+        73.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12798
+    },
+    {
+      "id": "M6-X093-Y031",
+      "position": [
+        93.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12799
+    },
+    {
+      "id": "M6-X113-Y031",
+      "position": [
+        113.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12800
+    },
+    {
+      "id": "M6-X133-Y031",
+      "position": [
+        133.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12801
+    },
+    {
+      "id": "M6-X153-Y031",
+      "position": [
+        153.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12802
+    },
+    {
+      "id": "M6-X173-Y031",
+      "position": [
+        173.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12803
+    },
+    {
+      "id": "M6-X193-Y031",
+      "position": [
+        193.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12804
+    },
+    {
+      "id": "M6-X213-Y031",
+      "position": [
+        213.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12805
+    },
+    {
+      "id": "M6-X233-Y031",
+      "position": [
+        233.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12806
+    },
+    {
+      "id": "M6-X253-Y031",
+      "position": [
+        253.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12807
+    },
+    {
+      "id": "M6-X273-Y031",
+      "position": [
+        273.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12808
+    },
+    {
+      "id": "M6-X293-Y031",
+      "position": [
+        293.0,
+        31.0,
+        0
+      ],
+      "step_entity": 12809
+    },
+    {
+      "id": "M6-X023-Y041",
+      "position": [
+        23.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12909
+    },
+    {
+      "id": "M6-X043-Y041",
+      "position": [
+        43.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12910
+    },
+    {
+      "id": "M6-X063-Y041",
+      "position": [
+        63.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12911
+    },
+    {
+      "id": "M6-X083-Y041",
+      "position": [
+        83.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12912
+    },
+    {
+      "id": "M6-X103-Y041",
+      "position": [
+        103.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12913
+    },
+    {
+      "id": "M6-X123-Y041",
+      "position": [
+        123.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12914
+    },
+    {
+      "id": "M6-X143-Y041",
+      "position": [
+        143.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12915
+    },
+    {
+      "id": "M6-X163-Y041",
+      "position": [
+        163.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12916
+    },
+    {
+      "id": "M6-X183-Y041",
+      "position": [
+        183.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12917
+    },
+    {
+      "id": "M6-X203-Y041",
+      "position": [
+        203.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12918
+    },
+    {
+      "id": "M6-X223-Y041",
+      "position": [
+        223.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12919
+    },
+    {
+      "id": "M6-X243-Y041",
+      "position": [
+        243.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12920
+    },
+    {
+      "id": "M6-X263-Y041",
+      "position": [
+        263.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12921
+    },
+    {
+      "id": "M6-X283-Y041",
+      "position": [
+        283.0,
+        41.0,
+        0
+      ],
+      "step_entity": 12922
+    },
+    {
+      "id": "M6-X033-Y051",
+      "position": [
+        33.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12785
+    },
+    {
+      "id": "M6-X053-Y051",
+      "position": [
+        53.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12786
+    },
+    {
+      "id": "M6-X073-Y051",
+      "position": [
+        73.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12787
+    },
+    {
+      "id": "M6-X093-Y051",
+      "position": [
+        93.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12788
+    },
+    {
+      "id": "M6-X133-Y051",
+      "position": [
+        133.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12572
+    },
+    {
+      "id": "M6-X153-Y051",
+      "position": [
+        153.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12611
+    },
+    {
+      "id": "M6-X193-Y051",
+      "position": [
+        193.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12789
+    },
+    {
+      "id": "M6-X213-Y051",
+      "position": [
+        213.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12790
+    },
+    {
+      "id": "M6-X233-Y051",
+      "position": [
+        233.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12791
+    },
+    {
+      "id": "M6-X253-Y051",
+      "position": [
+        253.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12792
+    },
+    {
+      "id": "M6-X273-Y051",
+      "position": [
+        273.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12793
+    },
+    {
+      "id": "M6-X293-Y051",
+      "position": [
+        293.0,
+        51.0,
+        0
+      ],
+      "step_entity": 12794
+    },
+    {
+      "id": "M6-X023-Y061",
+      "position": [
+        23.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12895
+    },
+    {
+      "id": "M6-X043-Y061",
+      "position": [
+        43.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12896
+    },
+    {
+      "id": "M6-X063-Y061",
+      "position": [
+        63.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12897
+    },
+    {
+      "id": "M6-X083-Y061",
+      "position": [
+        83.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12898
+    },
+    {
+      "id": "M6-X103-Y061",
+      "position": [
+        103.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12899
+    },
+    {
+      "id": "M6-X123-Y061",
+      "position": [
+        123.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12900
+    },
+    {
+      "id": "M6-X143-Y061",
+      "position": [
+        143.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12901
+    },
+    {
+      "id": "M6-X163-Y061",
+      "position": [
+        163.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12902
+    },
+    {
+      "id": "M6-X183-Y061",
+      "position": [
+        183.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12903
+    },
+    {
+      "id": "M6-X203-Y061",
+      "position": [
+        203.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12904
+    },
+    {
+      "id": "M6-X223-Y061",
+      "position": [
+        223.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12905
+    },
+    {
+      "id": "M6-X243-Y061",
+      "position": [
+        243.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12906
+    },
+    {
+      "id": "M6-X263-Y061",
+      "position": [
+        263.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12907
+    },
+    {
+      "id": "M6-X283-Y061",
+      "position": [
+        283.0,
+        61.0,
+        0
+      ],
+      "step_entity": 12908
+    },
+    {
+      "id": "M6-X013-Y071",
+      "position": [
+        13.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12774
+    },
+    {
+      "id": "M6-X033-Y071",
+      "position": [
+        33.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12775
+    },
+    {
+      "id": "M6-X053-Y071",
+      "position": [
+        53.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12776
+    },
+    {
+      "id": "M6-X073-Y071",
+      "position": [
+        73.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12577
+    },
+    {
+      "id": "M6-X093-Y071",
+      "position": [
+        93.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12612
+    },
+    {
+      "id": "M6-X113-Y071",
+      "position": [
+        113.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12777
+    },
+    {
+      "id": "M6-X133-Y071",
+      "position": [
+        133.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12778
+    },
+    {
+      "id": "M6-X153-Y071",
+      "position": [
+        153.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12779
+    },
+    {
+      "id": "M6-X193-Y071",
+      "position": [
+        193.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12780
+    },
+    {
+      "id": "M6-X213-Y071",
+      "position": [
+        213.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12781
+    },
+    {
+      "id": "M6-X233-Y071",
+      "position": [
+        233.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12782
+    },
+    {
+      "id": "M6-X253-Y071",
+      "position": [
+        253.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12569
+    },
+    {
+      "id": "M6-X273-Y071",
+      "position": [
+        273.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12783
+    },
+    {
+      "id": "M6-X293-Y071",
+      "position": [
+        293.0,
+        71.0,
+        0
+      ],
+      "step_entity": 12784
+    },
+    {
+      "id": "M6-X023-Y081",
+      "position": [
+        23.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12885
+    },
+    {
+      "id": "M6-X043-Y081",
+      "position": [
+        43.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12886
+    },
+    {
+      "id": "M6-X063-Y081",
+      "position": [
+        63.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12887
+    },
+    {
+      "id": "M6-X083-Y081",
+      "position": [
+        83.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12576
+    },
+    {
+      "id": "M6-X123-Y081",
+      "position": [
+        123.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12888
+    },
+    {
+      "id": "M6-X143-Y081",
+      "position": [
+        143.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12889
+    },
+    {
+      "id": "M6-X163-Y081",
+      "position": [
+        163.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12575
+    },
+    {
+      "id": "M6-X183-Y081",
+      "position": [
+        183.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12890
+    },
+    {
+      "id": "M6-X203-Y081",
+      "position": [
+        203.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12891
+    },
+    {
+      "id": "M6-X223-Y081",
+      "position": [
+        223.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12892
+    },
+    {
+      "id": "M6-X243-Y081",
+      "position": [
+        243.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12893
+    },
+    {
+      "id": "M6-X263-Y081",
+      "position": [
+        263.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12578
+    },
+    {
+      "id": "M6-X283-Y081",
+      "position": [
+        283.0,
+        81.0,
+        0
+      ],
+      "step_entity": 12894
+    },
+    {
+      "id": "M6-X033-Y091",
+      "position": [
+        33.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12762
+    },
+    {
+      "id": "M6-X053-Y091",
+      "position": [
+        53.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12763
+    },
+    {
+      "id": "M6-X073-Y091",
+      "position": [
+        73.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12764
+    },
+    {
+      "id": "M6-X093-Y091",
+      "position": [
+        93.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12570
+    },
+    {
+      "id": "M6-X113-Y091",
+      "position": [
+        113.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12765
+    },
+    {
+      "id": "M6-X133-Y091",
+      "position": [
+        133.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12766
+    },
+    {
+      "id": "M6-X153-Y091",
+      "position": [
+        153.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12767
+    },
+    {
+      "id": "M6-X173-Y091",
+      "position": [
+        173.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12768
+    },
+    {
+      "id": "M6-X193-Y091",
+      "position": [
+        193.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12769
+    },
+    {
+      "id": "M6-X213-Y091",
+      "position": [
+        213.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12770
+    },
+    {
+      "id": "M6-X233-Y091",
+      "position": [
+        233.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12771
+    },
+    {
+      "id": "M6-X253-Y091",
+      "position": [
+        253.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12772
+    },
+    {
+      "id": "M6-X273-Y091",
+      "position": [
+        273.0,
+        91.0,
+        0
+      ],
+      "step_entity": 12773
+    },
+    {
+      "id": "M6-X023-Y101",
+      "position": [
+        23.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12875
+    },
+    {
+      "id": "M6-X043-Y101",
+      "position": [
+        43.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12876
+    },
+    {
+      "id": "M6-X063-Y101",
+      "position": [
+        63.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12877
+    },
+    {
+      "id": "M6-X083-Y101",
+      "position": [
+        83.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12598
+    },
+    {
+      "id": "M6-X103-Y101",
+      "position": [
+        103.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12878
+    },
+    {
+      "id": "M6-X123-Y101",
+      "position": [
+        123.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12879
+    },
+    {
+      "id": "M6-X163-Y101",
+      "position": [
+        163.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12880
+    },
+    {
+      "id": "M6-X183-Y101",
+      "position": [
+        183.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12881
+    },
+    {
+      "id": "M6-X203-Y101",
+      "position": [
+        203.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12882
+    },
+    {
+      "id": "M6-X223-Y101",
+      "position": [
+        223.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12883
+    },
+    {
+      "id": "M6-X243-Y101",
+      "position": [
+        243.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12884
+    },
+    {
+      "id": "M6-X263-Y101",
+      "position": [
+        263.0,
+        101.0,
+        0
+      ],
+      "step_entity": 12597
+    },
+    {
+      "id": "M6-X033-Y111",
+      "position": [
+        33.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12749
+    },
+    {
+      "id": "M6-X053-Y111",
+      "position": [
+        53.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12750
+    },
+    {
+      "id": "M6-X073-Y111",
+      "position": [
+        73.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12751
+    },
+    {
+      "id": "M6-X093-Y111",
+      "position": [
+        93.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12613
+    },
+    {
+      "id": "M6-X113-Y111",
+      "position": [
+        113.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12752
+    },
+    {
+      "id": "M6-X133-Y111",
+      "position": [
+        133.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12753
+    },
+    {
+      "id": "M6-X153-Y111",
+      "position": [
+        153.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12754
+    },
+    {
+      "id": "M6-X173-Y111",
+      "position": [
+        173.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12755
+    },
+    {
+      "id": "M6-X193-Y111",
+      "position": [
+        193.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12756
+    },
+    {
+      "id": "M6-X213-Y111",
+      "position": [
+        213.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12757
+    },
+    {
+      "id": "M6-X233-Y111",
+      "position": [
+        233.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12758
+    },
+    {
+      "id": "M6-X253-Y111",
+      "position": [
+        253.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12759
+    },
+    {
+      "id": "M6-X273-Y111",
+      "position": [
+        273.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12760
+    },
+    {
+      "id": "M6-X293-Y111",
+      "position": [
+        293.0,
+        111.0,
+        0
+      ],
+      "step_entity": 12761
+    },
+    {
+      "id": "M6-X023-Y121",
+      "position": [
+        23.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12871
+    },
+    {
+      "id": "M6-X043-Y121",
+      "position": [
+        43.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12872
+    },
+    {
+      "id": "M6-X063-Y121",
+      "position": [
+        63.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12873
+    },
+    {
+      "id": "M6-X103-Y121",
+      "position": [
+        103.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12605
+    },
+    {
+      "id": "M6-X123-Y121",
+      "position": [
+        123.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12604
+    },
+    {
+      "id": "M6-X143-Y121",
+      "position": [
+        143.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12603
+    },
+    {
+      "id": "M6-X163-Y121",
+      "position": [
+        163.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12571
+    },
+    {
+      "id": "M6-X183-Y121",
+      "position": [
+        183.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12602
+    },
+    {
+      "id": "M6-X203-Y121",
+      "position": [
+        203.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12601
+    },
+    {
+      "id": "M6-X223-Y121",
+      "position": [
+        223.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12600
+    },
+    {
+      "id": "M6-X243-Y121",
+      "position": [
+        243.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12599
+    },
+    {
+      "id": "M6-X283-Y121",
+      "position": [
+        283.0,
+        121.0,
+        0
+      ],
+      "step_entity": 12874
+    },
+    {
+      "id": "M6-X013-Y131",
+      "position": [
+        13.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12735
+    },
+    {
+      "id": "M6-X033-Y131",
+      "position": [
+        33.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12736
+    },
+    {
+      "id": "M6-X053-Y131",
+      "position": [
+        53.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12737
+    },
+    {
+      "id": "M6-X073-Y131",
+      "position": [
+        73.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12738
+    },
+    {
+      "id": "M6-X113-Y131",
+      "position": [
+        113.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12739
+    },
+    {
+      "id": "M6-X133-Y131",
+      "position": [
+        133.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12740
+    },
+    {
+      "id": "M6-X153-Y131",
+      "position": [
+        153.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12741
+    },
+    {
+      "id": "M6-X173-Y131",
+      "position": [
+        173.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12742
+    },
+    {
+      "id": "M6-X193-Y131",
+      "position": [
+        193.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12743
+    },
+    {
+      "id": "M6-X213-Y131",
+      "position": [
+        213.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12744
+    },
+    {
+      "id": "M6-X233-Y131",
+      "position": [
+        233.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12745
+    },
+    {
+      "id": "M6-X253-Y131",
+      "position": [
+        253.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12746
+    },
+    {
+      "id": "M6-X273-Y131",
+      "position": [
+        273.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12747
+    },
+    {
+      "id": "M6-X293-Y131",
+      "position": [
+        293.0,
+        131.0,
+        0
+      ],
+      "step_entity": 12748
+    },
+    {
+      "id": "M6-X023-Y141",
+      "position": [
+        23.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12858
+    },
+    {
+      "id": "M6-X043-Y141",
+      "position": [
+        43.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12859
+    },
+    {
+      "id": "M6-X063-Y141",
+      "position": [
+        63.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12860
+    },
+    {
+      "id": "M6-X083-Y141",
+      "position": [
+        83.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12861
+    },
+    {
+      "id": "M6-X123-Y141",
+      "position": [
+        123.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12862
+    },
+    {
+      "id": "M6-X143-Y141",
+      "position": [
+        143.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12863
+    },
+    {
+      "id": "M6-X163-Y141",
+      "position": [
+        163.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12864
+    },
+    {
+      "id": "M6-X183-Y141",
+      "position": [
+        183.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12865
+    },
+    {
+      "id": "M6-X203-Y141",
+      "position": [
+        203.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12866
+    },
+    {
+      "id": "M6-X223-Y141",
+      "position": [
+        223.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12867
+    },
+    {
+      "id": "M6-X243-Y141",
+      "position": [
+        243.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12868
+    },
+    {
+      "id": "M6-X263-Y141",
+      "position": [
+        263.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12869
+    },
+    {
+      "id": "M6-X283-Y141",
+      "position": [
+        283.0,
+        141.0,
+        0
+      ],
+      "step_entity": 12870
+    },
+    {
+      "id": "M6-X013-Y151",
+      "position": [
+        13.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12720
+    },
+    {
+      "id": "M6-X033-Y151",
+      "position": [
+        33.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12721
+    },
+    {
+      "id": "M6-X053-Y151",
+      "position": [
+        53.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12722
+    },
+    {
+      "id": "M6-X073-Y151",
+      "position": [
+        73.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12723
+    },
+    {
+      "id": "M6-X093-Y151",
+      "position": [
+        93.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12724
+    },
+    {
+      "id": "M6-X113-Y151",
+      "position": [
+        113.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12725
+    },
+    {
+      "id": "M6-X133-Y151",
+      "position": [
+        133.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12726
+    },
+    {
+      "id": "M6-X153-Y151",
+      "position": [
+        153.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12727
+    },
+    {
+      "id": "M6-X173-Y151",
+      "position": [
+        173.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12728
+    },
+    {
+      "id": "M6-X193-Y151",
+      "position": [
+        193.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12729
+    },
+    {
+      "id": "M6-X213-Y151",
+      "position": [
+        213.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12730
+    },
+    {
+      "id": "M6-X233-Y151",
+      "position": [
+        233.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12731
+    },
+    {
+      "id": "M6-X253-Y151",
+      "position": [
+        253.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12732
+    },
+    {
+      "id": "M6-X273-Y151",
+      "position": [
+        273.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12733
+    },
+    {
+      "id": "M6-X293-Y151",
+      "position": [
+        293.0,
+        151.0,
+        0
+      ],
+      "step_entity": 12734
+    },
+    {
+      "id": "M6-X023-Y161",
+      "position": [
+        23.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12844
+    },
+    {
+      "id": "M6-X043-Y161",
+      "position": [
+        43.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12845
+    },
+    {
+      "id": "M6-X063-Y161",
+      "position": [
+        63.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12846
+    },
+    {
+      "id": "M6-X083-Y161",
+      "position": [
+        83.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12847
+    },
+    {
+      "id": "M6-X103-Y161",
+      "position": [
+        103.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12848
+    },
+    {
+      "id": "M6-X123-Y161",
+      "position": [
+        123.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12849
+    },
+    {
+      "id": "M6-X143-Y161",
+      "position": [
+        143.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12850
+    },
+    {
+      "id": "M6-X163-Y161",
+      "position": [
+        163.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12851
+    },
+    {
+      "id": "M6-X183-Y161",
+      "position": [
+        183.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12852
+    },
+    {
+      "id": "M6-X203-Y161",
+      "position": [
+        203.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12853
+    },
+    {
+      "id": "M6-X223-Y161",
+      "position": [
+        223.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12854
+    },
+    {
+      "id": "M6-X243-Y161",
+      "position": [
+        243.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12855
+    },
+    {
+      "id": "M6-X263-Y161",
+      "position": [
+        263.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12856
+    },
+    {
+      "id": "M6-X283-Y161",
+      "position": [
+        283.0,
+        161.0,
+        0
+      ],
+      "step_entity": 12857
+    },
+    {
+      "id": "M6-X013-Y171",
+      "position": [
+        13.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12705
+    },
+    {
+      "id": "M6-X033-Y171",
+      "position": [
+        33.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12706
+    },
+    {
+      "id": "M6-X053-Y171",
+      "position": [
+        53.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12707
+    },
+    {
+      "id": "M6-X073-Y171",
+      "position": [
+        73.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12708
+    },
+    {
+      "id": "M6-X093-Y171",
+      "position": [
+        93.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12709
+    },
+    {
+      "id": "M6-X113-Y171",
+      "position": [
+        113.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12710
+    },
+    {
+      "id": "M6-X133-Y171",
+      "position": [
+        133.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12711
+    },
+    {
+      "id": "M6-X153-Y171",
+      "position": [
+        153.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12712
+    },
+    {
+      "id": "M6-X173-Y171",
+      "position": [
+        173.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12713
+    },
+    {
+      "id": "M6-X193-Y171",
+      "position": [
+        193.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12714
+    },
+    {
+      "id": "M6-X213-Y171",
+      "position": [
+        213.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12715
+    },
+    {
+      "id": "M6-X233-Y171",
+      "position": [
+        233.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12716
+    },
+    {
+      "id": "M6-X253-Y171",
+      "position": [
+        253.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12717
+    },
+    {
+      "id": "M6-X273-Y171",
+      "position": [
+        273.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12718
+    },
+    {
+      "id": "M6-X293-Y171",
+      "position": [
+        293.0,
+        171.0,
+        0
+      ],
+      "step_entity": 12719
+    },
+    {
+      "id": "M6-X023-Y181",
+      "position": [
+        23.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12832
+    },
+    {
+      "id": "M6-X043-Y181",
+      "position": [
+        43.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12833
+    },
+    {
+      "id": "M6-X063-Y181",
+      "position": [
+        63.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12834
+    },
+    {
+      "id": "M6-X083-Y181",
+      "position": [
+        83.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12835
+    },
+    {
+      "id": "M6-X103-Y181",
+      "position": [
+        103.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12836
+    },
+    {
+      "id": "M6-X123-Y181",
+      "position": [
+        123.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12837
+    },
+    {
+      "id": "M6-X163-Y181",
+      "position": [
+        163.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12838
+    },
+    {
+      "id": "M6-X183-Y181",
+      "position": [
+        183.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12839
+    },
+    {
+      "id": "M6-X203-Y181",
+      "position": [
+        203.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12840
+    },
+    {
+      "id": "M6-X223-Y181",
+      "position": [
+        223.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12841
+    },
+    {
+      "id": "M6-X243-Y181",
+      "position": [
+        243.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12842
+    },
+    {
+      "id": "M6-X263-Y181",
+      "position": [
+        263.0,
+        181.0,
+        0
+      ],
+      "step_entity": 12843
+    },
+    {
+      "id": "M6-X033-Y191",
+      "position": [
+        33.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12692
+    },
+    {
+      "id": "M6-X053-Y191",
+      "position": [
+        53.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12693
+    },
+    {
+      "id": "M6-X073-Y191",
+      "position": [
+        73.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12694
+    },
+    {
+      "id": "M6-X093-Y191",
+      "position": [
+        93.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12695
+    },
+    {
+      "id": "M6-X113-Y191",
+      "position": [
+        113.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12696
+    },
+    {
+      "id": "M6-X133-Y191",
+      "position": [
+        133.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12697
+    },
+    {
+      "id": "M6-X173-Y191",
+      "position": [
+        173.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12698
+    },
+    {
+      "id": "M6-X193-Y191",
+      "position": [
+        193.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12699
+    },
+    {
+      "id": "M6-X213-Y191",
+      "position": [
+        213.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12700
+    },
+    {
+      "id": "M6-X233-Y191",
+      "position": [
+        233.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12701
+    },
+    {
+      "id": "M6-X253-Y191",
+      "position": [
+        253.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12702
+    },
+    {
+      "id": "M6-X273-Y191",
+      "position": [
+        273.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12703
+    },
+    {
+      "id": "M6-X293-Y191",
+      "position": [
+        293.0,
+        191.0,
+        0
+      ],
+      "step_entity": 12704
+    },
+    {
+      "id": "M6-X023-Y201",
+      "position": [
+        23.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12607
+    },
+    {
+      "id": "M6-X043-Y201",
+      "position": [
+        43.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12820
+    },
+    {
+      "id": "M6-X063-Y201",
+      "position": [
+        63.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12821
+    },
+    {
+      "id": "M6-X083-Y201",
+      "position": [
+        83.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12822
+    },
+    {
+      "id": "M6-X103-Y201",
+      "position": [
+        103.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12823
+    },
+    {
+      "id": "M6-X123-Y201",
+      "position": [
+        123.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12824
+    },
+    {
+      "id": "M6-X143-Y201",
+      "position": [
+        143.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12825
+    },
+    {
+      "id": "M6-X163-Y201",
+      "position": [
+        163.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12826
+    },
+    {
+      "id": "M6-X183-Y201",
+      "position": [
+        183.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12827
+    },
+    {
+      "id": "M6-X203-Y201",
+      "position": [
+        203.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12828
+    },
+    {
+      "id": "M6-X223-Y201",
+      "position": [
+        223.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12829
+    },
+    {
+      "id": "M6-X243-Y201",
+      "position": [
+        243.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12830
+    },
+    {
+      "id": "M6-X263-Y201",
+      "position": [
+        263.0,
+        201.0,
+        0
+      ],
+      "step_entity": 12831
+    },
+    {
+      "id": "M6-X013-Y211",
+      "position": [
+        13.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12614
+    },
+    {
+      "id": "M6-X033-Y211",
+      "position": [
+        33.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12679
+    },
+    {
+      "id": "M6-X053-Y211",
+      "position": [
+        53.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12680
+    },
+    {
+      "id": "M6-X073-Y211",
+      "position": [
+        73.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12681
+    },
+    {
+      "id": "M6-X093-Y211",
+      "position": [
+        93.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12682
+    },
+    {
+      "id": "M6-X113-Y211",
+      "position": [
+        113.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12683
+    },
+    {
+      "id": "M6-X133-Y211",
+      "position": [
+        133.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12684
+    },
+    {
+      "id": "M6-X153-Y211",
+      "position": [
+        153.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12685
+    },
+    {
+      "id": "M6-X173-Y211",
+      "position": [
+        173.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12686
+    },
+    {
+      "id": "M6-X193-Y211",
+      "position": [
+        193.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12687
+    },
+    {
+      "id": "M6-X213-Y211",
+      "position": [
+        213.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12688
+    },
+    {
+      "id": "M6-X233-Y211",
+      "position": [
+        233.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12689
+    },
+    {
+      "id": "M6-X253-Y211",
+      "position": [
+        253.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12690
+    },
+    {
+      "id": "M6-X273-Y211",
+      "position": [
+        273.0,
+        211.0,
+        0
+      ],
+      "step_entity": 12691
+    }
+  ],
+  "fixed_bolts": [
+    [
+      -60.0,
+      -12.3165
+    ],
+    [
+      60.0,
+      -12.3165
+    ]
+  ],
+  "fixed_pins": [
+    [
+      -60.0,
+      7.6835
+    ],
+    [
+      60.0,
+      7.6835
+    ]
+  ],
+  "adjustable_slot_ends": [
+    [
+      -60.0,
+      -129.87786
+    ],
+    [
+      -60.0,
+      -109.87786
+    ],
+    [
+      60.0,
+      -129.87786
+    ],
+    [
+      60.0,
+      -109.87786
+    ]
+  ],
+  "components": [
+    {
+      "id": "fixed-base",
+      "min": [
+        -66.85788,
+        -24.9174,
+        -0.0
+      ],
+      "max": [
+        66.85788,
+        24.9174,
+        15.027118
+      ]
+    },
+    {
+      "id": "fixed-jaw",
+      "min": [
+        -47.752,
+        -39.3256,
+        12.7
+      ],
+      "max": [
+        47.752,
+        19.8374,
+        27.051
+      ]
+    },
+    {
+      "id": "adjustable-base",
+      "min": [
+        -66.85788,
+        -150.893325,
+        0.0
+      ],
+      "max": [
+        66.85788,
+        -101.1174,
+        16.026891
+      ]
+    },
+    {
+      "id": "adjustable-jaw",
+      "min": [
+        -47.752,
+        -150.893325,
+        12.7
+      ],
+      "max": [
+        47.752,
+        -91.730325,
+        27.051
+      ]
+    }
+  ],
+  "support_height_mm": 25.4,
+  "minimum_opening_mm": 5,
+  "notes": [
+    "Nominal M6 coordinates extracted from 281 vertical tap-drill surfaces (5.035 mm modeled diameter); classification checked against SMW Rev 2 drawing. Not a filled regular grid.",
+    "STEP length units are inches, converted exactly by 25.4. Plate coordinates add (153,111) to vendor XY.",
+    "Fixed base bolt centers are 120 mm apart; locating pins are 20 mm behind the bolts. Adjustable base has two 6 mm wide slots with 20 mm center travel.",
+    "Opening is the gap between CAD parallel ledge tips. Inserts are absent from supplied STEP; their contact offsets and installed clamping dimensions remain unverified.",
+    "Physical plate revision, pin fits, bolt engagement, installation and machine registration remain unverified."
+  ]
+}

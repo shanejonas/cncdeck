@@ -1,0 +1,15 @@
+{
+  "units": "mm",
+  "distance_mode": "G90",
+  "plane": "G17",
+  "coordinate_system": "G54",
+  "machine_position_mm": [0, 0, 0],
+  "work_offsets_mm": {"G54": [0, 0, 0]},
+  "g92_mm": [0, 0, 0],
+  "tlo_mm": 0,
+  "limits": {
+    "X": {"minimum_mm": -100, "maximum_mm": 100, "max_feed_mm_min": 1000},
+    "Y": {"minimum_mm": -100, "maximum_mm": 100, "max_feed_mm_min": 1000},
+    "Z": {"minimum_mm": -100, "maximum_mm": 100, "max_feed_mm_min": 500}
+  }
+}

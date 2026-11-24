@@ -1,0 +1,9 @@
+{
+  "axis": "X",
+  "distance": 1,
+  "feed": 60,
+  "units": "mm",
+  "coordinate_frame": "machine",
+  "minimum": -10,
+  "maximum": 10
+}

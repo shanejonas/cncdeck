@@ -1,0 +1,10 @@
+{
+  "axis": "Z",
+  "direction": -1,
+  "travel": 10,
+  "feed": 60,
+  "retract": 2,
+  "units": "mm",
+  "coordinate_frame": "G54",
+  "tool": "wired-touchplate"
+}

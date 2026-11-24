@@ -1,0 +1,17 @@
+/* Default CNCdeck theme: the approved orange-on-black palette. */
+:root{color:#f3f0eb!important;background:#0b0b0d!important;--panel:#171719;--line:#363639;--muted:#b4b0aa;--green:#ff8a36;--amber:#edc46a;--red:#ff8480}
+body{background:radial-gradient(ellipse at 90% 0,#1c1713 0,transparent 45%),#0b0b0d!important}
+.sidebar{background:#0c0c0ef5!important}.brand{color:#f3f0eb!important}.brand-mark{background:#ff8a36!important;color:#211006!important}
+button,.button{color:#211006}button:hover:not(:disabled),.button:hover{background:#ffaa65}
+button.secondary,.button.secondary{background:#232326!important;color:#eeeae5!important;border-color:#46464a!important}button.secondary:hover:not(:disabled){background:#303034!important}
+button.quiet{background:transparent!important;color:#b4b0aa!important;border-color:#363639!important}button:disabled{background:#27272b!important;color:#aaa5a0!important;border-color:#3a3a3f!important}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline-color:#ffad6d!important}
+nav a:hover{background:#202023!important;color:#f3f0eb!important}nav a[aria-current=page]{background:#2c1d13!important;color:#ff9b52!important;box-shadow:inset 2px 0 #ff8a36!important}
+.dot.live{background:#ff8a36!important;box-shadow:0 0 0 4px #ff8a361a!important}
+.badge{background:#2a1c13!important;border-color:#765032!important;color:#ffac70!important}.badge.neutral{background:#202023!important;border-color:#363639!important;color:#b4b0aa!important}.badge.warn{background:#282216!important;color:#edc46a!important;border-color:#65532d!important}.badge.bad{background:#341d1b!important;border-color:#68332e!important;color:#ff8480!important}
+.panel{background:linear-gradient(140deg,#1b1b1e,#141416)!important}.metric,.axis,pre,code,.step-list li{background:#111113!important;border-color:#363639!important;color:#d5d1ca!important}.metric-value,.empty strong{color:#f3f0eb!important}
+label{color:#d2cec8!important}input,select,textarea{background:#101012!important;color:#f3f0eb!important;border-color:#45454a!important}input[type=checkbox]{accent-color:#ff8a36!important}
+.result,.ws-note.good{background:#2a1c13!important;color:#edcdb5!important;border-color:#ff8a36!important}.checks li,td,th,footer{border-color:#363639!important}footer{color:#aaa59f!important}
+.ws-stage,.ws-canvas{background:#101012!important}.ws-toolbar{background:#19191c!important}.ws-toolbar button[aria-pressed=true]{background:#302014!important;color:#ffa35f!important;border-color:#b56b37!important}.ws-inspector,.ws-card{background:#171719!important}.ws-tabs button[aria-selected=true]{background:#352315!important;color:#ffa35f!important}
+.ws-legend,.ws-view-label,.ws-scale,.ws-stage-foot,.ws-tag,.ws-status-text{color:#bbb7b1!important}.ws-inspector .ws-label{color:#c4beb7!important}.ws-inspector p,.ws-card p,.ws-card li,.ws-model-row small{color:#b4b0aa!important}.ws-note{background:#292318!important;color:#d8c7a6!important;border-color:#c29b57!important}.ws-result{background:#101012!important;color:#d9d4cc!important}.ws-stock-stat{color:#e4bf8e!important}.ws-stock-stat small{color:#b4b0aa!important}
+.ws-fixture-key{background:#aaa9a6!important}.ws-origin-key{background:#ff8a36!important}

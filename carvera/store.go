@@ -1,0 +1,227 @@
+package carvera
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Observation struct {
+	At     time.Time `json:"at"`
+	State  string    `json:"state"`
+	Detail string    `json:"detail,omitempty"`
+}
+type Record struct {
+	ID              string          `json:"id"`
+	Kind            string          `json:"kind"`
+	Target          string          `json:"target"`
+	State           string          `json:"state"`
+	RequestedAction string          `json:"requested_action,omitempty"`
+	JobID           string          `json:"job_id,omitempty"`
+	File            string          `json:"file,omitempty"`
+	Name            string          `json:"name,omitempty"`
+	RequiredTools   []int           `json:"required_tools,omitempty"`
+	SHA256          string          `json:"sha256,omitempty"`
+	Error           string          `json:"error,omitempty"`
+	Result          json.RawMessage `json:"result,omitempty"`
+	Observations    []Observation   `json:"observations"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+type File struct {
+	Path     string `json:"path"`
+	SHA256   string `json:"sha256"`
+	Bytes    int    `json:"bytes"`
+	Verified bool   `json:"verified"`
+}
+type store struct {
+	db     *sql.DB
+	target string
+	lock   *os.File
+}
+
+func newID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
+func openStore(name, target string) (*store, error) {
+	var dbLock *os.File
+	if name == "" {
+		name = ":memory:"
+	}
+	if name != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			return nil, err
+		}
+		var err error
+		dbLock, err = lockFile(name + ".lock")
+		if err != nil {
+			return nil, err
+		}
+	}
+	db, err := sql.Open("sqlite", name)
+	if err != nil {
+		if dbLock != nil {
+			dbLock.Close()
+		}
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+	CREATE TABLE IF NOT EXISTS settings (target TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,key));
+ CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, target TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+	CREATE TABLE IF NOT EXISTS requests (target TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(target,scope,key));
+	CREATE TABLE IF NOT EXISTS files (target TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,path));`)
+	if err != nil {
+		db.Close()
+		if dbLock != nil {
+			dbLock.Close()
+		}
+		return nil, err
+	}
+	return &store{db: db, target: target, lock: dbLock}, nil
+}
+func (s *store) close() {
+	s.db.Close()
+	if s.lock != nil {
+		s.lock.Close()
+	}
+}
+func (s *store) save(r *Record) error {
+	r.UpdatedAt = time.Now().UTC()
+	if r.CreatedAt.IsZero() {
+		r.CreatedAt = r.UpdatedAt
+	}
+	r.Target = s.target
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO records(id,target,kind,data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data`, r.ID, s.target, r.Kind, string(b))
+	return err
+}
+func (s *store) get(id string) (Record, error) {
+	var b string
+	err := s.db.QueryRow(`SELECT data FROM records WHERE id=? AND target=?`, id, s.target).Scan(&b)
+	if err != nil {
+		return Record{}, err
+	}
+	var r Record
+	err = json.Unmarshal([]byte(b), &r)
+	return r, err
+}
+func (s *store) list(kind string) ([]Record, error) {
+	rows, err := s.db.Query(`SELECT data FROM records WHERE target=? AND (?='' OR kind=?) ORDER BY id`, s.target, kind, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Record{}
+	for rows.Next() {
+		var b string
+		var r Record
+		if err = rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(b), &r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+func terminal(state string) bool {
+	switch state {
+	case "completed", "failed", "canceled", "halted", "unknown", "ready", "superseded":
+		return true
+	}
+	return false
+}
+func (s *store) reconcile() error {
+	rows, err := s.list("")
+	if err != nil {
+		return err
+	}
+	for _, r := range rows {
+		if !terminal(r.State) {
+			r.State = "unknown"
+			r.Error = "service restarted before a terminal result; no action was replayed"
+			r.Observations = append(r.Observations, Observation{time.Now().UTC(), r.State, r.Error})
+			if err = s.save(&r); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+func (s *store) request(scope, key, fingerprint string) (Record, bool, error) {
+	if key == "" || len(key) > 200 {
+		return Record{}, false, fmt.Errorf("idempotency key must contain 1–200 characters")
+	}
+	var id, previous string
+	err := s.db.QueryRow(`SELECT id,fingerprint FROM requests WHERE target=? AND scope=? AND key=?`, s.target, scope, key).Scan(&id, &previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, false, nil
+	}
+	if err != nil {
+		return Record{}, false, err
+	}
+	if previous != fingerprint {
+		return Record{}, false, fmt.Errorf("idempotency key reused with different input")
+	}
+	r, err := s.get(id)
+	return r, true, err
+}
+func (s *store) remember(scope, key, fp, id string) error {
+	_, err := s.db.Exec(`INSERT INTO requests(target,scope,key,fingerprint,id) VALUES(?,?,?,?,?)`, s.target, scope, key, fp, id)
+	return err
+}
+func (s *store) saveFile(f File) error {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO files(target,path,data) VALUES(?,?,?) ON CONFLICT(target,path) DO UPDATE SET data=excluded.data`, s.target, f.Path, string(b))
+	return err
+}
+func (s *store) file(name string) (File, error) {
+	var b string
+	err := s.db.QueryRow(`SELECT data FROM files WHERE target=? AND path=?`, s.target, name).Scan(&b)
+	if err != nil {
+		return File{}, err
+	}
+	var f File
+	err = json.Unmarshal([]byte(b), &f)
+	return f, err
+}
+func (s *store) forgetFile(name string) error {
+	_, err := s.db.Exec(`DELETE FROM files WHERE target=? AND path=?`, s.target, name)
+	return err
+}
+
+func (s *store) setting(key string, value any) error {
+	var b string
+	if err := s.db.QueryRow(`SELECT data FROM settings WHERE target=? AND key=?`, s.target, key).Scan(&b); err != nil {
+		return err
+	}
+	return json.Unmarshal([]byte(b), value)
+}
+func (s *store) setSetting(key string, value any) error {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO settings(target,key,data) VALUES(?,?,?) ON CONFLICT(target,key) DO UPDATE SET data=excluded.data`, s.target, key, b)
+	return err
+}
