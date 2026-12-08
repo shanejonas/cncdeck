@@ -270,7 +270,71 @@ function stockAngleCard(state, { fmt, date }) {
       </div>
     </form>
     ${resultBox}
+    ${hostRotateSection(state, { fmt })}
   </section>`;
+}
+
+function hostRotateSection(state, { fmt }) {
+  const measuredAngle = state.stockAngleResult?.angle_degrees;
+  const draft = state.gcodeRotateDraft || {};
+  const angleVal = draft.angle_degrees !== undefined
+    ? draft.angle_degrees
+    : (Number.isFinite(measuredAngle) ? Number(measuredAngle.toFixed(4)) : 1.5);
+  const originX = draft.origin_x ?? 0;
+  const originY = draft.origin_y ?? 0;
+  const gcodeText = draft.gcode ?? '';
+  const rot = state.gcodeRotateResult;
+  const rep = rot?.report;
+
+  const output = rot ? `<div class="result section-space">
+    <div class="panel-head">
+      <strong>Rotated G-code ready (${rep?.angle_degrees >= 0 ? '+' : ''}${fmt(rep?.angle_degrees, 4)}°)</strong>
+      <div class="actions">
+        <button type="button" class="secondary" data-action="copy-rotated-gcode">Copy G-code</button>
+        <button type="button" class="secondary" data-action="download-rotated-gcode">Download rotated .nc</button>
+      </div>
+    </div>
+    <dl class="kv">
+      <dt>Origin XY</dt><dd class="mono">${(rep?.origin_xy_mm || [originX, originY]).map(v => fmt(v, 3)).join(', ')} mm</dd>
+      <dt>Moves rotated</dt><dd class="mono">${esc(rep?.rotated_moves ?? 0)}</dd>
+      <dt>G17 arcs rotated</dt><dd class="mono">${esc(rep?.rotated_arcs ?? 0)}</dd>
+      <dt>G53 skipped</dt><dd class="mono">${esc(rep?.skipped_machine_moves ?? 0)}</dd>
+    </dl>
+    ${rep?.notes?.length ? `<ul class="bullet-list">${rep.notes.slice(0, 6).map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+    <details><summary>Preview rotated G-code</summary><pre>${esc((rot.program || '').slice(0, 8000))}</pre></details>
+  </div>` : '';
+
+  return `<div class="metro-host-rotate section-space">
+    <div class="panel-head">
+      <h3>Rotate G-code XY (Host-Side)</h3>
+      ${Number.isFinite(measuredAngle) ? `<button type="button" class="quiet" data-action="use-measured-skew">Use measured ${measuredAngle >= 0 ? '+' : ''}${fmt(measuredAngle, 3)}°</button>` : '<span class="badge neutral">Carvera G10 L2 R fallback</span>'}
+    </div>
+    <p class="fine">Rotates XY work moves and G17 I/J arc centers on the host when Smoothieware firmware does not support G10 L2 R rotation.</p>
+    <form id="gcode-rotate-form">
+      <div class="form-grid three">
+        <div>
+          <label for="rotate-angle-deg">Angle (° CCW)</label>
+          <input id="rotate-angle-deg" name="angle_degrees" type="number" min="-360" max="360" step="any" value="${esc(angleVal)}" required>
+        </div>
+        <div>
+          <label for="rotate-origin-x">Origin X (mm)</label>
+          <input id="rotate-origin-x" name="origin_x" type="number" step="any" value="${esc(originX)}" required>
+        </div>
+        <div>
+          <label for="rotate-origin-y">Origin Y (mm)</label>
+          <input id="rotate-origin-y" name="origin_y" type="number" step="any" value="${esc(originY)}" required>
+        </div>
+      </div>
+      <div class="field">
+        <label for="rotate-program">G-code to rotate</label>
+        <textarea id="rotate-program" name="gcode" rows="4" spellcheck="false" placeholder="G21 G90 G17 G54&#10;G0 X10 Y10 Z5&#10;G1 Z-1 F120&#10;G1 X50 Y10 F400&#10;G2 X50 Y30 I0 J10 F350&#10;M30" required>${esc(gcodeText)}</textarea>
+      </div>
+      <div class="actions">
+        <button type="submit" class="secondary">Rotate G-code XY</button>
+      </div>
+    </form>
+    ${output}
+  </div>`;
 }
 
 function faiCard(state, { fmt, date }) {

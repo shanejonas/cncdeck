@@ -10,6 +10,7 @@ const TOOL_KINDS = [
   ['facemill', 'Facemill'],
   ['vbit', 'V-bit'],
   ['engraver', 'Engraver'],
+  ['threadmill', 'Threadmill'],
   ['probe_3d', '3D Probe'],
   ['probe_z', 'Wired Z probe'],
 ];
@@ -33,6 +34,10 @@ export function blankToolDefinition(nextNumber = 1) {
     stickout_mm: 20,
     flutes: 2,
     corner_radius_mm: 0,
+    pitch_mm: 0,
+    pitch_min_mm: 0,
+    tip_angle_deg: 0,
+    single_form: false,
     holder_diameter_mm: 16,
     holder_length_mm: 30,
     material: 'carbide',
@@ -63,6 +68,7 @@ function kindLabel(kind) {
 function toolEditorForm(draft) {
   if (!draft) return '';
   const editing = !!draft._editing;
+  const openThreadFields = draft.kind === 'threadmill' || draft.kind === 'chamfer' || draft.kind === 'vbit' || draft.kind === 'drill' || Number(draft.pitch_mm) > 0 || Number(draft.tip_angle_deg) > 0 || !!draft.single_form;
   return `<form id="tool-library-form" class="tool-library-form">
     <div class="panel-head">
       <h3>${editing ? `Edit ${toolLabel(draft.number)}` : 'Add tool to library'}</h3>
@@ -114,6 +120,27 @@ function toolEditorForm(draft) {
         </select>
       </div>
     </div>
+    <details id="tl-threadmill-details" class="tl-advanced-details" ${openThreadFields ? 'open' : ''}>
+      <summary>Threadmill &amp; tip-angle geometry (optional)</summary>
+      <div class="form-grid three">
+        <div>
+          <label for="tl-pitch-mm">Thread pitch (mm)</label>
+          <input id="tl-pitch-mm" name="pitch_mm" type="number" min="0" max="25" step="any" value="${esc(draft.pitch_mm ?? 0)}" placeholder="e.g. 1.0">
+        </div>
+        <div>
+          <label for="tl-pitch-min-mm">Min pitch (mm)</label>
+          <input id="tl-pitch-min-mm" name="pitch_min_mm" type="number" min="0" max="25" step="any" value="${esc(draft.pitch_min_mm ?? 0)}" placeholder="e.g. 0.5">
+        </div>
+        <div>
+          <label for="tl-tip-angle">Tip / thread angle (°)</label>
+          <input id="tl-tip-angle" name="tip_angle_deg" type="number" min="0" max="180" step="any" value="${esc(draft.tip_angle_deg ?? 0)}" placeholder="60° thread / 90° V / 118° drill">
+        </div>
+      </div>
+      <label class="inline-check">
+        <input id="tl-single-form" name="single_form" type="checkbox" ${draft.single_form ? 'checked' : ''}>
+        <span>Single-form threadmill (supports pitch range pitch_min_mm–pitch_mm)</span>
+      </label>
+    </details>
     <div class="form-grid three">
       <div>
         <label for="tl-holder-dia">Holder diameter (mm)</label>
@@ -144,7 +171,10 @@ export function toolLibraryPanel(state, {fmt, date}) {
       : '<span class="fine">Uncalibrated</span>';
     const geometry = `Ø${fmt(t.diameter_mm, 2)} · L${fmt(t.stickout_mm, 1)} mm` +
       (t.flutes ? ` · ${t.flutes}F` : '') +
-      (t.corner_radius_mm > 0 ? ` · R${fmt(t.corner_radius_mm, 2)}` : '');
+      (t.corner_radius_mm > 0 ? ` · R${fmt(t.corner_radius_mm, 2)}` : '') +
+      (t.pitch_mm > 0 ? ` · P${t.pitch_min_mm > 0 ? fmt(t.pitch_min_mm, 2) + '–' : ''}${fmt(t.pitch_mm, 2)}` : '') +
+      (t.tip_angle_deg > 0 ? ` · ${fmt(t.tip_angle_deg, 0)}°` : '') +
+      (t.single_form ? ' · 1-form' : '');
     const holder = `Ø${fmt(t.holder_diameter_mm, 1)} × ${fmt(t.holder_length_mm, 1)} mm`;
     const usage = `${formatCutTime(t.usage_seconds)} · ${t.job_count || 0} jobs`;
     return `<tr>

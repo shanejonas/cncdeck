@@ -640,3 +640,254 @@ M30
 	}
 }
 
+func TestEngagementAngleSlotStepoverAndCornerSpike(t *testing.T) {
+	setup := testSimSetup(80, 80, 20)
+	tool := CutTool{
+		Number:        1,
+		Kind:          "endmill",
+		DiameterMM:    4.0,
+		FluteLengthMM: 12.0,
+		StickoutMM:    20.0,
+		Flutes:        2,
+		ToolMaterial:  "carbide",
+	}
+
+	// Pass 1 (line 6): full 180-deg slot along Y=0 from X=-20 to X=+15.
+	// Pass 2 (line 8): 25% stepover (1.0 mm in +Y -> analytical 60 deg) along Y=1.0 from X=+15 to X=-15.
+	// Pass 3 (line 10): 20% stepover (0.8 mm in +Y -> analytical 53.1 deg) along Y=1.8 from X=-15 to X=+20,
+	//   which runs past X=+15 into the uncut stock wall -> internal-corner engagement spike > 110 deg!
+	prog := []byte(`G21 G90 G17 G54
+T1 M6
+S12000 M3
+G0 X-20 Y0 Z5
+G1 Z-1.0 F100
+G1 X15 Y0 F400
+G1 X15 Y1.0 F400
+G1 X-15 Y1.0 F400
+G1 X-15 Y1.8 F400
+G1 X20 Y1.8 F400
+G0 Z5
+M5
+M30
+`)
+
+	res, err := SimulateCut(setup, prog, CutSimOptions{
+		ResolutionMM: 0.25,
+		Material:     "aluminum_6061",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut failed: %v", err)
+	}
+
+	byLine := map[int]MoveCutStat{}
+	for _, st := range res.MoveStats {
+		byLine[st.Line] = st
+	}
+
+	slotStat, ok := byLine[6]
+	if !ok {
+		t.Fatalf("missing MoveCutStat for full-slot line 6")
+	}
+	if slotStat.EngagementAngleDeg < 165.0 || slotStat.EngagementAngleDeg > 180.0 {
+		t.Errorf("full slot EngagementAngleDeg = %.2f, want in [165, 180]", slotStat.EngagementAngleDeg)
+	}
+	if slotStat.CuttingForceN <= 0 || slotStat.SpindlePowerW <= 0 || slotStat.DeflectionMM <= 0 {
+		t.Errorf("expected positive physics metrics on full slot, got force=%.2f power=%.2f defl=%.5f",
+			slotStat.CuttingForceN, slotStat.SpindlePowerW, slotStat.DeflectionMM)
+	}
+
+	// Verify StartPlate and EndPlate match setup.WorkOrigin transform.
+	wantStart := setup.WorkOrigin.Apply(Vec3{-20, 0, -1})
+	wantEnd := setup.WorkOrigin.Apply(Vec3{15, 0, -1})
+	if norm(sub(slotStat.StartPlate, wantStart)) > 1e-6 || norm(sub(slotStat.EndPlate, wantEnd)) > 1e-6 {
+		t.Errorf("plate endpoints = (%v -> %v), want (%v -> %v)", slotStat.StartPlate, slotStat.EndPlate, wantStart, wantEnd)
+	}
+
+	lightStat, ok := byLine[8]
+	if !ok {
+		t.Fatalf("missing MoveCutStat for 25%% stepover line 8")
+	}
+	if lightStat.EngagementAngleDeg < 45.0 || lightStat.EngagementAngleDeg > 75.0 {
+		t.Errorf("25%% stepover EngagementAngleDeg = %.2f, want ~60 deg (in [45, 75])", lightStat.EngagementAngleDeg)
+	}
+	if lightStat.CuttingForceN >= slotStat.CuttingForceN {
+		t.Errorf("expected 25%% stepover force (%.2f N) < full-slot force (%.2f N)", lightStat.CuttingForceN, slotStat.CuttingForceN)
+	}
+
+	cornerStat, ok := byLine[10]
+	if !ok {
+		t.Fatalf("missing MoveCutStat for internal-corner line 10")
+	}
+	if cornerStat.EngagementAngleDeg <= 110.0 {
+		t.Errorf("internal-corner pass EngagementAngleDeg = %.2f, want > 110 deg", cornerStat.EngagementAngleDeg)
+	}
+
+	foundCornerWarn := false
+	for _, w := range res.Warnings {
+		if w.Code == "corner_engagement_spike" && w.Line == 10 {
+			foundCornerWarn = true
+			if w.Metric <= w.Limit {
+				t.Errorf("corner_engagement_spike metric %.2f should exceed limit %.2f", w.Metric, w.Limit)
+			}
+		}
+	}
+	if !foundCornerWarn {
+		t.Errorf("expected corner_engagement_spike warning on line 10; warnings = %+v", res.Warnings)
+	}
+	if res.PeakEngagementDeg < 165.0 || res.PeakForceN <= 0 || res.PeakPowerW <= 0 || res.PeakDeflectionMM <= 0 {
+		t.Errorf("expected populated result peaks, got eng=%.1f force=%.2f power=%.2f defl=%.5f",
+			res.PeakEngagementDeg, res.PeakForceN, res.PeakPowerW, res.PeakDeflectionMM)
+	}
+}
+
+func TestDeflectionScalingStickoutDiameterAndMaterial(t *testing.T) {
+	setup := testSimSetup(60, 40, 20)
+	prog := []byte(`
+G21 G90 G17 G54
+T1 M6
+S12000 M3
+G0 X-15 Y0 Z5
+G1 Z-1.0 F100
+G1 X15 Y0 F600
+G0 Z5
+M5
+M30
+`)
+
+	runSim := func(tool CutTool) CutSimResult {
+		t.Helper()
+		res, err := SimulateCut(setup, prog, CutSimOptions{
+			ResolutionMM: 0.25,
+			Material:     "aluminum_6061",
+			DefaultTool:  tool,
+		})
+		if err != nil {
+			t.Fatalf("SimulateCut(%+v) failed: %v", tool, err)
+		}
+		return res
+	}
+
+	shortCarbide := runSim(CutTool{Number: 1, Kind: "endmill", DiameterMM: 3.175, StickoutMM: 15.0, Flutes: 2, ToolMaterial: "carbide"})
+	longCarbide := runSim(CutTool{Number: 1, Kind: "endmill", DiameterMM: 3.175, StickoutMM: 30.0, Flutes: 2, ToolMaterial: "carbide"})
+	shortHSS := runSim(CutTool{Number: 1, Kind: "endmill", DiameterMM: 3.175, StickoutMM: 15.0, Flutes: 2, ToolMaterial: "hss"})
+	largeDiaCarbide := runSim(CutTool{Number: 1, Kind: "endmill", DiameterMM: 6.35, StickoutMM: 15.0, Flutes: 2, ToolMaterial: "carbide"})
+
+	if shortCarbide.PeakDeflectionMM <= 0 {
+		t.Fatalf("expected positive PeakDeflectionMM, got %.6f", shortCarbide.PeakDeflectionMM)
+	}
+
+	// Doubling stickout L from 15 to 30 mm must scale cantilever deflection by L^3 = 8.0x.
+	stickoutRatio := longCarbide.PeakDeflectionMM / shortCarbide.PeakDeflectionMM
+	if math.Abs(stickoutRatio-8.0) > 0.05 {
+		t.Errorf("stickout 2x deflection ratio = %.4f, want 8.0 (L^3 scaling)", stickoutRatio)
+	}
+
+	// HSS (210 GPa) vs Carbide (600 GPa) must scale deflection by 600/210 ≈ 2.857x.
+	matRatio := shortHSS.PeakDeflectionMM / shortCarbide.PeakDeflectionMM
+	wantMatRatio := 600.0 / 210.0
+	if math.Abs(matRatio-wantMatRatio) > 0.05 {
+		t.Errorf("HSS/carbide deflection ratio = %.4f, want %.4f", matRatio, wantMatRatio)
+	}
+
+	// Doubling diameter D from 3.175 to 6.35 mm reduces deflection by D^4 = 16x at the same force.
+	diaRatio := shortCarbide.PeakDeflectionMM / largeDiaCarbide.PeakDeflectionMM
+	if diaRatio < 14.0 || diaRatio > 18.0 {
+		t.Errorf("half-diameter deflection ratio = %.4f, want ~16.0 (1/D^4 scaling)", diaRatio)
+	}
+
+	// Long 30 mm stickout on 3.175 mm carbide cutting 1 mm slot at F600 in 6061 must exceed 0.04 mm warning.
+	foundDeflWarn := false
+	for _, w := range longCarbide.Warnings {
+		if w.Code == "excessive_deflection" {
+			foundDeflWarn = true
+			if w.Metric <= 0.04 || w.Limit != 0.04 {
+				t.Errorf("malformed excessive_deflection warning: %+v", w)
+			}
+		}
+	}
+	if !foundDeflWarn {
+		t.Errorf("expected excessive_deflection warning for 30 mm stickout (peak=%.4f mm); warnings=%+v",
+			longCarbide.PeakDeflectionMM, longCarbide.Warnings)
+	}
+}
+
+func TestDexelSpindlePowerLimitAndThreadmill(t *testing.T) {
+	setup := testSimSetup(60, 40, 20)
+
+	// Aggressive 2.5 mm deep full slot with 6 mm tool at 12000 RPM, F1200 in 6061 exceeds 180 W Carvera Air limit.
+	heavyProg := []byte(`
+G21 G90 G17 G54
+T1 M6
+S12000 M3
+G0 X-15 Y0 Z5
+G1 Z-2.5 F100
+G1 X15 Y0 F1200
+G0 Z5
+M5
+M30
+`)
+	res, err := SimulateCut(setup, heavyProg, CutSimOptions{
+		ResolutionMM: 0.5,
+		Material:     "aluminum_6061",
+		DefaultTool:  CutTool{Number: 1, Kind: "endmill", DiameterMM: 6.0, StickoutMM: 20.0, Flutes: 2},
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut failed: %v", err)
+	}
+	if res.PeakPowerW <= 180.0 {
+		t.Fatalf("expected PeakPowerW > 180 W for heavy 6061 slot, got %.2f W", res.PeakPowerW)
+	}
+	foundPowerWarn := false
+	for _, w := range res.Warnings {
+		if w.Code == "spindle_power_limit" {
+			foundPowerWarn = true
+			if w.Limit != 180.0 || w.Metric <= 180.0 {
+				t.Errorf("malformed spindle_power_limit warning: %+v", w)
+			}
+		}
+	}
+	if !foundPowerWarn {
+		t.Errorf("expected spindle_power_limit warning; warnings=%+v", res.Warnings)
+	}
+
+	// Verify threadmill kind is supported and treated as cylindrical cutter profile.
+	mildProg := []byte(`
+G21 G90 G17 G54
+T1 M6
+S10000 M3
+G0 X-10 Y0 Z5
+G1 Z-2.0 F100
+G1 X10 Y0 F300
+G0 Z5
+M5
+M30
+`)
+	tmRes, err := SimulateCut(setup, mildProg, CutSimOptions{
+		ResolutionMM: 0.25,
+		Material:     "delrin",
+		DefaultTool:  CutTool{Number: 1, Kind: "threadmill", DiameterMM: 4.0, Flutes: 3},
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(threadmill) failed: %v", err)
+	}
+	emRes, err := SimulateCut(setup, mildProg, CutSimOptions{
+		ResolutionMM: 0.25,
+		Material:     "delrin",
+		DefaultTool:  CutTool{Number: 1, Kind: "endmill", DiameterMM: 4.0, Flutes: 3},
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(endmill) failed: %v", err)
+	}
+	if math.Abs(tmRes.RemovedVolumeMM3-emRes.RemovedVolumeMM3) > 1e-6 {
+		t.Errorf("threadmill volume %.3f != flat endmill volume %.3f", tmRes.RemovedVolumeMM3, emRes.RemovedVolumeMM3)
+	}
+
+	// Invalid tool_material must return an error.
+	if _, err := SimulateCut(setup, mildProg, CutSimOptions{
+		DefaultTool: CutTool{Number: 1, Kind: "endmill", DiameterMM: 4.0, ToolMaterial: "unobtanium"},
+	}); err == nil {
+		t.Errorf("expected error for unsupported tool_material")
+	}
+}
+

@@ -72,6 +72,16 @@ func (a *cli) run(args []string) (err error) {
 		return a.metrologyCommand(args[1:])
 	case "restart-plan":
 		return a.restartPlanCommand(args[1:])
+	case "camcraft":
+		return a.camcraftCommand(args[1:])
+	case "optimize-feed":
+		return a.optimizeFeedCommand(args[1:])
+	case "rotate-gcode":
+		return a.rotateGCodeCommand(args[1:])
+	case "simulate-op2":
+		return a.simulateOp2Command(args[1:])
+	case "vision":
+		return a.visionCommand(args[1:])
 	case "inputs", "config", "profile", "firmware":
 		if len(args) < 2 || args[1] == "--help" || args[1] == "-h" {
 			return a.help(args[0])

@@ -15,6 +15,7 @@ import (
 
 const (
 	MaxBytes          = 32 * 1024 * 1024
+	maxRecordedMoves  = 100000
 	assumedRapidMMMin = 2000.0
 )
 
@@ -52,8 +53,11 @@ type Action struct {
 	Value *float64 `json:"value,omitempty"`
 }
 
-// ArcParams describes an interpreted XY (G17) circular or helical arc.
+// ArcParams describes an interpreted circular or helical arc in G17 (XY),
+// G18 (ZX), or G19 (YZ). Center and angles are expressed in the plane's
+// right-handed (u, v) axes: G17=(X,Y), G18=(Z,X), G19=(Y,Z).
 type ArcParams struct {
+	Plane      string     `json:"plane,omitempty"`
 	Center     [2]float64 `json:"center_mm"`
 	Radius     float64    `json:"radius_mm"`
 	Clockwise  bool       `json:"clockwise"`
@@ -197,6 +201,9 @@ type inspector struct {
 	units, distance, plane, coord, motion, feedMode string
 	machine, work                                   point
 	tlo                                             *float64
+	pendingToolChangeTLO                            bool
+	postM6UnknownAxis                               [3]bool
+	notedPendingTLO                                 bool
 	feed                                            *float64
 	spindleSpeed                                    *float64
 	spindleStopped                                  bool
@@ -244,11 +251,15 @@ func rangeValue(e **Extent, v float64) {
 		(*e).Max = math.Max((*e).Max, v)
 	}
 }
-func (p *inspector) offset(axis int) *float64 {
+func (p *inspector) hasBaseOffsets() bool {
 	v := p.setup.WorkOffsets[p.coord]
-	if len(v) < 3 || len(p.setup.G92) < 3 || p.setup.Rotations[p.coord] != 0 {
+	return len(v) >= 3 && len(p.setup.G92) >= 3 && p.setup.Rotations[p.coord] == 0
+}
+func (p *inspector) offset(axis int) *float64 {
+	if !p.hasBaseOffsets() {
 		return nil
 	}
+	v := p.setup.WorkOffsets[p.coord]
 	result := v[axis] - p.setup.G92[axis]
 	if axis == 2 {
 		if p.tlo == nil {
@@ -309,7 +320,11 @@ func (p *inspector) record(line int, work, machine point) {
 			}
 		}
 		if machine[i] == nil {
-			p.report.GeometryComplete = false
+			allowPendingZ := i == 2 && p.pendingToolChangeTLO && work[2] != nil && p.hasBaseOffsets()
+			allowPostM6Axis := p.pendingToolChangeTLO && work[i] == nil && p.postM6UnknownAxis[i] && p.hasBaseOffsets()
+			if !allowPendingZ && !allowPostM6Axis {
+				p.report.GeometryComplete = false
+			}
 			continue
 		}
 		v := *machine[i]
@@ -378,7 +393,7 @@ func Inspect(data []byte, setup Setup) (Report, error) {
 		}
 	}
 	p := inspector{setup: setup, units: setup.Units, distance: setup.DistanceMode, plane: setup.Plane, coord: setup.CoordinateSystem, tlo: setup.TLO, activeSeg: -1, geometry: true, feedMode: "G94", unitSet: map[string]bool{}, wcsSet: map[string]bool{}, tools: map[int]bool{}, limitsMissing: map[string]bool{}}
-	p.report = Report{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), GeometryComplete: true, MachineBounds: map[string]Extent{}, WorkBounds: map[string]map[string]Extent{}, Actions: []Action{}, Issues: []Issue{}, Notes: []string{"Inspection sends no machine commands. Geometry covers linear moves and XY arcs with supported modal state. Unknown commands can invalidate subsequent estimates. No stock, fixture, cutter, backlash or collision model is included. Current setup values are a snapshot, not a guarantee of later execution state."}}
+	p.report = Report{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), GeometryComplete: true, MachineBounds: map[string]Extent{}, WorkBounds: map[string]map[string]Extent{}, Actions: []Action{}, Issues: []Issue{}, Notes: []string{"Inspection sends no machine commands. Geometry covers linear moves and G17/G18/G19 circular or helical arcs with supported modal state. Unknown commands can invalidate subsequent estimates. No stock, fixture, cutter, backlash or collision model is included. Current setup values are a snapshot, not a guarantee of later execution state."}}
 	if len(setup.MachinePosition) == 3 {
 		for i, v := range setup.MachinePosition {
 			p.machine[i] = ptr(v)
@@ -572,6 +587,12 @@ func (p *inspector) block(line int, ws []word) {
 		} else {
 			p.issue(line, "tool_change", "Manual tool change requires a physical tool-setter TLO check before cutting", false)
 			p.tlo = nil
+			p.pendingToolChangeTLO = true
+			p.postM6UnknownAxis = [3]bool{true, true, true}
+			if !p.notedPendingTLO {
+				p.report.Notes = append(p.report.Notes, "Post-M6 machine-Z limits depend on physical M490.2 tool-setter measurement at tool change.")
+				p.notedPendingTLO = true
+			}
 			p.machine = point{}
 			p.work = point{}
 			if p.currentTool != nil {
@@ -668,6 +689,7 @@ func (p *inspector) block(line int, ws []word) {
 			if p.distance == "G91" {
 				if start[i] == nil {
 					end[i] = nil
+					p.postM6UnknownAxis[i] = false
 					continue
 				}
 				v += *start[i]
@@ -711,7 +733,7 @@ func (p *inspector) block(line int, ws []word) {
 		seg.EndLine = line
 	}
 	if p.setup.IncludeMoves {
-		if len(p.report.Moves) < 10000 {
+		if len(p.report.Moves) < maxRecordedMoves {
 			mv := Move{
 				Line:               line,
 				Motion:             p.motion,
@@ -743,18 +765,27 @@ func (p *inspector) block(line int, ws []word) {
 		p.work = end
 		p.machine = p.convert(end, true)
 	}
+	for i := 0; i < 3; i++ {
+		if p.work[i] != nil {
+			p.postM6UnknownAxis[i] = false
+		}
+	}
 }
 
 func segmentDurationSeconds(motion string, start, end point, arcParams *ArcParams, feed *float64) float64 {
 	var dist float64
 	if arcParams != nil {
-		dz := 0.0
-		if start[2] != nil && end[2] != nil {
-			dz = *end[2] - *start[2]
-		} else if start[2] != nil || end[2] != nil {
+		_, _, wAxis, _, _, _, ok := arcPlaneAxes(arcParams.Plane)
+		if !ok {
+			wAxis = 2
+		}
+		dw := 0.0
+		if start[wAxis] != nil && end[wAxis] != nil {
+			dw = *end[wAxis] - *start[wAxis]
+		} else if start[wAxis] != nil || end[wAxis] != nil {
 			return 0
 		}
-		dist = math.Hypot(arcParams.Radius*arcParams.Sweep, dz)
+		dist = math.Hypot(arcParams.Radius*arcParams.Sweep, dw)
 	} else {
 		var d [3]float64
 		for i := 0; i < 3; i++ {
@@ -787,53 +818,70 @@ func angle(v float64) float64 {
 	}
 	return v
 }
+
+// arcPlaneAxes returns the right-handed (u, v) in-plane axes, helical axis w,
+// center offset word letters for u and v, and the rejected offset letter.
+func arcPlaneAxes(plane string) (uAxis, vAxis, wAxis int, uKey, vKey, badKey byte, ok bool) {
+	switch plane {
+	case "G17":
+		return 0, 1, 2, 'I', 'J', 'K', true
+	case "G18":
+		return 2, 0, 1, 'K', 'I', 'J', true
+	case "G19":
+		return 1, 2, 0, 'J', 'K', 'I', true
+	default:
+		return 0, 0, 0, 0, 0, 0, false
+	}
+}
+
 func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane string) ([]point, *ArcParams, error) {
-	if plane != "G17" {
-		return nil, nil, errors.New("only XY (G17) arcs are modeled")
+	uAxis, vAxis, wAxis, uKey, vKey, badKey, ok := arcPlaneAxes(plane)
+	if !ok {
+		return nil, nil, errors.New("arc requires a known plane (G17, G18, or G19)")
 	}
-	if start[0] == nil || start[1] == nil || end[0] == nil || end[1] == nil {
-		return nil, nil, errors.New("arc start and end XY must be known")
+	if start[uAxis] == nil || start[vAxis] == nil || end[uAxis] == nil || end[vAxis] == nil {
+		return nil, nil, fmt.Errorf("arc start and end coordinates must be known for %s", plane)
 	}
-	if _, ok := v['K']; ok {
-		return nil, nil, errors.New("K is not supported for XY arcs")
+	if _, bad := v[badKey]; bad {
+		return nil, nil, fmt.Errorf("%c is not supported for %s arcs", badKey, plane)
 	}
-	x0, y0, x1, y1 := *start[0], *start[1], *end[0], *end[1]
-	i, iok := v['I']
-	j, jok := v['J']
+	u0, v0, u1, v1 := *start[uAxis], *start[vAxis], *end[uAxis], *end[vAxis]
+	ou, ouok := v[uKey]
+	ov, ovok := v[vKey]
 	r, rok := v['R']
-	cx, cy := x0+i*scale, y0+j*scale
-	sweepFor := func(cx, cy float64) float64 {
-		a0, a1 := math.Atan2(y0-cy, x0-cx), math.Atan2(y1-cy, x1-cx)
+	cu, cv := u0+ou*scale, v0+ov*scale
+	sweepFor := func(cu, cv float64) float64 {
+		a0, a1 := math.Atan2(v0-cv, u0-cu), math.Atan2(v1-cv, u1-cu)
 		if cw {
 			return angle(a0 - a1)
 		}
 		return angle(a1 - a0)
 	}
 	if rok {
-		if iok || jok {
-			return nil, nil, errors.New("arc mixes R and I/J")
+		if ouok || ovok {
+			return nil, nil, fmt.Errorf("arc mixes R and %c/%c", uKey, vKey)
 		}
 		r *= scale
-		dx, dy := x1-x0, y1-y0
-		d := math.Hypot(dx, dy)
+		du, dv := u1-u0, v1-v0
+		d := math.Hypot(du, dv)
 		if d == 0 || r == 0 || d > 2*math.Abs(r)+1e-6 {
 			return nil, nil, errors.New("invalid radius arc")
 		}
 		h := math.Sqrt(math.Max(0, r*r-d*d/4))
-		cx, cy = (x0+x1)/2-dy/d*h, (y0+y1)/2+dx/d*h
-		if (sweepFor(cx, cy) > math.Pi) != (r < 0) {
-			cx, cy = (x0+x1)/2+dy/d*h, (y0+y1)/2-dx/d*h
+		cu, cv = (u0+u1)/2-dv/d*h, (v0+v1)/2+du/d*h
+		if (sweepFor(cu, cv) > math.Pi) != (r < 0) {
+			cu, cv = (u0+u1)/2+dv/d*h, (v0+v1)/2-du/d*h
 		}
-	} else if !iok && !jok {
+	} else if !ouok && !ovok {
 		return nil, nil, errors.New("arc lacks center or radius")
 	}
-	radius := math.Hypot(x0-cx, y0-cy)
-	if radius == 0 || math.Abs(math.Hypot(x1-cx, y1-cy)-radius) > math.Max(0.005, radius*0.0001) {
+	radius := math.Hypot(u0-cu, v0-cv)
+	if radius == 0 || math.Abs(math.Hypot(u1-cu, v1-cv)-radius) > math.Max(0.005, radius*0.0001) {
 		return nil, nil, errors.New("arc radius differs between start and end")
 	}
-	a0 := math.Atan2(y0-cy, x0-cx)
-	sweep := sweepFor(cx, cy)
-	if !rok && math.Hypot(x1-x0, y1-y0) < 1e-9 {
+	a0 := math.Atan2(v0-cv, u0-cu)
+	sweep := sweepFor(cu, cv)
+	if !rok && math.Hypot(u1-u0, v1-v0) < 1e-9 {
 		sweep = 2 * math.Pi
 	}
 	out := []point{start, end}
@@ -844,15 +892,18 @@ func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane str
 			d = angle(a0 - a)
 		}
 		if d <= sweep+1e-9 {
-			q := point{ptr(cx + radius*math.Cos(a)), ptr(cy + radius*math.Sin(a)), nil}
-			if start[2] != nil && end[2] != nil && sweep > 0 {
-				q[2] = ptr(*start[2] + (*end[2]-*start[2])*d/sweep)
+			var q point
+			q[uAxis] = ptr(cu + radius*math.Cos(a))
+			q[vAxis] = ptr(cv + radius*math.Sin(a))
+			if start[wAxis] != nil && end[wAxis] != nil && sweep > 0 {
+				q[wAxis] = ptr(*start[wAxis] + (*end[wAxis]-*start[wAxis])*d/sweep)
 			}
 			out = append(out, q)
 		}
 	}
 	params := &ArcParams{
-		Center:     [2]float64{cx, cy},
+		Plane:      plane,
+		Center:     [2]float64{cu, cv},
 		Radius:     radius,
 		Clockwise:  cw,
 		StartAngle: a0,

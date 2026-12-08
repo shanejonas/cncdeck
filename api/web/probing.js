@@ -82,7 +82,11 @@ export function updateOverrideLive(status) {
 }
 
 export async function fetchCameraDataURL(headersFn) {
-  const res = await fetch('/camera/snapshot', {
+  return fetchImageAsDataURL('/camera/snapshot', headersFn);
+}
+
+export async function fetchImageAsDataURL(url, headersFn) {
+  const res = await fetch(url, {
     method: 'GET',
     credentials: 'omit',
     redirect: 'error',
@@ -90,13 +94,13 @@ export async function fetchCameraDataURL(headersFn) {
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) {
-    throw new Error(`Camera snapshot failed (${res.status})`);
+    throw new Error(`Image fetch failed (${res.status})`);
   }
   const blob = await res.blob();
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to decode camera snapshot'));
+    reader.onerror = () => reject(new Error('Failed to decode image'));
     reader.readAsDataURL(blob);
   });
 }
@@ -382,8 +386,66 @@ function cameraPanel(state, time) {
   </section>`;
 }
 
+const VISION_STAGES = [
+  ['manual', 'Manual'],
+  ['pre_probe', 'Pre-probe'],
+  ['post_tool_change', 'Post-tool change'],
+  ['pre_start', 'Pre-start'],
+  ['mid_cut', 'Mid-cut'],
+  ['completed', 'Completed'],
+];
+
+function visionCheckpointsPanel(state, date) {
+  const list = Array.isArray(state.visionCheckpoints) ? state.visionCheckpoints : [];
+  const imgMap = state.checkpointImages || {};
+  const configured = !!state.cameraStatus?.configured;
+
+  const cards = list.length
+    ? `<div class="vision-filmstrip" id="vision-filmstrip">${list.map(cp => {
+        const dataUrl = imgMap[cp.id];
+        const stageLabel = VISION_STAGES.find(([id]) => id === cp.stage)?.[1] || cp.stage || 'manual';
+        const meta = [
+          cp.machine_state || '',
+          cp.active_tool != null ? `T${cp.active_tool}` : '',
+        ].filter(Boolean).join(' · ');
+        return `<article class="vision-card">
+          <div class="vision-thumb-wrap">
+            ${dataUrl
+              ? `<img class="vision-thumb" data-checkpoint-img="${esc(cp.id)}" src="${esc(dataUrl)}" alt="Checkpoint ${esc(stageLabel)}">`
+              : `<div class="vision-thumb-placeholder" data-checkpoint-img="${esc(cp.id)}">Loading…</div>`}
+            <span class="badge vision-stage-badge">${esc(stageLabel)}</span>
+          </div>
+          <div class="vision-card-body">
+            <time class="mono">${esc(date(cp.captured_at))}</time>
+            ${meta ? `<small class="mono">${esc(meta)}</small>` : ''}
+            ${cp.notes ? `<p>${esc(cp.notes)}</p>` : ''}
+          </div>
+        </article>`;
+      }).join('')}</div>`
+    : `<div class="empty"><strong>No visual checkpoints yet</strong>${configured ? 'Capture a checkpoint before probing, tool changes, or job starts to build an audit filmstrip.' : 'Configure a camera snapshot URL on the daemon to capture live visual checkpoints.'}</div>`;
+
+  return `<section class="panel machine-vision" id="machine-vision-panel" aria-labelledby="vision-checkpoints-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="vision-checkpoints-title">Visual Checkpoints</h2>
+        <p class="tele-sub">Timestamped camera audit trail across pre-probe, tool change, start, and completion milestones.</p>
+      </div>
+      <span class="badge ${configured ? '' : 'neutral'}">${list.length} saved${configured ? '' : ' · Camera not configured'}</span>
+    </div>
+    <form id="vision-capture-form" class="vision-capture-bar">
+      <select id="vision-stage" name="stage" aria-label="Checkpoint stage">
+        ${VISION_STAGES.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
+      </select>
+      <input id="vision-notes" name="notes" type="text" maxlength="200" placeholder="Optional checkpoint note (e.g. Stock seated on fixed jaw)">
+      <button type="submit" class="secondary" id="vision-capture-btn">Capture Checkpoint</button>
+    </form>
+    ${state.visionError ? `<p class="job-error" role="alert">${esc(state.visionError)}</p>` : ''}
+    ${cards}
+  </section>`;
+}
+
 export function machineExtrasView(state, {fmt, date, time}) {
   const cap = state.status?.capability;
   if (cap !== 'machining' && cap !== 'simulator') return '';
-  return `${overridesPanel(state)}${mdiPanel(state, date)}${probingPanel(state, fmt, date)}${cameraPanel(state, time)}`;
+  return `${overridesPanel(state)}${mdiPanel(state, date)}${probingPanel(state, fmt, date)}${cameraPanel(state, time)}${visionCheckpointsPanel(state, date)}`;
 }

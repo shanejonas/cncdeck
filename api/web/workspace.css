@@ -9,7 +9,7 @@
 
 /* Setup journeys: one step at a time, with less-used controls folded away. */
 .ws-layout{grid-template-columns:minmax(0,1fr) 350px;align-items:start}
-.ws-canvas{height:1020px}
+.ws-canvas{height:clamp(540px,70vh,760px)}
 .ws-inspector{position:sticky;top:20px;padding:22px}
 .ws-summary{margin-bottom:12px}.ws-summary>small{font-size:12px}
 .ws-journeys{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 22px}
@@ -46,9 +46,9 @@
 .ws-record-tools button{margin:8px 4px 0 0}
 #ws-candidates{margin-top:18px}.ws-stock-stat{gap:24px;margin-top:16px}
 #ws-fields [hidden]{display:none}
-@media(max-width:1200px){.ws-layout{grid-template-columns:minmax(0,1fr) 320px}.ws-canvas{height:920px}}
-@media(max-width:950px){.ws-layout{grid-template-columns:minmax(0,1fr)}.ws-canvas{height:860px}.ws-inspector{position:static;grid-row:1}.ws-inspector #ws-steps{display:flex;flex-wrap:wrap}.ws-inspector #ws-steps button{padding-right:10px}}
-@media(max-width:500px){.ws-canvas{height:680px}.ws-inspector{padding:16px}.ws-journeys{gap:6px}.ws-journeys button{font-size:12px}.ws-toolbar .ws-unit{display:none}.ws-stock-stat{font-size:10px}.ws-scale{font-size:9px;right:10px;bottom:10px}.ws-legend{font-size:9px;left:10px;bottom:32px}}
+@media(max-width:1200px){.ws-layout{grid-template-columns:minmax(0,1fr) 320px}.ws-canvas{height:clamp(540px,68vh,720px)}}
+@media(max-width:950px){.ws-layout{grid-template-columns:minmax(0,1fr)}.ws-canvas{height:560px}.ws-inspector{position:static;grid-row:1}.ws-inspector #ws-steps{display:flex;flex-wrap:wrap}.ws-inspector #ws-steps button{padding-right:10px}}
+@media(max-width:500px){.ws-canvas{height:460px}.ws-inspector{padding:16px}.ws-journeys{gap:6px}.ws-journeys button{font-size:12px}.ws-toolbar .ws-unit{display:none}.ws-stock-stat{font-size:10px}.ws-scale{font-size:9px;right:10px;bottom:10px}.ws-legend{font-size:9px;left:10px;bottom:32px}}
 #ws-steps button{justify-content:flex-start}
 
 /* Jaw identities stay visible while orbiting or selecting mounting holes. */
@@ -120,3 +120,500 @@
 .ws-wh-item small{display:block;color:var(--muted);margin-top:4px;font-size:11px}
 @media(max-width:1100px){.ws-cutsim-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.ws-wh-add-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:640px){.ws-cutsim-controls{grid-template-columns:repeat(2,minmax(0,1fr))}.ws-cutsim-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ws-playback-bar{flex-wrap:wrap}.ws-wh-add-grid{grid-template-columns:1fr}}
+
+/* Full-Bleed 3D Cockpit HUD, Toolpath Move Inspector, CamCraft Popover, OptiPath & Op 2 */
+.ws-toolbar-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ws-stage.has-cockpit-hud .ws-legend,.ws-stage.has-cockpit-hud .ws-scale{bottom:118px}
+
+.ws-cockpit-hud{
+  position:absolute;
+  left:12px;
+  right:12px;
+  bottom:12px;
+  z-index:8;
+  display:grid;
+  gap:8px;
+  padding:11px 14px;
+  border:1px solid rgba(255,138,54,.36);
+  border-radius:10px;
+  background:rgba(13,14,17,.88);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  box-shadow:0 12px 32px rgba(0,0,0,.55);
+}
+.ws-hud-row{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:10px;
+  flex-wrap:wrap;
+}
+.ws-hud-modes{
+  display:inline-flex;
+  gap:4px;
+  padding:3px;
+  background:rgba(255,255,255,.04);
+  border:1px solid rgba(255,255,255,.1);
+  border-radius:7px;
+}
+.ws-hud-modes button{
+  min-height:28px;
+  padding:4px 10px;
+  font-size:11px;
+  border-radius:5px;
+}
+.ws-hud-modes button[aria-pressed=true]{
+  background:#302014!important;
+  color:#ffa35f!important;
+  border-color:#ff8a36!important;
+}
+.ws-hud-pills{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex-wrap:wrap;
+}
+.ws-hud-pill{
+  display:inline-flex;
+  align-items:baseline;
+  gap:5px;
+  padding:4px 8px;
+  border-radius:6px;
+  border:1px solid rgba(255,255,255,.11);
+  background:rgba(20,22,26,.9);
+  font:11px var(--mono);
+  color:#d9d5ce;
+}
+.ws-hud-pill small{
+  font-size:9px;
+  letter-spacing:.5px;
+  text-transform:uppercase;
+  color:#9c9891;
+}
+.ws-hud-pill strong{
+  color:#f5f1eb;
+  font-weight:700;
+}
+.ws-hud-pill.tone-good{border-color:#265b3d;background:rgba(17,34,24,.92)}
+.ws-hud-pill.tone-good strong{color:#34d399}
+.ws-hud-pill.tone-warn{border-color:#65532d;background:rgba(34,28,16,.92)}
+.ws-hud-pill.tone-warn strong{color:#edc46a}
+.ws-hud-pill.tone-bad{border-color:#68332e;background:rgba(42,20,19,.92)}
+.ws-hud-pill.tone-bad strong{color:#ff8480}
+.ws-hud-actions{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  flex-wrap:wrap;
+}
+.ws-hud-actions button{
+  min-height:28px;
+  padding:4px 10px;
+  font-size:11px;
+}
+.ws-hud-scrubber-row{
+  display:flex;
+  align-items:center;
+  gap:10px;
+}
+.ws-hud-scrubber-row button{
+  min-height:28px;
+  min-width:74px;
+  padding:4px 10px;
+  font-size:11px;
+}
+.ws-hud-scrubber-row input[type=range]{
+  flex:1;
+  min-width:120px;
+}
+.ws-hud-frame{
+  font:11px var(--mono);
+  color:#e4dfd8;
+  white-space:nowrap;
+}
+.ws-hud-live-badge{
+  font:700 10px var(--mono);
+  padding:3px 7px;
+  border-radius:999px;
+  background:#143625;
+  border:1px solid #2b8a5b;
+  color:#5eead4;
+  white-space:nowrap;
+}
+
+.ws-move-inspector{
+  position:absolute;
+  top:58px;
+  right:14px;
+  z-index:9;
+  width:min(310px,calc(100% - 28px));
+  padding:13px 14px;
+  border:1px solid rgba(117,244,255,.45);
+  border-radius:10px;
+  background:rgba(13,16,20,.93);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  box-shadow:0 12px 30px rgba(0,0,0,.6);
+}
+.ws-move-inspector-head{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:8px;
+  margin-bottom:8px;
+}
+.ws-move-inspector-head strong{
+  font:700 13px var(--mono);
+  color:#75f4ff;
+}
+.ws-move-inspector-close{
+  min-height:24px!important;
+  padding:2px 8px!important;
+  font-size:11px!important;
+}
+.ws-move-coords{
+  font:11px var(--mono);
+  color:#b9b5ae;
+  margin:0 0 10px;
+  line-height:1.45;
+}
+.ws-move-grid{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:6px;
+  margin-bottom:10px;
+}
+.ws-move-stat{
+  padding:6px 8px;
+  border-radius:6px;
+  background:rgba(255,255,255,.04);
+  border:1px solid rgba(255,255,255,.08);
+}
+.ws-move-stat small{
+  display:block;
+  font:9px var(--mono);
+  color:#9c9891;
+  text-transform:uppercase;
+  letter-spacing:.5px;
+}
+.ws-move-stat strong{
+  display:block;
+  margin-top:2px;
+  font:700 13px var(--mono);
+  color:#f5f1eb;
+}
+.ws-move-stat.tone-bad strong{color:#ff8480}
+.ws-move-stat.tone-warn strong{color:#edc46a}
+.ws-move-stat.tone-good strong{color:#34d399}
+.ws-move-inspector-actions{
+  display:flex;
+  gap:8px;
+  flex-wrap:wrap;
+}
+.ws-move-inspector-actions button{
+  flex:1;
+  min-height:32px;
+  padding:6px 10px;
+  font-size:11px;
+}
+
+.ws-camcraft-popover{
+  position:absolute;
+  top:58px;
+  left:14px;
+  z-index:10;
+  width:min(380px,calc(100% - 28px));
+  padding:14px 16px;
+  border:1px solid rgba(255,138,54,.5);
+  border-radius:10px;
+  background:rgba(15,15,18,.95);
+  backdrop-filter:blur(12px);
+  -webkit-backdrop-filter:blur(12px);
+  box-shadow:0 14px 36px rgba(0,0,0,.65);
+}
+.ws-camcraft-head{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:8px;
+  margin-bottom:10px;
+}
+.ws-camcraft-head h3{margin:0;font-size:14px;color:#f5f1eb}
+.ws-camcraft-kv{
+  display:grid;
+  grid-template-columns:auto 1fr;
+  gap:5px 12px;
+  margin:0 0 12px;
+  font:11px var(--mono);
+}
+.ws-camcraft-kv dt{color:#9c9891}
+.ws-camcraft-kv dd{margin:0;text-align:right;color:#f3f0eb;overflow-wrap:anywhere}
+.ws-camcraft-downloads{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:6px;
+}
+.ws-camcraft-downloads button{
+  min-height:32px;
+  padding:6px 9px;
+  font-size:11px;
+}
+
+.ws-force-legend{
+  display:flex;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+  font:11px var(--mono);
+  color:var(--muted);
+}
+.ws-hm-force-lo{background:#34d399}
+.ws-hm-force-mid{background:#f59e0b}
+.ws-hm-force-hi{background:#ef4444}
+
+.ws-optipath-card,.ws-op2-card{
+  margin-top:14px;
+  padding:14px 16px;
+  border:1px solid var(--line);
+  border-radius:9px;
+  background:#111113;
+}
+.ws-optipath-card{border-left:3px solid #34d399}
+.ws-op2-card{border-left:3px solid #5ec2e8}
+.ws-optipath-head,.ws-op2-head{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:10px;
+  flex-wrap:wrap;
+  margin-bottom:10px;
+}
+.ws-optipath-head h3,.ws-op2-head h3{margin:0;font-size:14px}
+.ws-optipath-compare{
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:8px;
+  margin:10px 0 12px;
+}
+.ws-optipath-metric{
+  padding:9px 10px;
+  border-radius:7px;
+  border:1px solid var(--line);
+  background:#17171a;
+}
+.ws-optipath-metric small{
+  display:block;
+  font:9px var(--mono);
+  text-transform:uppercase;
+  letter-spacing:.5px;
+  color:var(--muted);
+}
+.ws-optipath-metric strong{
+  display:block;
+  margin-top:3px;
+  font:700 13px var(--mono);
+  color:#f5f1eb;
+}
+.ws-optipath-metric span{
+  display:block;
+  margin-top:2px;
+  font:10px var(--mono);
+  color:#34d399;
+}
+.ws-op2-section{
+  margin-top:14px;
+  padding-top:14px;
+  border-top:1px solid var(--line);
+}
+.ws-op2-controls{
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:10px 12px;
+  margin:10px 0;
+}
+.ws-op2-controls label{font-size:10px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:4px}
+.ws-op2-controls input,.ws-op2-controls select{min-height:34px;padding:5px 8px;font-size:12px}
+.ws-op2-kpis{
+  display:grid;
+  grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:8px;
+  margin-top:10px;
+}
+@media(max-width:950px){
+  .ws-optipath-compare,.ws-op2-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .ws-op2-controls{grid-template-columns:1fr 1fr}
+  .ws-stage.has-cockpit-hud .ws-legend,.ws-stage.has-cockpit-hud .ws-scale{bottom:152px}
+}
+@media(max-width:640px){
+  .ws-camcraft-downloads,.ws-op2-controls{grid-template-columns:1fr}
+  .ws-cockpit-hud{left:8px;right:8px;bottom:8px;padding:9px 10px}
+}
+
+/* Cohesive mode separation: Simulate & Verify vs Workspace Fixture Setup */
+.ws-mode-bar{
+  display:flex;
+  justify-content:space-between;
+  align-items:center;
+  gap:12px;
+  flex-wrap:wrap;
+  margin:0 0 14px;
+  padding-bottom:12px;
+  border-bottom:1px solid var(--line);
+}
+.ws-mode-tabs{
+  display:inline-flex;
+  gap:6px;
+  flex-wrap:wrap;
+}
+.ws-mode-tabs button{
+  min-height:36px;
+  padding:7px 14px;
+  font-size:13px;
+}
+.ws-mode-tabs button[aria-selected=true]{
+  background:#302014!important;
+  color:#ffa35f!important;
+  border-color:#ff8a36!important;
+}
+.ws-sim-jump-link,.ws-sim-edit-link{
+  min-height:34px;
+  padding:6px 12px;
+  font-size:12px;
+}
+.ws-sim-context{
+  margin-bottom:14px;
+  padding-bottom:10px;
+  border-bottom:1px solid var(--line);
+}
+.ws-sim-stock-pill{
+  padding:4px 9px;
+  border-radius:6px;
+  border:1px solid var(--line);
+  background:#151518;
+  color:#e4bf8e!important;
+}
+.ws-sim-stock-pill b{color:#f5f1eb;font-weight:700}
+
+/* Dedicated Simulate & Verify layout: full-bleed 3D stage + tabbed right inspector */
+.ws-layout-simulate{
+  grid-template-columns:minmax(0,1fr) 390px;
+  gap:16px;
+}
+.ws-layout-simulate .ws-canvas{
+  height:clamp(540px,calc(100vh - 185px),760px);
+}
+.ws-layout-simulate .ws-jaw-labels{
+  display:none;
+}
+.ws-sim-inspector{
+  padding:16px 18px;
+}
+.ws-sim-tabs{
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  gap:4px;
+  padding:3px;
+  margin:0 0 14px;
+  border-radius:8px;
+  border:1px solid var(--line);
+  background:#111113;
+}
+.ws-sim-tabs button{
+  min-height:32px;
+  padding:5px 8px;
+  font-size:12px;
+  border:1px solid transparent!important;
+  border-radius:6px;
+}
+.ws-sim-tabs button[aria-selected=true]{
+  background:#302014!important;
+  color:#ffa35f!important;
+  border-color:#b56b37!important;
+}
+.ws-sim-pane-head h2{
+  font-size:17px;
+  margin:0 0 4px;
+}
+.ws-sim-pane-head p{
+  margin:0 0 12px;
+  font-size:11.5px;
+  line-height:1.5;
+}
+.ws-sim-primary-actions{
+  margin:0 0 12px!important;
+}
+.ws-sim-primary-actions button{
+  flex:1;
+  min-height:36px;
+}
+.ws-cutsim-controls-sidebar{
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:8px 10px;
+  margin-bottom:10px;
+}
+.ws-cutsim-controls-sidebar label{
+  margin-top:0;
+  margin-bottom:4px;
+  font-size:10px;
+}
+.ws-unit-literal{text-transform:none}
+.ws-cutsim-controls-sidebar select,
+.ws-cutsim-controls-sidebar input{
+  margin:0;
+  min-height:34px;
+  padding:5px 8px;
+  font-size:12px;
+}
+.ws-cutsim-kpis-sidebar{
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:7px;
+  margin:12px 0;
+}
+.ws-cutsim-kpis-sidebar .ws-cutsim-kpi{
+  padding:8px 10px;
+}
+.ws-cutsim-kpis-sidebar .ws-cutsim-kpi-val{
+  font-size:15px;
+}
+.ws-sim-inspector .ws-optipath-compare,
+.ws-sim-inspector .ws-op2-kpis{
+  grid-template-columns:repeat(2,minmax(0,1fr));
+}
+.ws-sim-inspector .ws-optipath-card,
+.ws-sim-inspector .ws-op2-card{
+  margin-top:12px;
+  padding:12px;
+}
+.ws-sim-inspector .ws-optipath-head h3,
+.ws-sim-inspector .ws-op2-head h3{
+  font-size:13px;
+}
+.ws-sim-inspector .ws-optipath-head .actions,
+.ws-sim-inspector .ws-op2-head .actions{
+  width:100%;
+  margin:6px 0 0;
+}
+.ws-sim-inspector .ws-optipath-head .actions button,
+.ws-sim-inspector .ws-op2-head .actions button{
+  min-height:30px;
+  padding:4px 8px;
+  font-size:11px;
+}
+.ws-wh-sidebar-grid{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:8px 10px;
+  align-items:end;
+  margin:10px 0;
+}
+.ws-wh-span-2{grid-column:1/-1}
+.ws-wh-sidebar-grid label{margin-top:0;margin-bottom:4px;font-size:10px;text-transform:uppercase;letter-spacing:.5px}
+.ws-wh-sidebar-grid input,.ws-wh-sidebar-grid select{margin:0;min-height:34px;padding:5px 8px;font-size:12px}
+.ws-wh-sidebar-grid .ws-wh-add-btn button{width:100%;min-height:34px}
+
+@media(max-width:1200px){
+  .ws-layout-simulate{grid-template-columns:minmax(0,1fr) 340px}
+}
+@media(max-width:950px){
+  .ws-layout-simulate{grid-template-columns:minmax(0,1fr)}
+}

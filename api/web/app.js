@@ -3,8 +3,9 @@ import {clearanceIssuesList,jobHistory,jobName,jobReviewSummary,machiningJobs,re
 import {agenticView,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
 import {blankToolDefinition,toolLibraryPanel} from './tool-library.js';
-import {buildProbeSpec,defaultProbeForm,fetchCameraDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
+import {buildProbeSpec,defaultProbeForm,fetchCameraDataURL,fetchImageAsDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
 import {updateTelemetryCharts,vacuumAndTelemetryView} from './telemetry.js';
+import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
 import {metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
 import {createGamepadController,pendantView} from './pendant.js';
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -22,7 +23,8 @@ const panel = (title, body, actions = '') => `<section class="panel"><div class=
 const empty = (title, message) => `<div class="empty"><strong>${esc(title)}</strong>${esc(message)}</div>`;
 const button = (action, title, extra = '', style = 'secondary') => `<button class="${style}" data-action="${action}" ${extra}>${esc(title)}</button>`;
 const pages = {
-  workspace:['Workspace',''],
+  simulate:['Simulate & verify','Carve the 3D stock billet, inspect cutting forces, compare CAD tolerances, optimize feeds, and preview Op 2 flips.'],
+  workspace:['Workspace','Configure the SMW fixture plate, vise jaws, clamps, stock placement, and vendor CAD models.'],
   machine:['Machine',''],
   tools:['Tools & inputs','Inspect tool offsets, manage the tool library, and verify physical input transitions.'],
   configuration:['Configuration','Private backups, selected settings, and a profile for this machine.'],
@@ -34,10 +36,18 @@ const pages = {
   metrology:['Metrology & auto-leveling','Calibrate the 3D probe, measure stock skew, run first-article inspection, and warp G-code to Z height maps.'],
   pendant:['Shop-floor pendant','Touchscreen & gamepad cockpit for jogging, EXT vacuum, overrides, and live agent approvals.'],
 };
-const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,gcodeRotateDraft:{},gcodeRotateResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
-let workspaceUI=null, workspaceLoading=false;
+let workspaceUI=null, workspaceLoading=false, workspaceMode='';
+const chatterMonitor = createChatterMonitor({
+  api,
+  getStatus: () => state.status,
+  onFeedNudge(pct) {
+    state.overrideSliders.feed = pct;
+    api('/status').then(s => { state.status = s; updateLive(); }).catch(() => {});
+  },
+});
 const gamepadController = createGamepadController({
   onJog(axis, dir) {
     if (!state.authenticated || state.busy || state.page !== 'pendant') return;
@@ -71,7 +81,7 @@ function syncGamepad() {
 function rememberFields() {
   for(const field of document.querySelectorAll('#content input[id],#content select[id]')) {
     if(field.type === 'file' || field.type === 'range' || field.type === 'checkbox' || field.type === 'radio') continue;
-    if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#probe-routine-form,#vacuum-policy-form,#watchdog-policy-form,#probe-cal-form,#stock-angle-form,#fai-run-form,#surface-map-review-form,#surface-warp-form')) continue;
+    if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#probe-routine-form,#vacuum-policy-form,#watchdog-policy-form,#probe-cal-form,#stock-angle-form,#gcode-rotate-form,#fai-run-form,#surface-map-review-form,#surface-warp-form,#vision-capture-form,#machine-chatter-panel')) continue;
     drafts.set(field.id,field.value);
   }
 }
@@ -129,6 +139,41 @@ async function ensureCameraStatus() {
     if(state.cameraStatus?.configured) refreshCameraSnapshot();
   } catch {
     state.cameraStatus = {configured: false};
+  }
+}
+async function readVisionCheckpoints() {
+  try {
+    const list = await api('/vision/checkpoints?limit=12');
+    state.visionCheckpoints = Array.isArray(list) ? list : [];
+    hydrateCheckpointImages();
+  } catch {
+    // Keep existing list if endpoint is unavailable.
+  }
+}
+const checkpointLoading = new Set();
+function hydrateCheckpointImages() {
+  for (const cp of state.visionCheckpoints || []) {
+    if (!cp?.id || state.checkpointImages[cp.id] || checkpointLoading.has(cp.id)) continue;
+    checkpointLoading.add(cp.id);
+    fetchImageAsDataURL(`/vision/checkpoints/${encodeURIComponent(cp.id)}/image`, headers)
+      .then(url => {
+        state.checkpointImages[cp.id] = url;
+        const slot = document.querySelector(`[data-checkpoint-img="${CSS.escape(cp.id)}"]`);
+        if (slot && slot.tagName !== 'IMG') {
+          const img = document.createElement('img');
+          img.className = 'vision-thumb';
+          img.dataset.checkpointImg = cp.id;
+          img.src = url;
+          img.alt = `Checkpoint ${cp.stage || ''}`;
+          slot.replaceWith(img);
+        } else if (slot && slot.tagName === 'IMG') {
+          slot.src = url;
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        checkpointLoading.delete(cp.id);
+      });
   }
 }
 async function refreshAgentOverview() {
@@ -202,8 +247,9 @@ function showError(error) { $('#error').textContent = error.message || String(er
 function notify(message) { $('#notice').textContent=message; $('#notice').hidden=false; }
 function clearMessages() { $('#error').hidden=true; $('#notice').hidden=true; }
 function showLogin() {
-  workspaceUI?.dispose();workspaceUI=null;
+  workspaceUI?.dispose();workspaceUI=null;workspaceMode='';
   stopCameraTimer();
+  chatterMonitor.stop();
   gamepadController.stop();
   state.authenticated=false; state.token=''; state.autonomy=null; state.approvals=[]; state.cameraChecked=false; state.cameraStatus=null; eventsAbort?.abort();
   updateApprovalBadge([]); updateAutonomyPill(null);
@@ -232,6 +278,7 @@ function updateLive() {
   if($('#activity')) $('#activity').innerHTML=activity();
   updateOverrideLive(s);
   updateJobProgress(s);
+  if(state.page==='machine') chatterMonitor.syncFromStatus();
 }
 function activity() {
   if(!state.events.length) return '<p>Waiting for new machine events.</p>';
@@ -279,7 +326,7 @@ function machineView() {
     </details>
     <details><summary>Recent activity</summary><div id="activity">${activity()}</div></details>
   </div>`;
-  return `<div class="machine-console">${motion}${tool}<section class="panel machine-status"><h2>Machine status</h2>${checks}${details}</section>${machineExtrasView(state,{fmt,date,time})}${vacuumAndTelemetryView(state,{time,date})}</div>`;
+  return `<div class="machine-console">${motion}${tool}<section class="panel machine-status"><h2>Machine status</h2>${checks}${details}</section>${machineExtrasView(state,{fmt,date,time})}${chatterPanelMarkup(state,chatterMonitor.state)}${vacuumAndTelemetryView(state,{time,date})}</div>`;
 }
 
 function inputView() {
@@ -319,7 +366,7 @@ function programResult(result) {
   return `<div class="panel-head"><h2>Inspection result</h2>${badge(p.geometry_complete?'Geometry covered':'Partial geometry',p.geometry_complete?'neutral':'warn')}</div>${kv([['Program',state.programName || 'Pasted program'],['Motion blocks',p.motion_blocks],['Units',(p.units_used||[]).join(', ')||'Unknown'],['Coordinates',(p.coordinate_systems||[]).join(', ')||'Unknown'],['Requested tools',(p.requested_tools||[]).join(', ')||'None'],['Feed range',p.feed_mm_min?`${fmt(p.feed_mm_min.min,1)} – ${fmt(p.feed_mm_min.max,1)} mm/min`:'Not established'],['Spindle commands',p.spindle_rpm_commands?`${fmt(p.spindle_rpm_commands.min,0)} – ${fmt(p.spindle_rpm_commands.max,0)} RPM`:'None']])}${extents.length?`<h3>Machine extents</h3>${table(['Axis','Minimum · mm','Maximum · mm'],extents)}`:''}${result.setup_problems?.length?`<div class="result failed"><strong>Machine setup needs attention</strong>${list(result.setup_problems)}</div>`:''}<h3 class="section-space">Program issues</h3>${p.issues?.length?`<ol class="issues">${p.issues.map(i=>`<li><strong>Line ${esc(i.line)}</strong> · ${esc(i.message)}</li>`).join('')}</ol>`:'<p>No issues reported by the supported checks.</p>'}${p.details_truncated?'<p>Additional details were omitted after the report limit.</p>':''}<p class="fine">Geometry coverage is not a collision check or permission to run. Unknown commands, offsets and limits must be reviewed separately.</p><div class="actions">${button('export-program','Export report')}</div>${details(result)}`;
 }
 function programView() {
-  return `<div class="grid equal">${panel('G-code program',`<div class="field"><label for="program-file">Choose a local file (up to 32 MiB)</label><input id="program-file" type="file" accept=".nc,.gcode,.tap,.txt"></div><label for="program-text">Or paste G-code</label><textarea id="program-text" spellcheck="false" placeholder="G21 G90 G54&#10;G1 X10 F100">${esc(state.programText)}</textarea><p>Offline inspection uses only the program. Machine preflight also queries current offsets, tools and inputs, and uses your saved profile.</p><div class="actions">${button('inspect','Inspect offline','','')}${button('preflight','Check against machine')}</div><p class="fine">The program is sent to the local daemon for analysis. It is never sent to the machine.</p>`)}<section class="panel" id="program-result">${programResult(state.program)}</section></div>`;
+  return `<div class="grid equal">${panel('G-code program',`<div class="field"><label for="program-file">Choose a local file (up to 32 MiB)</label><input id="program-file" type="file" accept=".nc,.gcode,.tap,.txt"></div><label for="program-text">Or paste G-code</label><textarea id="program-text" spellcheck="false" placeholder="G21 G90 G54&#10;G1 X10 F100">${esc(state.programText)}</textarea><p>Offline inspection uses only the program. Machine preflight also queries current offsets, tools and inputs, and uses your saved profile.</p><div class="actions">${button('inspect','Inspect offline','','')}${button('preflight','Check against machine')}${button('simulate-program','Simulate in 3D →')}</div><p class="fine">The program is sent to the local daemon for analysis. It is never sent to the machine.</p>`)}<section class="panel" id="program-result">${programResult(state.program)}</section></div>`;
 }
 function storageAllowed() { return ['stationary-storage','firmware-maintenance','simulator'].includes(state.status?.capability); }
 function machiningEnabled(){return state.status?.capability==='machining';}
@@ -350,17 +397,44 @@ function render() {
   $('#page-title').textContent=title; $('#page-description').textContent=description;
   for(const a of document.querySelectorAll('nav a')) { if(a.dataset.page===state.page) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current'); }
   if(!state.authenticated) return;
-  if(state.page==='workspace') {
+  if(state.page==='workspace' || state.page==='simulate') {
     stopCameraTimer();
+    chatterMonitor.stop();
     gamepadController.stop();
-    if(!$('#workspace-root')) $('#content').innerHTML='<div id="workspace-root"><p>Loading workspace…</p></div>';
+    const targetMode = state.page;
+    if(workspaceUI && workspaceMode !== targetMode) {
+      workspaceUI.dispose();
+      workspaceUI = null;
+      workspaceMode = '';
+      $('#content').innerHTML = '';
+    }
+    if(!$('#workspace-root')) $('#content').innerHTML=`<div id="workspace-root"><p>Loading ${targetMode==='simulate'?'3D simulation cockpit':'workspace'}…</p></div>`;
     if(!workspaceUI&&!workspaceLoading){
       workspaceLoading=true;const host=$('#workspace-root');
-      import('./workspace.js').then(async module=>{if(host.isConnected&&state.authenticated){const ui=await module.mountWorkspace(host,api,headers);if(host.isConnected&&state.authenticated&&state.page==='workspace')workspaceUI=ui;else ui.dispose();}}).catch(showError).finally(()=>{workspaceLoading=false;if(state.authenticated&&state.page==='workspace'&&!workspaceUI&&!host.isConnected)render();});
+      const handoff = targetMode === 'simulate' ? state.pendingSimProgram : null;
+      if(handoff) state.pendingSimProgram = null;
+      import('./workspace.js').then(async module=>{
+        if(host.isConnected&&state.authenticated&&state.page===targetMode){
+          const ui=await module.mountWorkspace(host,api,headers,{
+            mode: targetMode,
+            openRestartWithProgram,
+            initialProgram: handoff || '',
+            autoSimulate: !!handoff,
+          });
+          if(host.isConnected&&state.authenticated&&state.page===targetMode){
+            workspaceUI=ui;
+            workspaceMode=targetMode;
+          } else ui.dispose();
+        }
+      }).catch(showError).finally(()=>{
+        workspaceLoading=false;
+        if(state.authenticated&&(state.page==='workspace'||state.page==='simulate')&&!workspaceUI&&!host.isConnected)render();
+      });
     }
     $('#refresh').disabled=state.busy;updateLive();return;
   }
-  workspaceUI?.dispose();workspaceUI=null;
+  workspaceUI?.dispose();workspaceUI=null;workspaceMode='';workspaceMode='';
+  if(state.page!=='machine') chatterMonitor.stop();
   rememberFields();
   const views={
     machine:machineView,
@@ -381,10 +455,13 @@ function render() {
   }
   const probingDetail=$('#machine-probing-panel');
   if(probingDetail) probingDetail.open=drafts.get('machine-probing-panel')===true || !!state.probeReview || !!state.probeResult;
+  const chatterDetail=$('#machine-chatter-panel');
+  if(chatterDetail) chatterDetail.open=drafts.get('machine-chatter-panel')===true || chatterMonitor.state.mode!=='off';
   const wdDetail=$('#watchdog-config-details');
   if(wdDetail) wdDetail.open=drafts.get('watchdog-config-details')===true;
   for(const b of $('#content').querySelectorAll('button')) { if(state.busy && b.dataset.action!=='halt-machining') b.disabled=true; }
   $('#refresh').disabled=state.busy; updateLive(); syncCameraTimer(); syncGamepad();
+  if(state.page==='machine'){ chatterMonitor.attach(); hydrateCheckpointImages(); }
 }
 async function loadPage() {
   const generation=++pageLoad, page=state.page;
@@ -392,7 +469,7 @@ async function loadPage() {
     if(page==='machine') {
       await readMachine();
       if(['machining','simulator'].includes(state.status?.capability)) {
-        await Promise.all([ensureCameraStatus(), readVacuumAndTelemetry(true)]);
+        await Promise.all([ensureCameraStatus(), readVisionCheckpoints(), readVacuumAndTelemetry(true)]);
       }
     }
     if(page==='tools') {
@@ -572,7 +649,7 @@ const restartPrepareBtn = $('#job-restart-prepare');
 const restartDownloadBtn = $('#job-restart-download');
 let restartJobId = '';
 let restartPlan = null;
-function openRestartModal(jobId = '') {
+function openRestartModal(jobId = '', opts = null) {
   restartJobId = jobId;
   restartPlan = null;
   const job = jobId ? state.jobs.find(j => j.id === jobId) : null;
@@ -582,7 +659,9 @@ function openRestartModal(jobId = '') {
     : 'Paste G-code to reconstruct modal state and generate a safe clearance-Z mid-job restart program.';
   $('#restart-program-wrap').hidden = !!jobId;
   $('#restart-program-text').required = !jobId;
-  $('#restart-job-name').value = job ? `restart-${jobName(job)}` : '';
+  if (opts?.program !== undefined) $('#restart-program-text').value = opts.program;
+  if (opts?.targetLine != null) $('#restart-target-line').value = String(opts.targetLine);
+  $('#restart-job-name').value = job ? `restart-${jobName(job)}` : (opts?.targetLine != null ? `restart-line-${opts.targetLine}.nc` : '');
   $('#job-restart-error').hidden = true;
   $('#job-restart-preview').innerHTML = '';
   restartPrepareBtn.hidden = true;
@@ -590,6 +669,14 @@ function openRestartModal(jobId = '') {
   restartDownloadBtn.hidden = true;
   restartDialog.showModal();
   $('#job-restart-title').focus();
+  if (opts?.autoPreview) {
+    requestAnimationFrame(() => {
+      if (restartDialog.open) restartForm.requestSubmit();
+    });
+  }
+}
+function openRestartWithProgram(program, targetLine) {
+  openRestartModal('', { program, targetLine, autoPreview: true });
 }
 $('#job-restart-close').addEventListener('click', () => restartDialog.close());
 restartDialog.addEventListener('close', () => { restartPlan = null; restartJobId = ''; });
@@ -681,7 +768,7 @@ document.addEventListener('submit',event=>{
     });
     return;
   }
-  if(!['tool-form','input-form','diff-form','upload-form','owned-file-form','firmware-form','job-upload-form','autonomy-form','tool-library-form','setup-sheet-form','mdi-form','probe-routine-form','vacuum-policy-form','watchdog-policy-form','probe-cal-form','stock-angle-form','fai-run-form','surface-map-review-form','surface-warp-form'].includes(form.id)) return;
+  if(!['tool-form','input-form','diff-form','upload-form','owned-file-form','firmware-form','job-upload-form','autonomy-form','tool-library-form','setup-sheet-form','mdi-form','probe-routine-form','vacuum-policy-form','watchdog-policy-form','probe-cal-form','stock-angle-form','gcode-rotate-form','fai-run-form','surface-map-review-form','surface-warp-form','vision-capture-form'].includes(form.id)) return;
   event.preventDefault(); const data=new FormData(form);
   if(form.id==='tool-form') runAction(async()=>{const q={expected_tool:Number(data.get('tool')),tolerance_mm:Number(data.get('tolerance'))};if(data.get('tlo')!=='')q.expected_tlo_mm=Number(data.get('tlo'));if(data.get('probe'))q.probe_type=data.get('probe');state.toolCheck=await api(q.probe_type?'/probes/check':'/tools/check','POST',q);state.tools=state.toolCheck.inspection;});
   if(form.id==='input-form') runAction(async()=>{const name=data.get('input');if(state.input?.state==='sampling' && !await confirmAction('Replace the current check?','The existing check will be left incomplete. You will start the new check from its first physical state.'))return;state.input=await api('/input-checks','POST',{input:name});});
@@ -711,6 +798,9 @@ document.addEventListener('submit',event=>{
   });
   if(form.id==='tool-library-form') runAction(async()=>{
     const number=Number(data.get('number'));
+    const pitchMM=Number(data.get('pitch_mm')||0);
+    const pitchMinMM=Number(data.get('pitch_min_mm')||0);
+    const tipAngleDeg=Number(data.get('tip_angle_deg')||0);
     const payload={
       number,
       name:String(data.get('name')||'').trim(),
@@ -720,6 +810,10 @@ document.addEventListener('submit',event=>{
       stickout_mm:Number(data.get('stickout_mm')),
       flutes:Number(data.get('flutes')),
       corner_radius_mm:Number(data.get('corner_radius_mm')),
+      pitch_mm:Number.isFinite(pitchMM)?pitchMM:0,
+      pitch_min_mm:Number.isFinite(pitchMinMM)?pitchMinMM:0,
+      tip_angle_deg:Number.isFinite(tipAngleDeg)?tipAngleDeg:0,
+      single_form:data.get('single_form')==='on',
       holder_diameter_mm:Number(data.get('holder_diameter_mm')),
       holder_length_mm:Number(data.get('holder_length_mm')),
       material:String(data.get('material')||''),
@@ -848,8 +942,31 @@ document.addEventListener('submit',event=>{
     state.surfaceWarpResult=await api(`/metrology/surface-maps/${encodeURIComponent(mapId)}/warp`,'POST',{program,max_segment_mm});
     notify('G-code warped to Z surface map.');
   });
+  if(form.id==='gcode-rotate-form') runAction(async()=>{
+    const gcode=String(data.get('gcode')||'');
+    const origin_x=Number(data.get('origin_x')||0);
+    const origin_y=Number(data.get('origin_y')||0);
+    const angle_degrees=Number(data.get('angle_degrees')||0);
+    state.gcodeRotateDraft={gcode,origin_x,origin_y,angle_degrees};
+    if(!gcode.trim())throw new Error('Paste a G-code program to rotate.');
+    state.gcodeRotateResult=await api('/gcode/rotate','POST',{gcode,origin_x,origin_y,angle_degrees});
+    notify(`Rotated G-code by ${angle_degrees.toFixed(3)}°.`);
+  });
+  if(form.id==='vision-capture-form') runAction(async()=>{
+    const stage=String(data.get('stage')||'manual');
+    const notes=String(data.get('notes')||'').trim();
+    state.visionError='';
+    try {
+      await api('/vision/checkpoints','POST',{stage,notes});
+      await readVisionCheckpoints();
+      notify(`Captured ${stage.replaceAll('_',' ')} visual checkpoint.`);
+    } catch(e) {
+      state.visionError=e.message||'Failed to capture visual checkpoint.';
+    }
+  });
 });
 document.addEventListener('click',event=>{
+  if(event.target?.id && chatterMonitor.handleClick(event.target)) return;
   const b=event.target.closest('[data-action]');if(!b)return;
   const action=b.dataset.action;
   if(action==='halt-machining'){
@@ -870,6 +987,13 @@ document.addEventListener('click',event=>{
 
   if(action==='export-profile') {saveFile('cncdeck-profile.json',state.profile);return;}
   if(action==='export-program') {saveFile('cncdeck-inspection.json',state.program);return;}
+  if(action==='simulate-program') {
+    const raw = $('#program-text')?.value ?? state.programText ?? '';
+    state.programText = raw;
+    state.pendingSimProgram = raw.trim() ? raw : null;
+    location.hash = '#simulate';
+    return;
+  }
   if(action==='show-config') {state.selectedConfig=state.configurations.find(c=>c.id===b.dataset.id);render();return;}
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
   if(action==='refresh-camera') {refreshCameraSnapshot();return;}
@@ -878,6 +1002,16 @@ document.addEventListener('click',event=>{
   if(action==='load-sample-fai') {state.faiFeaturesDraft=SAMPLE_FAI_FEATURES_JSON;const ta=$('#fai-features-json');if(ta)ta.value=SAMPLE_FAI_FEATURES_JSON;return;}
   if(action==='copy-warped-gcode') {if(state.surfaceWarpResult?.program)copyText(state.surfaceWarpResult.program);return;}
   if(action==='download-warped-gcode') {if(state.surfaceWarpResult?.program)saveFile('warped-autolevel.nc',state.surfaceWarpResult.program,'text/plain');return;}
+  if(action==='use-measured-skew') {
+    const ang=state.stockAngleResult?.angle_degrees;
+    if(Number.isFinite(ang)){
+      state.gcodeRotateDraft={...state.gcodeRotateDraft,angle_degrees:Number(ang.toFixed(4))};
+      const inp=$('#rotate-angle-deg');if(inp)inp.value=String(Number(ang.toFixed(4)));
+    }
+    return;
+  }
+  if(action==='copy-rotated-gcode') {if(state.gcodeRotateResult?.program)copyText(state.gcodeRotateResult.program);return;}
+  if(action==='download-rotated-gcode') {if(state.gcodeRotateResult?.program)saveFile('rotated-xy.nc',state.gcodeRotateResult.program,'text/plain');return;}
   if(action==='open-restart-job') {openRestartModal(b.dataset.id||'');return;}
   if(action==='open-restart-program') {openRestartModal('');return;}
   if(action==='new-tool-def') {
@@ -1047,12 +1181,21 @@ document.addEventListener('toggle',event=>{
   if(detail.id==='machine-probing-panel'){
     drafts.set('machine-probing-panel',detail.open);
   }
+  if(detail.id==='machine-chatter-panel'){
+    drafts.set('machine-chatter-panel',detail.open);
+    if(detail.open) chatterMonitor.attach();
+  }
   if(detail.id==='watchdog-config-details'){
     drafts.set('watchdog-config-details',detail.open);
   }
 },true);
 document.addEventListener('change',event=>{
   const t=event.target;
+  if(chatterMonitor.handleInputOrChange(t)) return;
+  if(t.id==='tl-kind'){
+    const det=$('#tl-threadmill-details');
+    if(det && ['threadmill','chamfer','vbit','drill'].includes(t.value)) det.open=true;
+  }
   if(t.name==='jog-step'){
     state.jogStep=Number(t.value);
     const readout=$('#pendant-step-readout');
@@ -1089,6 +1232,7 @@ document.addEventListener('change',async event=>{
 });
 document.addEventListener('input',event=>{
   const t=event.target;
+  if(chatterMonitor.handleInputOrChange(t)) return;
   if(t.id==='program-text'){state.programText=t.value;state.programName='Pasted program';state.program=null;if($('#program-result'))$('#program-result').innerHTML=programResult(null);}
   if(t.id==='override-feed-slider'){state.overrideSliders.feed=Number(t.value);const el=$('#override-feed-slider-val');if(el)el.textContent=`${t.value}%`;}
   if(t.id==='override-spindle-slider'){state.overrideSliders.spindle=Number(t.value);const el=$('#override-spindle-slider-val');if(el)el.textContent=`${t.value}%`;}
@@ -1184,7 +1328,7 @@ async function poll() {
   }catch(e){state.offline=true;if(state.authenticated)updateLive();}
   setTimeout(poll,2000);
 }
-window.addEventListener('pagehide',()=>{stopCameraTimer();gamepadController.stop();eventsAbort?.abort();});
+window.addEventListener('pagehide',()=>{stopCameraTimer();chatterMonitor.stop();gamepadController.stop();eventsAbort?.abort();});
 state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'machine';render();
 try {const config=await api('/ui/config');authRequired=config.authentication_required;if(authRequired)showLogin();else await connect();}catch(e){showError(e);}
 poll();

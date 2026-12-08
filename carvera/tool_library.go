@@ -27,6 +27,10 @@ type ToolDefinition struct {
 	StickoutMM       float64    `json:"stickout_mm"`
 	Flutes           int        `json:"flutes"`
 	CornerRadiusMM   float64    `json:"corner_radius_mm"`
+	PitchMM          float64    `json:"pitch_mm,omitempty"`
+	PitchMinMM       float64    `json:"pitch_min_mm,omitempty"`
+	TipAngleDeg      float64    `json:"tip_angle_deg,omitempty"`
+	SingleForm       bool       `json:"single_form,omitempty"`
 	HolderDiameterMM float64    `json:"holder_diameter_mm"`
 	HolderLengthMM   float64    `json:"holder_length_mm"`
 	Material         string     `json:"material,omitempty"`
@@ -44,7 +48,7 @@ func validToolNumber(number int) bool {
 
 func validToolKind(kind string) bool {
 	switch kind {
-	case "endmill", "ballnose", "chamfer", "drill", "facemill", "vbit", "engraver", "probe_3d", "probe_z":
+	case "endmill", "ballnose", "chamfer", "drill", "facemill", "vbit", "engraver", "threadmill", "probe_3d", "probe_z":
 		return true
 	}
 	return false
@@ -84,6 +88,18 @@ func validateToolDefinition(def *ToolDefinition) error {
 	}
 	if !finite(def.CornerRadiusMM) || def.CornerRadiusMM < 0 || def.CornerRadiusMM > 25 {
 		return errors.New("corner_radius_mm must be between 0 and 25 mm")
+	}
+	if !finite(def.PitchMM) || def.PitchMM < 0 || def.PitchMM > 25 {
+		return errors.New("pitch_mm must be between 0 and 25 mm")
+	}
+	if !finite(def.PitchMinMM) || def.PitchMinMM < 0 || def.PitchMinMM > 25 {
+		return errors.New("pitch_min_mm must be between 0 and 25 mm")
+	}
+	if def.PitchMinMM > 0 && def.PitchMM > 0 && def.PitchMinMM > def.PitchMM {
+		return errors.New("pitch_min_mm must not exceed pitch_mm")
+	}
+	if !finite(def.TipAngleDeg) || def.TipAngleDeg < 0 || def.TipAngleDeg > 180 {
+		return errors.New("tip_angle_deg must be between 0 and 180 degrees")
 	}
 	if !finite(def.HolderDiameterMM) || def.HolderDiameterMM < 1 || def.HolderDiameterMM > 80 {
 		return errors.New("holder_diameter_mm must be between 1 and 80 mm")

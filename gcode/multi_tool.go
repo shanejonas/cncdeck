@@ -19,11 +19,12 @@ type ProgramToolPlan struct {
 // Carvera Air execution and returns the prepared bytes along with its tool
 // plan. Every M6 must appear on its own M6 Tn / Tn M6 line (tool 1–99),
 // spindle M5 must appear before every M6 after an M3/M4 start and after the
-// last spindle start, and no words may follow M2/M30. When loadedTool matches
-// the program's InitialTool, only that first M6 Tn line is rewritten to Tn so
-// the controller does not pause again for the cutter already loaded and
-// measured; all subsequent M6 Tn lines remain intact for firmware tool-change
-// pauses and M490.2 tool-setter probing.
+// last spindle start, and no words may follow M2/M30. Any standalone M6 Tn
+// whose tool already matches the active tool (either the initially loaded tool
+// when loadedTool == tool, or a consecutive section repeating the same tool)
+// is rewritten to Tn and not counted as an extra physical tool change; all
+// tool changes to a different tool remain intact as M6 Tn for firmware
+// tool-change pauses and M490.2 tool-setter probing.
 func PrepareMultiToolProgram(data []byte, loadedTool int) ([]byte, ProgramToolPlan, error) {
 	if len(data) == 0 || len(data) > MaxBytes {
 		return nil, ProgramToolPlan{}, errors.New("program must contain 1–33554432 bytes")
@@ -34,6 +35,7 @@ func PrepareMultiToolProgram(data []byte, loadedTool int) ([]byte, ProgramToolPl
 
 	lines := strings.Split(string(data), "\n")
 	plan := ProgramToolPlan{Tools: []int{}}
+	activeTool := loadedTool
 	ended := false
 	spindleRunning := false
 	spindleStartLine := 0
@@ -84,6 +86,7 @@ func PrepareMultiToolProgram(data []byte, loadedTool int) ([]byte, ProgramToolPl
 		}
 		if change == 0 {
 			if tool > 0 {
+				activeTool = tool
 				if len(plan.Tools) == 0 {
 					plan.InitialTool = tool
 				}
@@ -100,14 +103,16 @@ func PrepareMultiToolProgram(data []byte, loadedTool int) ([]byte, ProgramToolPl
 			return nil, ProgramToolPlan{}, fmt.Errorf("line %d: stop spindle with M5 before M6 tool change (spindle started on line %d)", lineNum, spindleStartLine)
 		}
 
-		isFirstTool := len(plan.Tools) == 0
-		plan.Tools = append(plan.Tools, tool)
-		if isFirstTool {
+		if len(plan.Tools) == 0 {
 			plan.InitialTool = tool
 		}
-		if isFirstTool && loadedTool > 0 && loadedTool == tool {
+		if len(plan.Tools) == 0 || plan.Tools[len(plan.Tools)-1] != tool {
+			plan.Tools = append(plan.Tools, tool)
+		}
+		if activeTool > 0 && tool == activeTool {
 			lines[i] = fmt.Sprintf("T%d", tool)
 		} else {
+			activeTool = tool
 			plan.ToolChanges++
 		}
 	}

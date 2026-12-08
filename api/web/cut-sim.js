@@ -25,6 +25,7 @@ const TOOL_KINDS = [
   ['vbit', 'V-Bit'],
   ['drill', 'Twist Drill'],
   ['facemill', 'Face Mill'],
+  ['threadmill', 'Threadmill'],
 ];
 
 const FALLBACK_PRESETS = [
@@ -47,13 +48,21 @@ function formatDuration(sec) {
   return `${h}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
+function downloadText(filename, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 // Generate a multi-feature aluminum pocket + circular boss + chamfer G-code program
 // sized inside the current stock footprint so 3D material removal looks crisp immediately.
 export function buildShowcaseGCode(setup) {
   const [sx, sy, sz] = setup?.stock?.size || [120, 80, 20];
   const origin = setup?.work_origin?.position || [93, 71, 63.2];
   const pose = setup?.stock?.pose?.position || [153, 111, 43.2];
-  // Express stock bounds relative to G54 work origin (assuming parallel axes).
   const minX = (pose[0] - sx / 2) - origin[0];
   const minY = (pose[1] - sy / 2) - origin[1];
   const cx = minX + sx / 2;
@@ -80,7 +89,6 @@ export function buildShowcaseGCode(setup) {
     `G0 Z${safeZ}`,
   ];
 
-  // Outer stepped pocket (2 depth passes with raster clearing + perimeter finish).
   const stepOver = 3.2;
   for (const [passIdx, zStr] of [[0, z1], [1, z2]]) {
     const inset = passIdx * 4.0;
@@ -92,7 +100,6 @@ export function buildShowcaseGCode(setup) {
     let dir = 1;
     for (let y = py0; y <= py1 + 0.01; y += stepOver) {
       const yy = Math.min(y, py1);
-      // Skirt around central boss zone.
       const dy = Math.abs(yy - cy);
       if (dy < ringR && px0 < cx - ringR && px1 > cx + ringR) {
         const dx = Math.sqrt(Math.max(0, ringR * ringR - dy * dy));
@@ -115,7 +122,6 @@ export function buildShowcaseGCode(setup) {
       }
       dir = -dir;
     }
-    // Perimeter finish contour.
     lines.push(`G1 X${f(px0)} Y${f(py0)} F380`);
     lines.push(`G1 X${f(px1)} Y${f(py0)} F380`);
     lines.push(`G1 X${f(px1)} Y${f(py1)} F380`);
@@ -124,7 +130,6 @@ export function buildShowcaseGCode(setup) {
     lines.push(`G0 Z${safeZ}`);
   }
 
-  // Circular moat around the central boss using full G2 arcs.
   lines.push('(Circular boss profile with G2 arcs)');
   lines.push(`G0 X${f(cx - ringR)} Y${f(cy)}`);
   lines.push(`G1 Z${z3} F130`);
@@ -132,7 +137,6 @@ export function buildShowcaseGCode(setup) {
   lines.push(`G2 X${f(cx - ringR)} Y${f(cy)} I${f(-ringR)} J0 F360`);
   lines.push(`G0 Z${safeZ}`);
 
-  // Light skim across boss crown + corner counterbores.
   lines.push('(Boss crown face & corner counterbores)');
   lines.push(`G0 X${f(cx - bossR * 0.45)} Y${f(cy)}`);
   lines.push(`G1 Z${zBoss} F130`);
@@ -156,20 +160,50 @@ export function buildShowcaseGCode(setup) {
   return lines.join('\n');
 }
 
-// Build a triangle mesh representing the nominal target part in stock-local coordinates
-// so the CAD-vs-Cut heatmap can be demonstrated in 1 click without importing an external STL.
+// Default Op 2 deck-off / carrier-hat removal facing pass for two-sided preview.
+function buildDefaultOp2FacingGCode(setup) {
+  const [sx, sy, sz] = setup?.stock?.size || [120, 80, 20];
+  const origin = setup?.work_origin?.position || [93, 71, 63.2];
+  const pose = setup?.stock?.pose?.position || [153, 111, 43.2];
+  const minX = (pose[0] - sx / 2) - origin[0];
+  const minY = (pose[1] - sy / 2) - origin[1];
+  const maxX = minX + sx;
+  const maxY = minY + sy;
+  const topZ = (pose[2] + sz) - origin[2];
+  const safeZ = (topZ + 6).toFixed(2);
+  const f = v => v.toFixed(2);
+  const lines = [
+    '(CNCdeck Op 2 · Carrier Hat Facing Pass)',
+    'G21 G90 G17 G54',
+    'M3 S12000',
+    `G0 Z${safeZ}`,
+  ];
+  const depths = [2.5, 5.0, Math.min(sz * 0.72, 14.5)];
+  const stepOver = 4.2;
+  for (const d of depths) {
+    const zStr = (topZ - d).toFixed(2);
+    lines.push(`(Op 2 facing pass at Z${zStr})`);
+    lines.push(`G0 X${f(minX - 2)} Y${f(minY + 1)}`);
+    lines.push(`G1 Z${zStr} F160`);
+    let dir = 1;
+    for (let y = minY + 1; y <= maxY - 1; y += stepOver) {
+      lines.push(`G1 X${f(dir > 0 ? maxX + 2 : minX - 2)} Y${f(y)} F520`);
+      dir = -dir;
+    }
+    lines.push(`G0 Z${safeZ}`);
+  }
+  lines.push('M5');
+  lines.push('M30');
+  return lines.join('\n');
+}
+
 function buildDemoTargetMesh(stockSize) {
   const [sx, sy, sz] = stockSize || [120, 80, 20];
   const positions = [];
   const indices = [];
   const addQuad = (x0, y0, x1, y1, z) => {
     const base = positions.length / 3;
-    positions.push(
-      x0, y0, z,
-      x1, y0, z,
-      x1, y1, z,
-      x0, y1, z,
-    );
+    positions.push(x0, y0, z, x1, y0, z, x1, y1, z, x0, y1, z);
     indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
   };
   const halfX = sx / 2, halfY = sy / 2;
@@ -178,13 +212,11 @@ function buildDemoTargetMesh(stockSize) {
   const ix0 = -halfX + padX, ix1 = halfX - padX;
   const iy0 = -halfY + padY, iy1 = halfY - padY;
 
-  // Rim border at full stock height.
   addQuad(-halfX, -halfY, halfX, iy0, sz);
   addQuad(-halfX, iy1, halfX, halfY, sz);
   addQuad(-halfX, iy0, ix0, iy1, sz);
   addQuad(ix1, iy0, halfX, iy1, sz);
 
-  // Outer pocket terrace at sz - 2.0 and inner floor at sz - 4.0.
   const inset = 4.0;
   addQuad(ix0, iy0, ix1, iy0 + inset, sz - 2.0);
   addQuad(ix0, iy1 - inset, ix1, iy1, sz - 2.0);
@@ -192,7 +224,6 @@ function buildDemoTargetMesh(stockSize) {
   addQuad(ix1 - inset, iy0 + inset, ix1, iy1 - inset, sz - 2.0);
   addQuad(ix0 + inset, iy0 + inset, ix1 - inset, iy1 - inset, sz - 4.0);
 
-  // Central circular boss target at sz - 1.2 (leaves crisp in-tolerance + undercut ring contrast).
   const bossR = Math.max(6, Math.min(sx, sy) * 0.14);
   const segs = 28;
   const centerIdx = positions.length / 3;
@@ -214,8 +245,6 @@ function plateFromLocal(pose, lx, ly, lz) {
   return [p[0] + c * lx - s * ly, p[1] + s * lx + c * ly, p[2] + lz];
 }
 
-// Estimate active tool plate position for a snapshot frame by locating the centroid
-// of cells removed since the previous frame (or using snap.tool_plate_mm when provided).
 function snapshotToolPlatePosition(grid, snap, prevHeights) {
   if (Array.isArray(snap?.tool_plate_mm) && snap.tool_plate_mm.length >= 3) {
     return snap.tool_plate_mm;
@@ -247,114 +276,21 @@ function snapshotToolPlatePosition(grid, snap, prevHeights) {
   return plateFromLocal(stockPose, sumX / count, sumY / count, minZ);
 }
 
-export function mountCutSimAndWorkholding(root, ctx) {
-  let simResult = null;
-  let viewMode = 'material'; // 'material' | 'heatmap' | 'uncut'
-  let playing = false;
-  let playTimer = null;
-  let frameIndex = 0;
+export function mountWorkholdingInspector(root, ctx) {
   let presets = FALLBACK_PRESETS;
   let selectedPresetId = FALLBACK_PRESETS[0].id;
   let disposed = false;
 
   root.innerHTML = `
-    <section class="ws-card ws-cutsim-card" id="ws-cutsim-panel" aria-labelledby="ws-cutsim-title">
-      <div class="ws-cutsim-head">
-        <div>
-          <h2 id="ws-cutsim-title">3D Cut Simulation &amp; CAD Diff</h2>
-          <p>Carve the 3D stock billet step-by-step, check Carvera Air cutting limits, and inspect CAD-vs-Cut deviation heatmaps.</p>
-        </div>
-        <div class="actions">
-          <button type="button" class="secondary" id="ws-cutsim-showcase">Load showcase pocket G-code</button>
-          <button type="button" id="ws-cutsim-run">Simulate 3D Cut</button>
-        </div>
-      </div>
-
-      <div class="ws-cutsim-controls">
-        <div>
-          <label for="ws-cutsim-material">Material</label>
-          <select id="ws-cutsim-material">
-            ${MATERIALS.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label for="ws-cutsim-res">Grid resolution</label>
-          <select id="ws-cutsim-res">
-            ${RESOLUTIONS.map(([v, label]) => `<option value="${v}">${esc(label)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label for="ws-cutsim-tool-kind">Default cutter</label>
-          <select id="ws-cutsim-tool-kind">
-            ${TOOL_KINDS.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label for="ws-cutsim-tool-dia">Diameter (mm)</label>
-          <input id="ws-cutsim-tool-dia" type="number" min="0.5" max="50" step="0.125" value="6">
-        </div>
-        <div>
-          <label for="ws-cutsim-target">CAD target diff</label>
-          <select id="ws-cutsim-target">
-            <option value="demo">Demo showcase CAD target</option>
-            <option value="none">None (stock cut only)</option>
-          </select>
-        </div>
-        <div>
-          <label for="ws-cutsim-tol">Tolerance (± mm)</label>
-          <input id="ws-cutsim-tol" type="number" min="0.01" max="5" step="0.01" value="0.05">
-        </div>
-      </div>
-
-      <details class="ws-cutsim-code-details" id="ws-cutsim-code-details">
-        <summary>Simulation G-code program</summary>
-        <label for="ws-cutsim-program" class="sr-only">Simulation G-code</label>
-        <textarea id="ws-cutsim-program" rows="6" spellcheck="false" placeholder="Paste G-code or click Load showcase pocket G-code…"></textarea>
-      </details>
-
-      <div id="ws-cutsim-error" class="ws-problem" role="alert" hidden></div>
-
-      <div id="ws-cutsim-results" hidden>
-        <div class="ws-cutsim-kpis" id="ws-cutsim-kpis"></div>
-
-        <div class="ws-cutsim-toolbar">
-          <div class="ws-cutsim-modes" role="group" aria-label="3D stock display mode">
-            <button type="button" class="secondary" data-cutsim-mode="material" aria-pressed="true">Machined Stock</button>
-            <button type="button" class="secondary" data-cutsim-mode="heatmap" aria-pressed="false" disabled>CAD-vs-Cut Heatmap</button>
-            <button type="button" class="secondary" data-cutsim-mode="uncut" aria-pressed="false">Uncut Stock</button>
-          </div>
-          <div class="ws-heatmap-legend" id="ws-heatmap-legend" hidden>
-            <span><i class="ws-hm-swatch ws-hm-ok"></i>In tolerance</span>
-            <span><i class="ws-hm-swatch ws-hm-gouge"></i>Gouge</span>
-            <span><i class="ws-hm-swatch ws-hm-uncut"></i>Uncut</span>
-          </div>
-        </div>
-
-        <div class="ws-cutsim-cad-summary" id="ws-cutsim-cad-summary" hidden></div>
-
-        <div class="ws-playback-bar" id="ws-playback-bar">
-          <button type="button" id="ws-cutsim-play" aria-label="Play cut animation">▶ Play</button>
-          <input type="range" id="ws-cutsim-scrubber" min="0" max="0" step="1" value="0" aria-label="Cut timeline scrubber">
-          <span class="ws-playback-status mono" id="ws-cutsim-frame-label">Final cut</span>
-        </div>
-
-        <div id="ws-cutsim-warnings"></div>
-      </div>
-    </section>
-
-    <section class="ws-card ws-workholding-card" id="ws-workholding-panel" aria-labelledby="ws-workholding-title">
-      <div class="ws-cutsim-head">
-        <div>
-          <h2 id="ws-workholding-title">Workholding fixtures</h2>
-          <p>Place SMW toe clamps, step clamps, locating pins, spoilboards, tape beds, or soft jaws directly onto the 3D fixture plate.</p>
-        </div>
-      </div>
-      <div class="ws-wh-add-grid">
-        <div>
+    <div class="ws-wh-inspector" id="ws-workholding-panel" aria-labelledby="ws-workholding-title">
+      <h2 id="ws-workholding-title">Workholding fixtures</h2>
+      <p>Place SMW toe clamps, step clamps, locating pins, spoilboards, tape beds, or soft jaws onto the 3D fixture plate. Click Save setup to persist.</p>
+      <div class="ws-wh-sidebar-grid">
+        <div class="ws-wh-span-2">
           <label for="ws-wh-preset">Fixture preset</label>
           <select id="ws-wh-preset"></select>
         </div>
-        <div>
+        <div class="ws-wh-span-2">
           <label for="ws-wh-hole">SMW M6 hole (optional)</label>
           <select id="ws-wh-hole"><option value="">Custom plate XY</option></select>
         </div>
@@ -371,219 +307,20 @@ export function mountCutSimAndWorkholding(root, ctx) {
           <input id="ws-wh-yaw" type="number" step="15" min="-360" max="360" value="0">
         </div>
         <div class="ws-wh-add-btn">
-          <button type="button" class="secondary" id="ws-wh-add">Add fixture</button>
+          <button type="button" id="ws-wh-add">Add fixture</button>
         </div>
       </div>
       <p class="fine" id="ws-wh-preset-desc"></p>
+      <h3>Mounted fixtures</h3>
       <div id="ws-wh-list"></div>
-    </section>
+    </div>
   `;
 
   const $ = sel => root.querySelector(sel);
 
-  function stopPlayback() {
-    playing = false;
-    if (playTimer) {
-      clearInterval(playTimer);
-      playTimer = null;
-    }
-    const playBtn = $('#ws-cutsim-play');
-    if (playBtn) playBtn.textContent = '▶ Play';
-  }
-
-  function updateModeButtons() {
-    for (const btn of root.querySelectorAll('[data-cutsim-mode]')) {
-      btn.setAttribute('aria-pressed', String(btn.dataset.cutsimMode === viewMode));
-      if (btn.dataset.cutsimMode === 'heatmap') {
-        btn.disabled = !simResult?.cad_diff;
-      }
-    }
-    const legend = $('#ws-heatmap-legend');
-    if (legend) legend.hidden = viewMode !== 'heatmap' || !simResult?.cad_diff;
-  }
-
-  function renderFrame(idx) {
-    if (!simResult?.grid) return;
-    const snaps = simResult.snapshots || [];
-    const totalFrames = snaps.length;
-    frameIndex = Math.max(0, Math.min(totalFrames, idx));
-
-    const scrubber = $('#ws-cutsim-scrubber');
-    if (scrubber) scrubber.value = String(frameIndex);
-
-    const label = $('#ws-cutsim-frame-label');
-    if (viewMode === 'uncut') {
-      ctx.scene.clearDexelStock?.();
-      ctx.syncSpindle?.();
-      if (label) label.textContent = 'Uncut stock';
-      return;
-    }
-
-    const isFinal = frameIndex >= totalFrames || totalFrames === 0;
-    const grid = simResult.grid;
-    const activeHeights = isFinal
-      ? (grid.heights_mm || grid.heights)
-      : (snaps[frameIndex]?.heights_mm || snaps[frameIndex]?.heights || grid.heights_mm || grid.heights);
-
-    ctx.scene.renderDexelStock?.(grid, {
-      mode: viewMode === 'heatmap' && simResult.cad_diff ? 'heatmap' : 'material',
-      heights: activeHeights,
-      cadDiff: simResult.cad_diff || null,
-    });
-
-    if (isFinal) {
-      ctx.syncSpindle?.();
-      const pct = Number.isFinite(simResult.removed_percent) ? simResult.removed_percent.toFixed(1) : '0.0';
-      if (label) label.textContent = `Final · ${formatDuration(simResult.estimated_seconds)} · ${pct}% removed`;
-    } else {
-      const snap = snaps[frameIndex];
-      const prevHeights = frameIndex > 0 ? (snaps[frameIndex - 1]?.heights_mm || snaps[frameIndex - 1]?.heights) : null;
-      const toolPos = snapshotToolPlatePosition(grid, snap, prevHeights);
-      if (toolPos) {
-        ctx.scene.setSpindlePosition?.(toolPos, 'Run');
-      }
-      const pct = totalFrames > 0 ? Math.round(((frameIndex + 1) / totalFrames) * 100) : 100;
-      const lineStr = snap.line ? `Line ${snap.line}` : `Step ${frameIndex + 1}/${totalFrames}`;
-      const timeStr = Number.isFinite(snap.elapsed_seconds) ? ` · ${formatDuration(snap.elapsed_seconds)}` : '';
-      if (label) label.textContent = `${lineStr}${timeStr} · ${pct}%`;
-    }
-  }
-
-  function renderSimSummary() {
-    if (!simResult) {
-      $('#ws-cutsim-results').hidden = true;
-      return;
-    }
-    $('#ws-cutsim-results').hidden = false;
-    const warns = simResult.warnings || [];
-    const blockers = warns.filter(w => w.severity === 'error' || w.severity === 'blocker').length;
-    const removedCm3 = ((simResult.removed_volume_mm3 || 0) / 1000).toFixed(2);
-    const kpis = [
-      ['Removed', `${(simResult.removed_percent || 0).toFixed(1)}%`, `${removedCm3} cm³`],
-      ['Peak MRR', `${(simResult.peak_mrr_mm3_per_sec || 0).toFixed(1)}`, 'mm³/s'],
-      ['Peak Depth', `${(simResult.peak_depth_mm || 0).toFixed(2)}`, 'mm'],
-      ['Peak Chip', `${(simResult.peak_chip_load_mm || 0).toFixed(3)}`, 'mm/tooth'],
-      ['Est. Time', formatDuration(simResult.estimated_seconds), `${(simResult.move_stats || []).length} cut moves`],
-      ['Warnings', String(warns.length), blockers ? `${blockers} critical` : 'Limits checked', blockers ? 'bad' : warns.length ? 'warn' : 'good'],
-    ];
-    $('#ws-cutsim-kpis').innerHTML = kpis.map(([k, val, sub, tone]) => `
-      <div class="ws-cutsim-kpi${tone ? ' tone-' + tone : ''}">
-        <span class="ws-cutsim-kpi-label">${esc(k)}</span>
-        <strong class="ws-cutsim-kpi-val">${esc(val)}</strong>
-        <small>${esc(sub)}</small>
-      </div>
-    `).join('');
-
-    const cadBox = $('#ws-cutsim-cad-summary');
-    if (simResult.cad_diff) {
-      const cd = simResult.cad_diff;
-      cadBox.hidden = false;
-      cadBox.innerHTML = `
-        <span class="badge">In tolerance: <strong>${(cd.in_tolerance_percent || 0).toFixed(1)}%</strong> (±${(cd.tolerance_mm || 0.05).toFixed(2)} mm)</span>
-        <span class="badge ${cd.gouge_cells > 0 ? 'bad' : 'neutral'}">Gouges: <strong>${cd.gouge_cells || 0}</strong>${cd.max_gouge_mm > 0 ? ` (max ${cd.max_gouge_mm.toFixed(2)} mm)` : ''}</span>
-        <span class="badge ${cd.uncut_cells > 0 ? 'warn' : 'neutral'}">Uncut: <strong>${cd.uncut_cells || 0}</strong>${cd.max_uncut_mm > 0 ? ` (max ${cd.max_uncut_mm.toFixed(2)} mm)` : ''}</span>
-      `;
-    } else {
-      cadBox.hidden = true;
-      cadBox.innerHTML = '';
-    }
-
-    const snaps = simResult.snapshots || [];
-    const scrubber = $('#ws-cutsim-scrubber');
-    scrubber.max = String(snaps.length);
-    scrubber.disabled = snaps.length === 0;
-    $('#ws-cutsim-play').disabled = snaps.length === 0;
-
-    const warnRoot = $('#ws-cutsim-warnings');
-    if (warns.length) {
-      warnRoot.innerHTML = `<details class="ws-cutsim-warn-details" ${blockers > 0 ? 'open' : ''}>
-        <summary>Cutting physics warnings (${warns.length})</summary>
-        <ul class="ws-cutsim-warn-list">
-          ${warns.slice(0, 25).map(w => `
-            <li class="${w.severity === 'error' || w.severity === 'blocker' ? 'is-error' : 'is-warn'}">
-              <span class="badge ${w.severity === 'error' || w.severity === 'blocker' ? 'bad' : 'warn'}">${esc(w.code || w.severity)}</span>
-              <strong>Line ${esc(w.line)}</strong> — ${esc(w.message)}
-            </li>
-          `).join('')}
-        </ul>
-      </details>`;
-    } else {
-      warnRoot.innerHTML = '<div class="ws-note good">No Carvera Air cutting limit or rapid-into-stock warnings detected.</div>';
-    }
-
-    updateModeButtons();
-    renderFrame(snaps.length);
-  }
-
-  async function runSimulation() {
-    stopPlayback();
-    const errEl = $('#ws-cutsim-error');
-    errEl.hidden = true;
-    const setup = ctx.getSetup();
-    let program = $('#ws-cutsim-program').value.trim();
-    if (!program) {
-      const preflightProg = document.getElementById('ws-program')?.value?.trim();
-      if (preflightProg) {
-        program = preflightProg;
-        $('#ws-cutsim-program').value = program;
-      } else {
-        program = buildShowcaseGCode(setup);
-        $('#ws-cutsim-program').value = program;
-      }
-    }
-
-    const material = $('#ws-cutsim-material').value;
-    const resolution_mm = Number($('#ws-cutsim-res').value) || 0.5;
-    const diameter_mm = Number($('#ws-cutsim-tool-dia').value) || 6;
-    const kind = $('#ws-cutsim-tool-kind').value || 'endmill';
-    const targetChoice = $('#ws-cutsim-target').value;
-    const tolerance_mm = Number($('#ws-cutsim-tol').value) || 0.05;
-
-    const payload = {
-      program,
-      material,
-      resolution_mm,
-      use_tool_library: true,
-      default_tool: {
-        number: 1,
-        kind,
-        diameter_mm,
-        flute_length_mm: 16,
-        stickout_mm: 24,
-        flutes: 2,
-      },
-      max_snapshots: 40,
-      tolerance_mm,
-    };
-
-    if (targetChoice === 'demo') {
-      payload.target_mesh = buildDemoTargetMesh(setup?.stock?.size);
-      payload.target_pose = setup?.stock?.pose || { position: [153, 111, 43.2], yaw_degrees: 0 };
-    } else if (targetChoice && targetChoice !== 'none') {
-      payload.target_model_id = targetChoice;
-      payload.target_pose = setup?.stock?.pose || { position: [153, 111, 43.2], yaw_degrees: 0 };
-    }
-
-    const btn = $('#ws-cutsim-run');
-    btn.disabled = true;
-    btn.textContent = 'Simulating…';
-    try {
-      simResult = await ctx.api('/workspace/simulate-cut', 'POST', payload);
-      viewMode = 'material';
-      renderSimSummary();
-      const stage = document.querySelector('.ws-stage');
-      if (stage) stage.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    } catch (e) {
-      errEl.textContent = e.message || String(e);
-      errEl.hidden = false;
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Simulate 3D Cut';
-    }
-  }
-
   function populatePresets() {
     const sel = $('#ws-wh-preset');
+    if (!sel) return;
     sel.innerHTML = presets.map(p => `<option value="${esc(p.id)}" ${p.id === selectedPresetId ? 'selected' : ''}>${esc(p.name)} (${p.size.join('×')} mm)</option>`).join('');
     const current = presets.find(p => p.id === selectedPresetId) || presets[0];
     if (current) $('#ws-wh-preset-desc').textContent = current.description || '';
@@ -591,9 +328,9 @@ export function mountCutSimAndWorkholding(root, ctx) {
 
   function populateHoles() {
     const holeSel = $('#ws-wh-hole');
+    if (!holeSel) return;
     const holes = ctx.fixtureCatalog?.holes || [];
     const options = ['<option value="">Custom plate XY</option>'];
-    // Offer a clean subset of well-spaced SMW M6 holes plus perimeter holes so the select stays fast.
     for (let i = 0; i < holes.length; i += 2) {
       const h = holes[i];
       options.push(`<option value="${esc(h.id)}">${esc(h.id)} (${h.position[0]}, ${h.position[1]} mm)</option>`);
@@ -605,6 +342,7 @@ export function mountCutSimAndWorkholding(root, ctx) {
     const setup = ctx.getSetup();
     const list = setup?.fixtures || [];
     const hostEl = $('#ws-wh-list');
+    if (!hostEl) return;
     if (!list.length) {
       hostEl.innerHTML = '<p class="fine">No auxiliary workholding fixtures placed yet. Add a toe clamp, locating pin, or spoilboard above, then click Save setup.</p>';
       return;
@@ -621,71 +359,9 @@ export function mountCutSimAndWorkholding(root, ctx) {
     `).join('')}</div>`;
   }
 
-  function syncModels(models) {
-    const sel = $('#ws-cutsim-target');
-    const currentVal = sel.value;
-    const cached = (models || []).filter(m => m.mesh_available);
-    sel.innerHTML = `
-      <option value="demo">Demo showcase CAD target</option>
-      <option value="none">None (stock cut only)</option>
-      ${cached.map(m => `<option value="${esc(m.id)}">CAD: ${esc(m.name)}</option>`).join('')}
-    `;
-    if (Array.from(sel.options).some(o => o.value === currentVal)) sel.value = currentVal;
-  }
-
-  // Wire events inside root.
   root.addEventListener('click', event => {
     const btn = event.target.closest('button');
     if (!btn) return;
-    if (btn.id === 'ws-cutsim-showcase') {
-      const code = buildShowcaseGCode(ctx.getSetup());
-      $('#ws-cutsim-program').value = code;
-      const preflightProg = document.getElementById('ws-program');
-      if (preflightProg && !preflightProg.value.trim()) preflightProg.value = code;
-      $('#ws-cutsim-code-details').open = true;
-      return;
-    }
-    if (btn.id === 'ws-cutsim-run') {
-      runSimulation();
-      return;
-    }
-    if (btn.dataset.cutsimMode) {
-      stopPlayback();
-      viewMode = btn.dataset.cutsimMode;
-      updateModeButtons();
-      renderFrame(frameIndex);
-      return;
-    }
-    if (btn.id === 'ws-cutsim-play') {
-      const snaps = simResult?.snapshots || [];
-      if (!snaps.length) return;
-      if (playing) {
-        stopPlayback();
-        return;
-      }
-      if (viewMode === 'uncut') {
-        viewMode = 'material';
-        updateModeButtons();
-      }
-      playing = true;
-      btn.textContent = '⏸ Pause';
-      if (frameIndex >= snaps.length) frameIndex = 0;
-      renderFrame(frameIndex);
-      playTimer = setInterval(() => {
-        if (disposed || !playing) {
-          stopPlayback();
-          return;
-        }
-        frameIndex++;
-        if (frameIndex > snaps.length) {
-          stopPlayback();
-          renderFrame(snaps.length);
-          return;
-        }
-        renderFrame(frameIndex);
-      }, 130);
-      return;
-    }
     if (btn.id === 'ws-wh-add') {
       const setup = ctx.getSetup();
       const preset = presets.find(p => p.id === $('#ws-wh-preset').value) || presets[0];
@@ -732,13 +408,6 @@ export function mountCutSimAndWorkholding(root, ctx) {
     }
   });
 
-  root.addEventListener('input', event => {
-    if (event.target.id === 'ws-cutsim-scrubber') {
-      stopPlayback();
-      renderFrame(Number(event.target.value));
-    }
-  });
-
   root.addEventListener('change', event => {
     if (event.target.id === 'ws-wh-preset') {
       selectedPresetId = event.target.value;
@@ -758,32 +427,1091 @@ export function mountCutSimAndWorkholding(root, ctx) {
   populateHoles();
   renderFixtureList();
 
-  // Load live presets from daemon when available.
   ctx.api('/workspace/workholding/presets').then(list => {
     if (!disposed && Array.isArray(list) && list.length) {
       presets = list;
       selectedPresetId = list[0].id;
       populatePresets();
     }
-  }).catch(() => {
-    // Keep built-in presets if endpoint is unavailable.
+  }).catch(() => {});
+
+  return {
+    syncSetup: renderFixtureList,
+    dispose() {
+      disposed = true;
+    },
+  };
+}
+
+export function mountCutSimInspector(root, ctx) {
+  let simResult = null;
+  let optiResult = null;
+  let optiPhase = 'after'; // 'before' | 'after'
+  let op2Result = null;
+  let op2Stage = 'op2'; // 'op2' | 'flipped' | 'op1'
+  let activeTab = 'cut'; // 'cut' | 'optipath' | 'op2'
+  let activeProgramText = '';
+  let viewMode = 'material'; // 'material' | 'heatmap' | 'force' | 'uncut'
+  let playing = false;
+  let playTimer = null;
+  let frameIndex = 0;
+  let selectedMoveIndex = -1;
+  let userManualScrub = false;
+  let liveSyncActive = false;
+  let liveSyncPercent = 0;
+  let disposed = false;
+
+  root.innerHTML = `
+    <section class="ws-sim-panel" id="ws-cutsim-panel" aria-labelledby="ws-cutsim-title">
+      <div class="ws-sim-tabs" role="tablist" aria-label="Simulation workflow tabs">
+        <button type="button" class="quiet" role="tab" data-sim-tab="cut" aria-selected="true">Cut &amp; Physics</button>
+        <button type="button" class="quiet" role="tab" data-sim-tab="optipath" aria-selected="false">OptiPath</button>
+        <button type="button" class="quiet" role="tab" data-sim-tab="op2" aria-selected="false">Op 2 Flip</button>
+      </div>
+
+      <div id="ws-cutsim-error" class="ws-problem" role="alert" hidden></div>
+
+      <div class="ws-sim-pane" data-sim-pane="cut">
+        <div class="ws-sim-pane-head">
+          <h2 id="ws-cutsim-title">3D Cut Simulation</h2>
+          <p>Simulate material removal, cutting forces, and CAD tolerances directly inside your mounted stock and fixtures.</p>
+        </div>
+
+        <div class="actions ws-sim-primary-actions">
+          <button type="button" id="ws-cutsim-run">Simulate 3D Cut</button>
+          <button type="button" class="secondary" id="ws-cutsim-showcase">Load showcase</button>
+        </div>
+
+        <div class="ws-cutsim-controls ws-cutsim-controls-sidebar">
+          <div>
+            <label for="ws-cutsim-material">Material</label>
+            <select id="ws-cutsim-material">
+              ${MATERIALS.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label for="ws-cutsim-res">Grid resolution</label>
+            <select id="ws-cutsim-res">
+              ${RESOLUTIONS.map(([v, label]) => `<option value="${v}">${esc(label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label for="ws-cutsim-tool-kind">Default cutter</label>
+            <select id="ws-cutsim-tool-kind">
+              ${TOOL_KINDS.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
+            </select>
+          </div>
+          <div>
+            <label for="ws-cutsim-tool-dia">Diameter (mm)</label>
+            <input id="ws-cutsim-tool-dia" type="number" min="0.5" max="50" step="0.125" value="6">
+          </div>
+          <div>
+            <label for="ws-cutsim-target">CAD target diff</label>
+            <select id="ws-cutsim-target">
+              <option value="demo">Demo showcase CAD target</option>
+              <option value="none">None (stock cut only)</option>
+            </select>
+          </div>
+          <div>
+            <label for="ws-cutsim-tol">Tolerance (± mm)</label>
+            <input id="ws-cutsim-tol" type="number" min="0.01" max="5" step="0.01" value="0.05">
+          </div>
+        </div>
+
+        <details class="ws-cutsim-code-details" id="ws-cutsim-code-details">
+          <summary>G-code program</summary>
+          <label for="ws-cutsim-program" class="sr-only">Simulation G-code</label>
+          <textarea id="ws-cutsim-program" rows="6" spellcheck="false" placeholder="Paste G-code or click Load showcase…"></textarea>
+        </details>
+
+        <div id="ws-cutsim-results" hidden>
+          <div class="ws-cutsim-kpis ws-cutsim-kpis-sidebar" id="ws-cutsim-kpis"></div>
+
+          <div class="ws-cutsim-cad-summary" id="ws-cutsim-cad-summary" hidden></div>
+
+          <div class="ws-heatmap-legend" id="ws-heatmap-legend" hidden>
+            <span><i class="ws-hm-swatch ws-hm-ok"></i>In tolerance</span>
+            <span><i class="ws-hm-swatch ws-hm-gouge"></i>Gouge</span>
+            <span><i class="ws-hm-swatch ws-hm-uncut"></i>Uncut</span>
+          </div>
+
+          <div class="ws-force-legend" id="ws-force-legend" hidden>
+            <span><i class="ws-hm-swatch ws-hm-force-lo"></i>Low force</span>
+            <span><i class="ws-hm-swatch ws-hm-force-mid"></i>Medium</span>
+            <span><i class="ws-hm-swatch ws-hm-force-hi"></i>Corner load (click 3D segment)</span>
+          </div>
+
+          <div id="ws-cutsim-warnings"></div>
+        </div>
+      </div>
+
+      <div class="ws-sim-pane" data-sim-pane="optipath" hidden>
+        <div class="ws-sim-pane-head">
+          <h2>OptiPath Feed Optimizer</h2>
+          <p>Automatically slow high-engagement corners and accelerate light passes using Kienzle cutting force and cantilever deflection limits.</p>
+        </div>
+
+        <div class="ws-cutsim-controls ws-cutsim-controls-sidebar">
+          <div>
+            <label for="ws-opti-max-force">Max force (N)</label>
+            <input id="ws-opti-max-force" type="number" min="5" max="200" step="1" value="22">
+          </div>
+          <div>
+            <label for="ws-opti-max-defl">Max deflection (<span class="ws-unit-literal">µm</span>)</label>
+            <input id="ws-opti-max-defl" type="number" min="5" max="200" step="1" value="25">
+          </div>
+          <div>
+            <label for="ws-opti-max-power">Max power (W)</label>
+            <input id="ws-opti-max-power" type="number" min="40" max="200" step="5" value="160">
+          </div>
+        </div>
+
+        <div class="actions ws-sim-primary-actions">
+          <button type="button" id="ws-cutsim-optimize">OptiPath Optimize Feeds</button>
+          <button type="button" class="secondary" id="ws-cutsim-export-stl">Machined STL</button>
+        </div>
+
+        <div id="ws-optipath-box" hidden></div>
+      </div>
+
+      <div class="ws-sim-pane" data-sim-pane="op2" hidden>
+        <div class="ws-sim-pane-head">
+          <h2>Op 2 Flip Preview</h2>
+          <p>Flip the machined Op 1 billet 180° around X or Y and simulate Op 2 facing to verify carrier-hat breakthrough and final part thickness.</p>
+        </div>
+
+        <div class="ws-cutsim-controls ws-cutsim-controls-sidebar">
+          <div class="ws-wh-span-2">
+            <label for="ws-op2-axis">Flip axis (180°)</label>
+            <select id="ws-op2-axis">
+              <option value="X">Flip around X (front ↔ back)</option>
+              <option value="Y">Flip around Y (left ↔ right)</option>
+            </select>
+          </div>
+          <div>
+            <label for="ws-op2-z-offset">Op 2 Z offset (mm)</label>
+            <input id="ws-op2-z-offset" type="number" step="0.1" value="0">
+          </div>
+          <div>
+            <label for="ws-op2-cell">Grid cell (mm)</label>
+            <input id="ws-op2-cell" type="number" min="0.35" max="2" step="0.05" value="1.0">
+          </div>
+        </div>
+
+        <details class="ws-cutsim-code-details" id="ws-op2-code-details">
+          <summary>Op 2 G-code (optional · auto carrier-hat facing if blank)</summary>
+          <textarea id="ws-op2-program" rows="4" spellcheck="false" placeholder="Optional Op 2 G-code…"></textarea>
+        </details>
+
+        <div class="actions ws-sim-primary-actions">
+          <button type="button" id="ws-op2-run">Simulate Op 2 Flip</button>
+          <button type="button" class="secondary" id="ws-op2-fill-facing">Fill facing pass</button>
+        </div>
+
+        <div id="ws-op2-results" hidden></div>
+      </div>
+    </section>
+  `;
+
+  const $ = sel => root.querySelector(sel);
+
+  function setActiveTab(tab) {
+    activeTab = tab;
+    for (const btn of root.querySelectorAll('[data-sim-tab]')) {
+      btn.setAttribute('aria-selected', String(btn.dataset.simTab === tab));
+    }
+    for (const pane of root.querySelectorAll('[data-sim-pane]')) {
+      pane.hidden = pane.dataset.simPane !== tab;
+    }
+  }
+
+  function currentDefaultTool() {
+    return {
+      number: 1,
+      kind: $('#ws-cutsim-tool-kind')?.value || 'endmill',
+      diameter_mm: Number($('#ws-cutsim-tool-dia')?.value) || 6,
+      flute_length_mm: 16,
+      stickout_mm: 24,
+      flutes: 2,
+    };
+  }
+
+  function ensureProgramText() {
+    const setup = ctx.getSetup();
+    let program = $('#ws-cutsim-program').value.trim();
+    if (!program) {
+      const preflightProg = document.getElementById('ws-program')?.value?.trim();
+      if (preflightProg) {
+        program = preflightProg;
+      } else {
+        program = buildShowcaseGCode(setup);
+      }
+      $('#ws-cutsim-program').value = program;
+    }
+    activeProgramText = program;
+    return program;
+  }
+
+  function stopPlayback() {
+    playing = false;
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    const playBtn = $('#ws-cutsim-play');
+    if (playBtn) playBtn.textContent = '▶ Play';
+    const hudPlay = ctx.hudEl?.querySelector('#ws-hud-play');
+    if (hudPlay) hudPlay.textContent = '▶ Play';
+  }
+
+  function closeMoveInspector() {
+    selectedMoveIndex = -1;
+    ctx.scene.highlightForceMove?.(-1);
+    if (ctx.inspectorEl) {
+      ctx.inspectorEl.hidden = true;
+      ctx.inspectorEl.innerHTML = '';
+    }
+  }
+
+  function openMoveInspector(move, index) {
+    if (!move || !ctx.inspectorEl) {
+      closeMoveInspector();
+      return;
+    }
+    selectedMoveIndex = index;
+    ctx.scene.highlightForceMove?.(index);
+
+    const start = move.start_plate_mm || move.start_plate || [0, 0, 0];
+    const end = move.end_plate_mm || move.end_plate || [0, 0, 0];
+    const eng = Number(move.engagement_angle_deg) || 0;
+    const force = Number(move.cutting_force_n) || 0;
+    const deflUm = (Number(move.deflection_mm) || 0) * 1000;
+    const power = Number(move.spindle_power_w) || 0;
+    const mrr = Number(move.mrr_mm3_per_sec) || 0;
+    const chip = Number(move.chip_load_mm) || 0;
+
+    const engTone = eng >= 110 ? 'tone-bad' : eng >= 80 ? 'tone-warn' : 'tone-good';
+    const forceTone = force >= 28 ? 'tone-bad' : force >= 18 ? 'tone-warn' : 'tone-good';
+    const deflTone = deflUm >= 40 ? 'tone-bad' : deflUm >= 25 ? 'tone-warn' : 'tone-good';
+    const powerTone = power >= 180 ? 'tone-bad' : power >= 120 ? 'tone-warn' : 'tone-good';
+
+    ctx.inspectorEl.hidden = false;
+    ctx.inspectorEl.innerHTML = `
+      <div class="ws-move-inspector-head">
+        <strong>Line ${esc(move.line)} · ${esc(move.motion || 'G1')}${move.tool ? ' · T' + esc(move.tool) : ''}</strong>
+        <button type="button" class="quiet ws-move-inspector-close" id="ws-move-inspector-close">Close</button>
+      </div>
+      <p class="ws-move-coords">
+        (${start.map(v => Number(v).toFixed(1)).join(', ')}) → (${end.map(v => Number(v).toFixed(1)).join(', ')}) mm<br>
+        Feed ${move.feed_mm_min ? Math.round(move.feed_mm_min) + ' mm/min' : '—'} · Spindle ${move.spindle_rpm ? Math.round(move.spindle_rpm) + ' RPM' : '—'}
+      </p>
+      <div class="ws-move-grid">
+        <div class="ws-move-stat ${engTone}"><small>Engagement</small><strong>${eng.toFixed(1)}°</strong></div>
+        <div class="ws-move-stat ${forceTone}"><small>Cutting Force</small><strong>${force.toFixed(1)} N</strong></div>
+        <div class="ws-move-stat ${deflTone}"><small>Deflection</small><strong>${deflUm.toFixed(1)} µm</strong></div>
+        <div class="ws-move-stat ${powerTone}"><small>Spindle Power</small><strong>${power.toFixed(1)} W</strong></div>
+        <div class="ws-move-stat"><small>MRR</small><strong>${mrr.toFixed(1)} mm³/s</strong></div>
+        <div class="ws-move-stat"><small>Chip Load</small><strong>${chip.toFixed(3)} mm/t</strong></div>
+      </div>
+      <div class="ws-move-inspector-actions">
+        <button type="button" id="ws-move-restart-btn" data-restart-line="${esc(move.line)}">Restart from Line ${esc(move.line)}</button>
+      </div>
+    `;
+  }
+
+  function renderCockpitHUD() {
+    if (!ctx.hudEl) return;
+    if (!simResult) {
+      ctx.hudEl.hidden = true;
+      ctx.hudEl.innerHTML = '';
+      ctx.stageEl?.classList.remove('has-cockpit-hud');
+      return;
+    }
+    ctx.stageEl?.classList.add('has-cockpit-hud');
+    ctx.hudEl.hidden = false;
+
+    const warns = simResult.warnings || [];
+    const blockers = warns.filter(w => w.severity === 'error' || w.severity === 'blocker').length;
+    const peakForce = Number(simResult.peak_force_n) || 0;
+    const peakDeflUm = (Number(simResult.peak_deflection_mm) || 0) * 1000;
+    const peakPower = Number(simResult.peak_power_w) || 0;
+    const peakMRR = Number(simResult.peak_mrr_mm3_per_sec) || 0;
+    const snaps = simResult.snapshots || [];
+
+    const forceTone = peakForce >= 28 ? 'tone-bad' : peakForce >= 18 ? 'tone-warn' : 'tone-good';
+    const deflTone = peakDeflUm >= 40 ? 'tone-bad' : peakDeflUm >= 25 ? 'tone-warn' : 'tone-good';
+    const powerTone = peakPower >= 180 ? 'tone-bad' : peakPower >= 120 ? 'tone-warn' : 'tone-good';
+    const warnTone = blockers > 0 ? 'tone-bad' : warns.length > 0 ? 'tone-warn' : 'tone-good';
+
+    const liveBadge = liveSyncActive
+      ? `<span class="ws-hud-live-badge" id="ws-hud-live-badge">LIVE SYNC · ${Math.round(liveSyncPercent)}%</span>`
+      : (userManualScrub ? `<button type="button" class="quiet" id="ws-hud-resume-live">Resume live sync</button>` : '');
+
+    ctx.hudEl.innerHTML = `
+      <div class="ws-hud-row">
+        <div class="ws-hud-modes" role="group" aria-label="Cockpit display mode">
+          <button type="button" class="secondary" data-hud-mode="material" aria-pressed="${viewMode === 'material'}">Machined</button>
+          <button type="button" class="secondary" data-hud-mode="heatmap" aria-pressed="${viewMode === 'heatmap'}" ${simResult.cad_diff ? '' : 'disabled'}>CAD Diff</button>
+          <button type="button" class="secondary" data-hud-mode="force" aria-pressed="${viewMode === 'force'}">Force Trail</button>
+          <button type="button" class="secondary" data-hud-mode="uncut" aria-pressed="${viewMode === 'uncut'}">Uncut</button>
+        </div>
+        <div class="ws-hud-pills">
+          <span class="ws-hud-pill ${forceTone}"><small>Force</small><strong>${peakForce.toFixed(1)} N</strong></span>
+          <span class="ws-hud-pill ${deflTone}"><small>Defl</small><strong>${peakDeflUm.toFixed(1)} µm</strong></span>
+          <span class="ws-hud-pill ${powerTone}"><small>Power</small><strong>${peakPower.toFixed(0)} W</strong></span>
+          <span class="ws-hud-pill"><small>MRR</small><strong>${peakMRR.toFixed(1)} mm³/s</strong></span>
+          ${warns.length ? `<span class="ws-hud-pill ${warnTone}"><small>Warn</small><strong>${warns.length}</strong></span>` : ''}
+        </div>
+        <div class="ws-hud-actions">
+          <button type="button" id="ws-hud-optimize">OptiPath Optimize</button>
+          <button type="button" class="secondary" id="ws-hud-export-stl">Stock STL</button>
+        </div>
+      </div>
+      <div class="ws-hud-scrubber-row">
+        <button type="button" class="secondary" id="ws-hud-play" ${snaps.length ? '' : 'disabled'}>${playing ? '⏸ Pause' : '▶ Play'}</button>
+        <input type="range" id="ws-hud-scrubber" min="0" max="${snaps.length}" step="1" value="${Math.min(frameIndex, snaps.length)}" aria-label="Cockpit cut playback scrubber" ${snaps.length ? '' : 'disabled'}>
+        <span class="ws-hud-frame" id="ws-hud-frame-label">Final cut</span>
+        ${liveBadge}
+      </div>
+    `;
+  }
+
+  function updateModeButtons() {
+    for (const btn of root.querySelectorAll('[data-cutsim-mode]')) {
+      btn.setAttribute('aria-pressed', String(btn.dataset.cutsimMode === viewMode));
+      if (btn.dataset.cutsimMode === 'heatmap') {
+        btn.disabled = !simResult?.cad_diff;
+      }
+    }
+    if (ctx.hudEl) {
+      for (const btn of ctx.hudEl.querySelectorAll('[data-hud-mode]')) {
+        btn.setAttribute('aria-pressed', String(btn.dataset.hudMode === viewMode));
+        if (btn.dataset.hudMode === 'heatmap') {
+          btn.disabled = !simResult?.cad_diff;
+        }
+      }
+    }
+    const hmLegend = $('#ws-heatmap-legend');
+    if (hmLegend) hmLegend.hidden = viewMode !== 'heatmap' || !simResult?.cad_diff;
+    const forceLegend = $('#ws-force-legend');
+    if (forceLegend) forceLegend.hidden = viewMode !== 'force';
+  }
+
+  function updateFrameLabels(text) {
+    const label = $('#ws-cutsim-frame-label');
+    if (label) label.textContent = text;
+    const hudLabel = ctx.hudEl?.querySelector('#ws-hud-frame-label');
+    if (hudLabel) hudLabel.textContent = text;
+  }
+
+  function renderFrame(idx) {
+    if (!simResult?.grid) return;
+    const snaps = simResult.snapshots || [];
+    const totalFrames = snaps.length;
+    frameIndex = Math.max(0, Math.min(totalFrames, idx));
+
+    const scrubber = $('#ws-cutsim-scrubber');
+    if (scrubber) scrubber.value = String(frameIndex);
+    const hudScrubber = ctx.hudEl?.querySelector('#ws-hud-scrubber');
+    if (hudScrubber) hudScrubber.value = String(frameIndex);
+
+    if (viewMode === 'uncut') {
+      ctx.scene.clearDexelStock?.();
+      ctx.scene.clearForceToolpath?.();
+      ctx.syncSpindle?.();
+      updateFrameLabels('Uncut stock');
+      return;
+    }
+
+    const isFinal = frameIndex >= totalFrames || totalFrames === 0;
+    const grid = simResult.grid;
+    const activeHeights = isFinal
+      ? (grid.heights_mm || grid.heights)
+      : (snaps[frameIndex]?.heights_mm || snaps[frameIndex]?.heights || grid.heights_mm || grid.heights);
+
+    const dexelMode = viewMode === 'heatmap' && simResult.cad_diff
+      ? 'heatmap'
+      : viewMode === 'force'
+        ? 'force'
+        : 'material';
+
+    ctx.scene.renderDexelStock?.(grid, {
+      mode: dexelMode,
+      heights: activeHeights,
+      cadDiff: simResult.cad_diff || null,
+    });
+
+    const moveStats = simResult.move_stats || [];
+    if (moveStats.length && (viewMode === 'force' || viewMode === 'material')) {
+      let upToIndex = moveStats.length - 1;
+      if (!isFinal && snaps[frameIndex]?.line) {
+        const snapLine = snaps[frameIndex].line;
+        let lastIdx = -1;
+        for (let i = 0; i < moveStats.length; i++) {
+          if (moveStats[i].line <= snapLine) lastIdx = i;
+        }
+        upToIndex = lastIdx;
+      }
+      const refForce = optiResult
+        ? Math.max(90, Number(optiResult.original_peak_force_n) || 140)
+        : Math.max(90, Number(simResult.peak_force_n) || 140);
+      ctx.scene.renderForceToolpath?.(moveStats, {
+        upToIndex,
+        visible: true,
+        referenceForceN: refForce,
+        opacity: viewMode === 'force' ? 0.96 : 0.42,
+        highlightIndex: selectedMoveIndex >= 0 && selectedMoveIndex < moveStats.length ? selectedMoveIndex : -1,
+      });
+    } else {
+      ctx.scene.clearForceToolpath?.();
+    }
+
+    if (isFinal) {
+      ctx.syncSpindle?.();
+      const pct = Number.isFinite(simResult.removed_percent) ? simResult.removed_percent.toFixed(1) : '0.0';
+      updateFrameLabels(`Final · ${formatDuration(simResult.estimated_seconds)} · ${pct}% removed`);
+    } else {
+      const snap = snaps[frameIndex];
+      const prevHeights = frameIndex > 0 ? (snaps[frameIndex - 1]?.heights_mm || snaps[frameIndex - 1]?.heights) : null;
+      const toolPos = snapshotToolPlatePosition(grid, snap, prevHeights);
+      if (toolPos) {
+        ctx.scene.setSpindlePosition?.(toolPos, 'Run');
+      }
+      const pct = totalFrames > 0 ? Math.round(((frameIndex + 1) / totalFrames) * 100) : 100;
+      const lineStr = snap.line ? `Line ${snap.line}` : `Step ${frameIndex + 1}/${totalFrames}`;
+      const timeStr = Number.isFinite(snap.elapsed_seconds) ? ` · ${formatDuration(snap.elapsed_seconds)}` : '';
+      updateFrameLabels(`${lineStr}${timeStr} · ${pct}%`);
+    }
+  }
+
+  function renderOptiPathCard() {
+    const box = $('#ws-optipath-box');
+    if (!box) return;
+    if (!optiResult) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const r = optiResult;
+    const origF = Number(r.original_peak_force_n) || 0;
+    const optF = Number(r.optimized_peak_force_n) || 0;
+    const fDelta = origF > 0 ? ((optF - origF) / origF) * 100 : 0;
+
+    const origD = (Number(r.original_peak_deflection_mm) || 0) * 1000;
+    const optD = (Number(r.optimized_peak_deflection_mm) || 0) * 1000;
+    const dDelta = origD > 0 ? ((optD - origD) / origD) * 100 : 0;
+
+    const origP = Number(r.original_peak_power_w) || 0;
+    const optP = Number(r.optimized_peak_power_w) || 0;
+
+    const origT = Number(r.original_seconds ?? r.original_time_s) || 0;
+    const optT = Number(r.optimized_seconds ?? r.optimized_time_s) || 0;
+    const tDelta = Number.isFinite(r.time_delta_percent) ? r.time_delta_percent : (origT > 0 ? ((optT - origT) / origT) * 100 : 0);
+
+    const modLines = r.modified_lines ?? r.moves_adjusted ?? 0;
+    const slowed = r.slowed_lines ?? r.moves_slowed ?? 0;
+    const accel = r.accelerated_lines ?? r.moves_accelerated ?? 0;
+
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="ws-optipath-card">
+        <div class="ws-optipath-head">
+          <div>
+            <h3>OptiPath Physics Feed Optimization</h3>
+            <span class="fine mono">${esc(modLines)} lines adjusted · ${esc(slowed)} corner/load slowed · ${esc(accel)} light passes accelerated</span>
+          </div>
+          <div class="actions">
+            <button type="button" class="secondary" data-opti-phase="before" aria-pressed="${optiPhase === 'before'}">Before</button>
+            <button type="button" class="secondary" data-opti-phase="after" aria-pressed="${optiPhase === 'after'}">After (Optimized)</button>
+            <button type="button" id="ws-opti-download">Download Optimized .nc</button>
+            <button type="button" class="quiet" id="ws-opti-apply">Load into Editor</button>
+          </div>
+        </div>
+        <div class="ws-optipath-compare">
+          <div class="ws-optipath-metric">
+            <small>Peak Cutting Force</small>
+            <strong>${origF.toFixed(1)} → ${optF.toFixed(1)} N</strong>
+            <span>${fDelta <= 0 ? '↓ ' : '↑ '}${Math.abs(fDelta).toFixed(1)}%</span>
+          </div>
+          <div class="ws-optipath-metric">
+            <small>Peak Deflection</small>
+            <strong>${origD.toFixed(1)} → ${optD.toFixed(1)} µm</strong>
+            <span>${dDelta <= 0 ? '↓ ' : '↑ '}${Math.abs(dDelta).toFixed(1)}%</span>
+          </div>
+          <div class="ws-optipath-metric">
+            <small>Peak Spindle Power</small>
+            <strong>${origP.toFixed(0)} → ${optP.toFixed(0)} W</strong>
+            <span>200 W Carvera Air limit</span>
+          </div>
+          <div class="ws-optipath-metric">
+            <small>Cycle Time</small>
+            <strong>${formatDuration(origT)} → ${formatDuration(optT)}</strong>
+            <span>${tDelta >= 0 ? '+' : ''}${tDelta.toFixed(1)}%</span>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOp2Results() {
+    const box = $('#ws-op2-results');
+    if (!box) return;
+    if (!op2Result?.op2) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const o2 = op2Result.op2;
+    const remCm3 = ((o2.remaining_part_volume_mm3 || 0) / 1000).toFixed(2);
+    const cutCm3 = ((o2.removed_op2_volume_mm3 || 0) / 1000).toFixed(2);
+    const axis = op2Result.flipped?.flipped_axis || $('#ws-op2-axis')?.value || 'X';
+
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="ws-op2-card">
+        <div class="ws-op2-head">
+          <div>
+            <h3>Op 2 Flip Simulation (180° around ${esc(axis)})</h3>
+            <span class="fine">Cyan-steel cells show freed two-sided part material; dark voids indicate breakthrough / carrier-hat removal.</span>
+          </div>
+          <div class="actions">
+            <button type="button" class="secondary" data-op2-stage="op2" aria-pressed="${op2Stage === 'op2'}">Op 2 Final</button>
+            <button type="button" class="secondary" data-op2-stage="flipped" aria-pressed="${op2Stage === 'flipped'}">Flipped Pre-Op 2</button>
+            <button type="button" class="quiet" data-op2-stage="op1" aria-pressed="${op2Stage === 'op1'}">Op 1 Top</button>
+          </div>
+        </div>
+        <div class="ws-op2-kpis">
+          <div class="ws-optipath-metric"><small>Breakthrough Cells</small><strong>${esc(o2.through_cut_cells || 0)}</strong><span>Carrier hat cleared</span></div>
+          <div class="ws-optipath-metric"><small>Remaining Part</small><strong>${esc(remCm3)} cm³</strong><span>${esc(o2.remaining_part_cells || 0)} live cells</span></div>
+          <div class="ws-optipath-metric"><small>Part Thickness</small><strong>${(o2.min_part_thickness_mm || 0).toFixed(2)} – ${(o2.max_part_thickness_mm || 0).toFixed(2)} mm</strong><span>Min – Max Z span</span></div>
+          <div class="ws-optipath-metric"><small>Op 2 Removed</small><strong>${esc(cutCm3)} cm³</strong><span>Op 2 stock cleared</span></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function showOp2Stage(stage) {
+    if (!op2Result) return;
+    op2Stage = stage;
+    renderOp2Results();
+    ctx.scene.clearForceToolpath?.();
+    if (stage === 'op2' && op2Result.op2?.final_stock) {
+      const st = op2Result.op2.final_stock;
+      ctx.scene.renderDexelStock?.(st, { mode: 'material', heights: st.top_z, bottomHeights: st.bottom_z });
+      updateFrameLabels(`Op 2 Final · ${op2Result.op2.through_cut_cells || 0} breakthrough cells`);
+    } else if (stage === 'flipped' && op2Result.flipped) {
+      const st = op2Result.flipped;
+      ctx.scene.renderDexelStock?.(st, { mode: 'material', heights: st.top_z, bottomHeights: st.bottom_z });
+      updateFrameLabels(`Flipped 180° around ${st.flipped_axis || 'X'} (Pre-Op 2)`);
+    } else if (stage === 'op1' && op2Result.op1?.grid) {
+      simResult = op2Result.op1;
+      renderFrame((simResult.snapshots || []).length);
+    }
+  }
+
+  function renderSimSummary() {
+    if (!simResult) {
+      $('#ws-cutsim-results').hidden = true;
+      renderCockpitHUD();
+      return;
+    }
+    $('#ws-cutsim-results').hidden = false;
+    const warns = simResult.warnings || [];
+    const blockers = warns.filter(w => w.severity === 'error' || w.severity === 'blocker').length;
+    const removedCm3 = ((simResult.removed_volume_mm3 || 0) / 1000).toFixed(2);
+    const peakForce = Number(simResult.peak_force_n) || 0;
+    const peakDeflUm = (Number(simResult.peak_deflection_mm) || 0) * 1000;
+    const kpis = [
+      ['Removed', `${(simResult.removed_percent || 0).toFixed(1)}%`, `${removedCm3} cm³`],
+      ['Peak Force', `${peakForce.toFixed(1)} N`, `${(simResult.peak_power_w || 0).toFixed(0)} W spindle`, peakForce >= 28 ? 'bad' : peakForce >= 18 ? 'warn' : 'good'],
+      ['Deflection', `${peakDeflUm.toFixed(1)} µm`, `${(simResult.peak_engagement_deg || 0).toFixed(0)}° max wrap`, peakDeflUm >= 40 ? 'bad' : peakDeflUm >= 25 ? 'warn' : 'good'],
+      ['Peak MRR', `${(simResult.peak_mrr_mm3_per_sec || 0).toFixed(1)}`, `mm³/s · ${(simResult.peak_chip_load_mm || 0).toFixed(3)} mm/t`],
+      ['Est. Time', formatDuration(simResult.estimated_seconds), `${(simResult.move_stats || []).length} cut moves`],
+      ['Warnings', String(warns.length), blockers ? `${blockers} critical` : 'Limits checked', blockers ? 'bad' : warns.length ? 'warn' : 'good'],
+    ];
+    $('#ws-cutsim-kpis').innerHTML = kpis.map(([k, val, sub, tone]) => `
+      <div class="ws-cutsim-kpi${tone ? ' tone-' + tone : ''}">
+        <span class="ws-cutsim-kpi-label">${esc(k)}</span>
+        <strong class="ws-cutsim-kpi-val">${esc(val)}</strong>
+        <small>${esc(sub)}</small>
+      </div>
+    `).join('');
+
+    const cadBox = $('#ws-cutsim-cad-summary');
+    if (simResult.cad_diff) {
+      const cd = simResult.cad_diff;
+      cadBox.hidden = false;
+      cadBox.innerHTML = `
+        <span class="badge">In tolerance: <strong>${(cd.in_tolerance_percent || 0).toFixed(1)}%</strong> (±${(cd.tolerance_mm || 0.05).toFixed(2)} mm)</span>
+        <span class="badge ${cd.gouge_cells > 0 ? 'bad' : 'neutral'}">Gouges: <strong>${cd.gouge_cells || 0}</strong>${cd.max_gouge_mm > 0 ? ` (max ${cd.max_gouge_mm.toFixed(2)} mm)` : ''}</span>
+        <span class="badge ${cd.uncut_cells > 0 ? 'warn' : 'neutral'}">Uncut: <strong>${cd.uncut_cells || 0}</strong>${cd.max_uncut_mm > 0 ? ` (max ${cd.max_uncut_mm.toFixed(2)} mm)` : ''}</span>
+      `;
+    } else {
+      cadBox.hidden = true;
+      cadBox.innerHTML = '';
+    }
+
+    const snaps = simResult.snapshots || [];
+    const scrubber = $('#ws-cutsim-scrubber');
+    if (scrubber) {
+      scrubber.max = String(snaps.length);
+      scrubber.disabled = snaps.length === 0;
+    }
+    const playBtn = $('#ws-cutsim-play');
+    if (playBtn) playBtn.disabled = snaps.length === 0;
+
+    const warnRoot = $('#ws-cutsim-warnings');
+    if (warns.length) {
+      warnRoot.innerHTML = `<details class="ws-cutsim-warn-details" ${blockers > 0 ? 'open' : ''}>
+        <summary>Cutting physics warnings (${warns.length})</summary>
+        <ul class="ws-cutsim-warn-list">
+          ${warns.slice(0, 25).map(w => `
+            <li class="${w.severity === 'error' || w.severity === 'blocker' ? 'is-error' : 'is-warn'}">
+              <span class="badge ${w.severity === 'error' || w.severity === 'blocker' ? 'bad' : 'warn'}">${esc(w.code || w.severity)}</span>
+              <strong>Line ${esc(w.line)}</strong> — ${esc(w.message)}
+            </li>
+          `).join('')}
+        </ul>
+      </details>`;
+    } else {
+      warnRoot.innerHTML = '<div class="ws-note good">No Carvera Air cutting limit or rapid-into-stock warnings detected.</div>';
+    }
+
+    renderCockpitHUD();
+    renderOptiPathCard();
+    updateModeButtons();
+    renderFrame(snaps.length);
+  }
+
+  async function runSimulation() {
+    stopPlayback();
+    closeMoveInspector();
+    userManualScrub = false;
+    optiResult = null;
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const setup = ctx.getSetup();
+    const program = ensureProgramText();
+
+    const material = $('#ws-cutsim-material').value;
+    const resolution_mm = Number($('#ws-cutsim-res').value) || 0.5;
+    const targetChoice = $('#ws-cutsim-target').value;
+    const tolerance_mm = Number($('#ws-cutsim-tol').value) || 0.05;
+
+    const payload = {
+      program,
+      material,
+      resolution_mm,
+      use_tool_library: true,
+      default_tool: currentDefaultTool(),
+      max_snapshots: 40,
+      tolerance_mm,
+    };
+
+    if (targetChoice === 'demo') {
+      payload.target_mesh = buildDemoTargetMesh(setup?.stock?.size);
+      payload.target_pose = setup?.stock?.pose || { position: [153, 111, 43.2], yaw_degrees: 0 };
+    } else if (targetChoice && targetChoice !== 'none') {
+      payload.target_model_id = targetChoice;
+      payload.target_pose = setup?.stock?.pose || { position: [153, 111, 43.2], yaw_degrees: 0 };
+    }
+
+    const btn = $('#ws-cutsim-run');
+    btn.disabled = true;
+    btn.textContent = 'Simulating…';
+    try {
+      simResult = await ctx.api('/workspace/simulate-cut', 'POST', payload);
+      viewMode = 'material';
+      renderSimSummary();
+      const stage = ctx.stageEl || document.querySelector('.ws-stage');
+      if (stage) stage.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch (e) {
+      errEl.textContent = e.message || String(e);
+      errEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Simulate 3D Cut';
+    }
+  }
+
+  async function runOptimizeFeeds() {
+    stopPlayback();
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const gcode = ensureProgramText();
+    const material = $('#ws-cutsim-material').value;
+    const cell_mm = Number($('#ws-cutsim-res').value) || 0.5;
+
+    const btnPanel = $('#ws-cutsim-optimize');
+    const btnHud = ctx.hudEl?.querySelector('#ws-hud-optimize');
+    if (btnPanel) { btnPanel.disabled = true; btnPanel.textContent = 'Optimizing…'; }
+    if (btnHud) { btnHud.disabled = true; btnHud.textContent = 'Optimizing…'; }
+    const maxForce = Number($('#ws-opti-max-force')?.value) || 22;
+    const maxDeflUm = Number($('#ws-opti-max-defl')?.value) || 25;
+    const maxPower = Number($('#ws-opti-max-power')?.value) || 160;
+    try {
+      const res = await ctx.api('/workspace/optimize-feed', 'POST', {
+        gcode,
+        material,
+        cell_mm,
+        max_cutting_force_n: maxForce,
+        max_deflection_mm: maxDeflUm / 1000,
+        max_spindle_power_w: maxPower,
+        use_tool_library: true,
+        default_tool: currentDefaultTool(),
+      });
+      optiResult = res;
+      optiPhase = 'after';
+      simResult = res.after_sim || simResult;
+      viewMode = 'force';
+      activeProgramText = res.optimized_program || res.optimized_gcode || activeProgramText;
+      closeMoveInspector();
+      setActiveTab('optipath');
+      renderSimSummary();
+    } catch (e) {
+      errEl.textContent = e.message || String(e);
+      errEl.hidden = false;
+    } finally {
+      const pBtn = $('#ws-cutsim-optimize');
+      const hBtn = ctx.hudEl?.querySelector('#ws-hud-optimize');
+      if (pBtn) { pBtn.disabled = false; pBtn.textContent = 'OptiPath Optimize Feeds'; }
+      if (hBtn) { hBtn.disabled = false; hBtn.textContent = 'OptiPath Optimize'; }
+    }
+  }
+
+  async function runOp2Flip() {
+    stopPlayback();
+    closeMoveInspector();
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const setup = ctx.getSetup();
+    const op1_gcode = ensureProgramText();
+    let op2_gcode = $('#ws-op2-program').value.trim();
+    if (!op2_gcode) {
+      op2_gcode = buildDefaultOp2FacingGCode(setup);
+      $('#ws-op2-program').value = op2_gcode;
+    }
+    const flip_axis = $('#ws-op2-axis').value || 'X';
+    const op2_z_offset_mm = Number($('#ws-op2-z-offset').value) || 0;
+    const cell_mm = Number($('#ws-op2-cell').value) || 1.0;
+    const material = $('#ws-cutsim-material').value;
+
+    const btn = $('#ws-op2-run');
+    btn.disabled = true;
+    btn.textContent = 'Simulating Op 2…';
+    try {
+      const res = await ctx.api('/workspace/simulate-op2', 'POST', {
+        op1_gcode,
+        op2_gcode,
+        flip_axis,
+        op2_z_offset_mm,
+        material,
+        cell_mm,
+        use_tool_library: true,
+        default_tool: currentDefaultTool(),
+      });
+      op2Result = res;
+      op2Stage = 'op2';
+      if (!simResult && res.op1) {
+        simResult = res.op1;
+        renderSimSummary();
+      }
+      renderOp2Results();
+      const stage = ctx.stageEl || document.querySelector('.ws-stage');
+      if (stage) stage.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      ctx.scene.animateStockFlip?.(flip_axis, () => {
+        showOp2Stage('op2');
+      });
+    } catch (e) {
+      errEl.textContent = e.message || String(e);
+      errEl.hidden = false;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Simulate Op 2 Flip';
+    }
+  }
+
+  async function exportMachinedSTL() {
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const gcode = activeProgramText || ensureProgramText();
+    const material = $('#ws-cutsim-material').value;
+    const cell_mm = Number($('#ws-cutsim-res').value) || 0.5;
+    try {
+      await ctx.downloadEndpoint?.('/workspace/dexel/export.stl', 'machined-stock.stl', 'POST', {
+        gcode,
+        material,
+        cell_mm,
+        use_tool_library: true,
+        default_tool: currentDefaultTool(),
+      });
+    } catch (e) {
+      errEl.textContent = e.message || String(e);
+      errEl.hidden = false;
+    }
+  }
+
+  function togglePlay() {
+    const snaps = simResult?.snapshots || [];
+    if (!snaps.length) return;
+    if (playing) {
+      userManualScrub = true;
+      stopPlayback();
+      return;
+    }
+    userManualScrub = true;
+    liveSyncActive = false;
+    if (viewMode === 'uncut') {
+      viewMode = 'material';
+      updateModeButtons();
+    }
+    playing = true;
+    const playBtn = $('#ws-cutsim-play');
+    if (playBtn) playBtn.textContent = '⏸ Pause';
+    const hudPlay = ctx.hudEl?.querySelector('#ws-hud-play');
+    if (hudPlay) hudPlay.textContent = '⏸ Pause';
+    if (frameIndex >= snaps.length) frameIndex = 0;
+    renderFrame(frameIndex);
+    playTimer = setInterval(() => {
+      if (disposed || !playing) {
+        stopPlayback();
+        return;
+      }
+      frameIndex++;
+      if (frameIndex > snaps.length) {
+        stopPlayback();
+        renderFrame(snaps.length);
+        return;
+      }
+      renderFrame(frameIndex);
+    }, 130);
+  }
+
+  function setMode(nextMode) {
+    if (nextMode === 'heatmap' && !simResult?.cad_diff) return;
+    stopPlayback();
+    viewMode = nextMode;
+    updateModeButtons();
+    renderFrame(frameIndex);
+  }
+
+  function observeStatus(status) {
+    if (disposed || !simResult?.snapshots?.length) {
+      if (liveSyncActive) {
+        liveSyncActive = false;
+        renderCockpitHUD();
+      }
+      return;
+    }
+    const report = status?.report;
+    const isRunning = status?.connected && !status.stale && report?.state === 'Run';
+    const progress = report?.progress;
+    const percent = Array.isArray(progress) ? Number(progress[1]) : Number(progress?.percent);
+    if (!isRunning || !Number.isFinite(percent)) {
+      if (liveSyncActive) {
+        liveSyncActive = false;
+        renderCockpitHUD();
+      }
+      return;
+    }
+    liveSyncPercent = Math.max(0, Math.min(100, percent));
+    if (userManualScrub) return;
+
+    const wasLive = liveSyncActive;
+    liveSyncActive = true;
+    if (!wasLive) renderCockpitHUD();
+    const badgeEl = ctx.hudEl?.querySelector('#ws-hud-live-badge');
+    if (badgeEl) badgeEl.textContent = `LIVE SYNC · ${Math.round(liveSyncPercent)}%`;
+
+    const snaps = simResult.snapshots;
+    const targetFrame = Math.round((liveSyncPercent / 100) * snaps.length);
+    if (targetFrame !== frameIndex) {
+      renderFrame(targetFrame);
+    }
+  }
+
+  function syncModels(models) {
+    const sel = $('#ws-cutsim-target');
+    if (!sel) return;
+    const currentVal = sel.value;
+    const cached = (models || []).filter(m => m.mesh_available);
+    sel.innerHTML = `
+      <option value="demo">Demo showcase CAD target</option>
+      <option value="none">None (stock cut only)</option>
+      ${cached.map(m => `<option value="${esc(m.id)}">CAD: ${esc(m.name)}</option>`).join('')}
+    `;
+    if (Array.from(sel.options).some(o => o.value === currentVal)) sel.value = currentVal;
+  }
+
+  // Register 3D click-on-toolpath move picking.
+  ctx.scene.onMovePick?.((move, idx) => {
+    openMoveInspector(move, idx);
   });
+
+  // Wire overlay HUD & Inspector events.
+  const onHudClick = event => {
+    const btn = event.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.hudMode) { setMode(btn.dataset.hudMode); return; }
+    if (btn.id === 'ws-hud-play') { togglePlay(); return; }
+    if (btn.id === 'ws-hud-optimize') { runOptimizeFeeds(); return; }
+    if (btn.id === 'ws-hud-export-stl') { exportMachinedSTL(); return; }
+    if (btn.id === 'ws-hud-resume-live') { userManualScrub = false; renderCockpitHUD(); return; }
+  };
+  const onHudInput = event => {
+    if (event.target.id === 'ws-hud-scrubber') {
+      userManualScrub = true;
+      liveSyncActive = false;
+      stopPlayback();
+      renderFrame(Number(event.target.value));
+    }
+  };
+  const onInspectorClick = event => {
+    const btn = event.target.closest('button');
+    if (!btn) return;
+    if (btn.id === 'ws-move-inspector-close') {
+      closeMoveInspector();
+      return;
+    }
+    if (btn.id === 'ws-move-restart-btn') {
+      const line = Number(btn.dataset.restartLine) || 1;
+      const program = activeProgramText || ensureProgramText();
+      ctx.openRestart?.(program, line);
+    }
+  };
+  ctx.hudEl?.addEventListener('click', onHudClick);
+  ctx.hudEl?.addEventListener('input', onHudInput);
+  ctx.inspectorEl?.addEventListener('click', onInspectorClick);
+
+  // Wire events inside root.
+  root.addEventListener('click', event => {
+    const btn = event.target.closest('button');
+    if (!btn) return;
+    if (btn.dataset.simTab) {
+      setActiveTab(btn.dataset.simTab);
+      return;
+    }
+    if (btn.id === 'ws-cutsim-showcase') {
+      const code = buildShowcaseGCode(ctx.getSetup());
+      $('#ws-cutsim-program').value = code;
+      activeProgramText = code;
+      return;
+    }
+    if (btn.id === 'ws-cutsim-run') { runSimulation(); return; }
+    if (btn.id === 'ws-cutsim-optimize') { runOptimizeFeeds(); return; }
+    if (btn.id === 'ws-cutsim-export-stl') { exportMachinedSTL(); return; }
+    if (btn.dataset.cutsimMode) { setMode(btn.dataset.cutsimMode); return; }
+    if (btn.id === 'ws-cutsim-play') { togglePlay(); return; }
+    if (btn.dataset.optiPhase && optiResult) {
+      optiPhase = btn.dataset.optiPhase;
+      simResult = optiPhase === 'before' ? optiResult.before_sim : optiResult.after_sim;
+      closeMoveInspector();
+      renderSimSummary();
+      return;
+    }
+    if (btn.id === 'ws-opti-download' && optiResult) {
+      const text = optiResult.optimized_program || optiResult.optimized_gcode || '';
+      if (text) downloadText('optipath-optimized.nc', text);
+      return;
+    }
+    if (btn.id === 'ws-opti-apply' && optiResult) {
+      const text = optiResult.optimized_program || optiResult.optimized_gcode || '';
+      if (text) {
+        $('#ws-cutsim-program').value = text;
+        activeProgramText = text;
+        setActiveTab('cut');
+        $('#ws-cutsim-code-details').open = true;
+      }
+      return;
+    }
+    if (btn.id === 'ws-op2-fill-facing') {
+      $('#ws-op2-program').value = buildDefaultOp2FacingGCode(ctx.getSetup());
+      const det = $('#ws-op2-code-details');
+      if (det) det.open = true;
+      return;
+    }
+    if (btn.id === 'ws-op2-run') { setActiveTab('op2'); runOp2Flip(); return; }
+    if (btn.dataset.op2Stage) { showOp2Stage(btn.dataset.op2Stage); return; }
+  });
+
+  // Expose read-only state inspection and clean demo triggers.
+  window.__cncdeckCockpit = {
+    getState: () => ({
+      loaded: !!simResult,
+      activeTab,
+      viewMode,
+      frameIndex,
+      selectedMoveIndex,
+      moveCount: simResult?.move_stats?.length || 0,
+      hasOptiPath: !!optiResult,
+      hasOp2: !!op2Result,
+      liveSyncActive,
+    }),
+    selectMove(idx) {
+      const moves = simResult?.move_stats || [];
+      if (idx >= 0 && idx < moves.length) {
+        openMoveInspector(moves[idx], idx);
+        return true;
+      }
+      return false;
+    },
+    selectPeakForceMove() {
+      const moves = simResult?.move_stats || [];
+      let best = -1, bestF = -1;
+      for (let i = 0; i < moves.length; i++) {
+        const f = Number(moves[i]?.cutting_force_n) || 0;
+        if (f > bestF) { bestF = f; best = i; }
+      }
+      if (best >= 0) {
+        openMoveInspector(moves[best], best);
+        return best;
+      }
+      return -1;
+    },
+    focusStock: opts => ctx.scene.focusStock?.(opts),
+    startOrbit: (degPerSec, opts) => ctx.scene.startOrbit?.(degPerSec, opts),
+    stopCamera: () => ctx.scene.stopCameraMotion?.(),
+    setTab: setActiveTab,
+    setMode,
+    runShowcase: runSimulation,
+    runOptimize: runOptimizeFeeds,
+    openCamCraft: () => ctx.openCamCraft?.(),
+  };
+
+  if (ctx.initialProgram && String(ctx.initialProgram).trim()) {
+    $('#ws-cutsim-program').value = String(ctx.initialProgram);
+    activeProgramText = String(ctx.initialProgram);
+    if (ctx.autoSimulate) {
+      setTimeout(() => { if (!disposed) runSimulation(); }, 50);
+    }
+  }
 
   return {
     syncModels,
-    syncSetup() {
-      renderFixtureList();
-    },
+    observeStatus,
+    syncSetup() {},
+    setTab: setActiveTab,
     clearSimulation() {
       stopPlayback();
+      closeMoveInspector();
       simResult = null;
+      optiResult = null;
+      op2Result = null;
       ctx.scene.clearDexelStock?.();
+      ctx.scene.clearForceToolpath?.();
       const res = $('#ws-cutsim-results');
       if (res) res.hidden = true;
+      renderCockpitHUD();
     },
     dispose() {
       disposed = true;
       stopPlayback();
+      closeMoveInspector();
+      ctx.hudEl?.removeEventListener('click', onHudClick);
+      ctx.hudEl?.removeEventListener('input', onHudInput);
+      ctx.inspectorEl?.removeEventListener('click', onInspectorClick);
+      ctx.stageEl?.classList.remove('has-cockpit-hud');
+      if (window.__cncdeckCockpit) delete window.__cncdeckCockpit;
     },
   };
 }

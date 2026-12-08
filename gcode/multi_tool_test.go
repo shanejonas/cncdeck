@@ -114,6 +114,84 @@ func TestPrepareMultiToolProgram(t *testing.T) {
 			t.Fatalf("unexpected output: %q", string(out))
 		}
 	})
+
+	t.Run("collapses consecutive same-tool M6 lines", func(t *testing.T) {
+		camcraft := strings.Join([]string{
+			"G21 G90 G54",
+			"M6 T1 (op 1 roughing)",
+			"M3 S12000",
+			"G0 X0 Y0 Z10",
+			"G1 X20 F300",
+			"M5",
+			"M6 T1 (op 2 same tool)",
+			"M3 S14000",
+			"G1 X40 F300",
+			"M5",
+			"M6 T2 (op 3 finishing)",
+			"M3 S18000",
+			"G1 X60 F400",
+			"M5",
+			"T2 M6 (op 4 same tool)",
+			"M3 S18000",
+			"G1 X80 F400",
+			"M5",
+			"M30",
+		}, "\n")
+
+		// With T1 already loaded: both T1 M6 lines and second T2 M6 collapse; only first M6 T2 remains.
+		outLoaded, planLoaded, err := PrepareMultiToolProgram([]byte(camcraft), 1)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if planLoaded.InitialTool != 1 || planLoaded.ToolChanges != 1 || !reflect.DeepEqual(planLoaded.Tools, []int{1, 2}) {
+			t.Fatalf("unexpected plan (loaded=1): %+v", planLoaded)
+		}
+		lines := strings.Split(string(outLoaded), "\n")
+		if lines[1] != "T1" || lines[6] != "T1" || lines[10] != "M6 T2 (op 3 finishing)" || lines[14] != "T2" {
+			t.Fatalf("unexpected rewritten lines (loaded=1): [1]=%q [6]=%q [10]=%q [14]=%q", lines[1], lines[6], lines[10], lines[14])
+		}
+
+		// With loadedTool=0: first T1 M6 and first T2 M6 remain; redundant second T1 and second T2 collapse.
+		outZero, planZero, err := PrepareMultiToolProgram([]byte(camcraft), 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if planZero.InitialTool != 1 || planZero.ToolChanges != 2 || !reflect.DeepEqual(planZero.Tools, []int{1, 2}) {
+			t.Fatalf("unexpected plan (loaded=0): %+v", planZero)
+		}
+		zlines := strings.Split(string(outZero), "\n")
+		if zlines[1] != "M6 T1 (op 1 roughing)" || zlines[6] != "T1" || zlines[10] != "M6 T2 (op 3 finishing)" || zlines[14] != "T2" {
+			t.Fatalf("unexpected rewritten lines (loaded=0): [1]=%q [6]=%q [10]=%q [14]=%q", zlines[1], zlines[6], zlines[10], zlines[14])
+		}
+	})
+
+	t.Run("two operations with same single tool already loaded", func(t *testing.T) {
+		prog := "G21 G90 G54\nM6 T3\nM3 S12000\nG1 X10 F200\nM5\nM6 T3\nM3 S12000\nG1 X20 F200\nM5\nM30"
+		out, plan, err := PrepareMultiToolProgram([]byte(prog), 3)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if plan.InitialTool != 3 || plan.ToolChanges != 0 || !reflect.DeepEqual(plan.Tools, []int{3}) {
+			t.Fatalf("unexpected plan: %+v", plan)
+		}
+		if strings.Contains(string(out), "M6") {
+			t.Fatalf("expected all redundant M6 T3 collapsed, got:\n%s", string(out))
+		}
+	})
+
+	t.Run("pre-rewritten T1 collapses redundant subsequent M6 T1", func(t *testing.T) {
+		prog := "G21 G90 G54\nT1\nM3 S12000\nG1 X10 F200\nM5\nM6 T1\nM3 S12000\nG1 X20 F200\nM5\nM30"
+		out, plan, err := PrepareMultiToolProgram([]byte(prog), 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if plan.InitialTool != 1 || plan.ToolChanges != 0 || !reflect.DeepEqual(plan.Tools, []int{1}) {
+			t.Fatalf("unexpected plan: %+v", plan)
+		}
+		if strings.Contains(string(out), "M6") {
+			t.Fatalf("expected redundant M6 T1 after T1 collapsed, got:\n%s", string(out))
+		}
+	})
 }
 
 func TestPrepareMultiToolProgramRejections(t *testing.T) {

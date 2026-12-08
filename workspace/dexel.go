@@ -5,42 +5,58 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"strings"
 )
 
 const (
-	defaultDexelResolutionMM = 0.5
-	minDexelResolutionMM     = 0.15
-	maxDexelResolutionMM     = 2.0
-	maxDexelCells            = 120000
-	maxMoveCutStats          = 5000
-	maxPhysicsWarnings       = 2000
-	maxDexelSnapshots        = 100
-	rapidStockMarginMM       = 0.05
-	defaultCADToleranceMM    = 0.05
-	assumedRapidFeedMMMin    = 2000.0
-	throughCutEpsilonMM      = 1e-6
+	defaultDexelResolutionMM     = 0.5
+	minDexelResolutionMM         = 0.15
+	maxDexelResolutionMM         = 2.0
+	maxDexelCells                = 120000
+	maxMoveCutStats              = 5000
+	maxPhysicsWarnings           = 2000
+	maxDexelSnapshots            = 100
+	rapidStockMarginMM           = 0.05
+	defaultCADToleranceMM        = 0.05
+	assumedRapidFeedMMMin        = 2000.0
+	throughCutEpsilonMM          = 1e-6
+	defaultToolStickoutMM        = 20.0
+	defaultFallbackChipLoadMM    = 0.02
+	carbideYoungsModulusMPa      = 600000.0 // 600 GPa in N/mm^2
+	hssYoungsModulusMPa          = 210000.0 // 210 GPa in N/mm^2
+	radialToTangentialForceRatio = 0.45
+	fluteCoreDiameterRatio       = 0.8
+	engagementSectorCount        = 16
+	cornerEngagementSpikeDeg     = 110.0
+	fullSlotEngagementDeg        = 165.0
+	lowEngagementBaselineDeg     = 90.0
+	maxDeflectionWarningMM       = 0.04
+	maxSpindlePowerWarningW      = 180.0
 )
 
 // CutTool describes cutter geometry used for material removal and engagement physics.
 type CutTool struct {
 	Number         int     `json:"number"`
-	Kind           string  `json:"kind"` // "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill"
+	Kind           string  `json:"kind"` // "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill", "threadmill"
 	DiameterMM     float64 `json:"diameter_mm"`
 	FluteLengthMM  float64 `json:"flute_length_mm,omitempty"`
 	StickoutMM     float64 `json:"stickout_mm,omitempty"`
 	Flutes         int     `json:"flutes,omitempty"`
 	CornerRadiusMM float64 `json:"corner_radius_mm,omitempty"`
-	TipAngleDeg    float64 `json:"tip_angle_deg,omitempty"` // default 90° for chamfer/vbit, 118° for drill
+	TipAngleDeg    float64 `json:"tip_angle_deg,omitempty"`   // default 90° for chamfer/vbit, 118° for drill
+	ToolMaterial   string  `json:"tool_material,omitempty"` // "carbide" (default, E=600 GPa) or "hss" (E=210 GPa)
 }
 
-// MaterialLimits defines conservative Carvera Air (200 W spindle) cutting limits for a material.
+// MaterialLimits defines conservative Carvera Air (200 W spindle) cutting limits and Kienzle energy parameters for a material.
 type MaterialLimits struct {
 	Name            string  `json:"name"`
 	MaxDepthMM      float64 `json:"max_depth_mm"`
 	MaxChipLoadMM   float64 `json:"max_chip_load_mm"`
 	MaxMRRMM3PerSec float64 `json:"max_mrr_mm3_per_sec"`
 	MaxPlungeMMMin  float64 `json:"max_plunge_mm_min"`
+	Kc11MPa         float64 `json:"kc11_mpa"`
+	Mc              float64 `json:"mc"`
 }
 
 var carveraAirMaterialLimits = map[string]MaterialLimits{
@@ -50,6 +66,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.05,
 		MaxMRRMM3PerSec: 40.0,
 		MaxPlungeMMMin:  150.0,
+		Kc11MPa:         700.0,
+		Mc:              0.25,
 	},
 	"aluminum_7075": {
 		Name:            "aluminum_7075",
@@ -57,6 +75,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.045,
 		MaxMRRMM3PerSec: 32.0,
 		MaxPlungeMMMin:  120.0,
+		Kc11MPa:         850.0,
+		Mc:              0.25,
 	},
 	"brass": {
 		Name:            "brass",
@@ -64,6 +84,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.04,
 		MaxMRRMM3PerSec: 30.0,
 		MaxPlungeMMMin:  120.0,
+		Kc11MPa:         750.0,
+		Mc:              0.25,
 	},
 	"delrin": {
 		Name:            "delrin",
@@ -71,6 +93,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.12,
 		MaxMRRMM3PerSec: 160.0,
 		MaxPlungeMMMin:  400.0,
+		Kc11MPa:         220.0,
+		Mc:              0.20,
 	},
 	"acrylic": {
 		Name:            "acrylic",
@@ -78,6 +102,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.10,
 		MaxMRRMM3PerSec: 120.0,
 		MaxPlungeMMMin:  300.0,
+		Kc11MPa:         260.0,
+		Mc:              0.20,
 	},
 	"fr4": {
 		Name:            "fr4",
@@ -85,6 +111,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.04,
 		MaxMRRMM3PerSec: 35.0,
 		MaxPlungeMMMin:  150.0,
+		Kc11MPa:         450.0,
+		Mc:              0.22,
 	},
 	"hardwood": {
 		Name:            "hardwood",
@@ -92,6 +120,8 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 		MaxChipLoadMM:   0.15,
 		MaxMRRMM3PerSec: 200.0,
 		MaxPlungeMMMin:  450.0,
+		Kc11MPa:         140.0,
+		Mc:              0.20,
 	},
 }
 
@@ -135,18 +165,24 @@ func (g DexelGrid) CellCenterPlate(ix, iy int, z float64) Vec3 {
 
 // MoveCutStat summarizes material removal and cutting engagement for one cutting move.
 type MoveCutStat struct {
-	Line             int     `json:"line"`
-	Motion           string  `json:"motion"`
-	Tool             int     `json:"tool,omitempty"`
-	FeedMMMin        float64 `json:"feed_mm_min,omitempty"`
-	SpindleRPM       float64 `json:"spindle_rpm,omitempty"`
-	PathLengthMM     float64 `json:"path_length_mm"`
-	DurationSec      float64 `json:"duration_sec"`
-	RemovedVolumeMM3 float64 `json:"removed_volume_mm3"`
-	MaxDepthMM       float64 `json:"max_depth_mm"`
-	EstimatedWidthMM float64 `json:"estimated_width_mm"`
-	MRRMM3PerSec     float64 `json:"mrr_mm3_per_sec"`
-	ChipLoadMM       float64 `json:"chip_load_mm,omitempty"`
+	Line               int     `json:"line"`
+	Motion             string  `json:"motion"`
+	Tool               int     `json:"tool,omitempty"`
+	StartPlate         Vec3    `json:"start_plate_mm"`
+	EndPlate           Vec3    `json:"end_plate_mm"`
+	FeedMMMin          float64 `json:"feed_mm_min,omitempty"`
+	SpindleRPM         float64 `json:"spindle_rpm,omitempty"`
+	PathLengthMM       float64 `json:"path_length_mm"`
+	DurationSec        float64 `json:"duration_sec"`
+	RemovedVolumeMM3   float64 `json:"removed_volume_mm3"`
+	MaxDepthMM         float64 `json:"max_depth_mm"`
+	EstimatedWidthMM   float64 `json:"estimated_width_mm"`
+	MRRMM3PerSec       float64 `json:"mrr_mm3_per_sec"`
+	ChipLoadMM         float64 `json:"chip_load_mm,omitempty"`
+	EngagementAngleDeg float64 `json:"engagement_angle_deg"`
+	CuttingForceN      float64 `json:"cutting_force_n"`
+	SpindlePowerW      float64 `json:"spindle_power_w"`
+	DeflectionMM       float64 `json:"deflection_mm"`
 }
 
 // PhysicsWarning reports a rapid interference, through-cut, or Carvera Air engagement limit exceedance.
@@ -180,6 +216,10 @@ type CutSimResult struct {
 	PeakMRRMM3PerSec   float64          `json:"peak_mrr_mm3_per_sec"`
 	PeakDepthMM        float64          `json:"peak_depth_mm"`
 	PeakChipLoadMM     float64          `json:"peak_chip_load_mm"`
+	PeakEngagementDeg  float64          `json:"peak_engagement_deg"`
+	PeakForceN         float64          `json:"peak_force_n"`
+	PeakPowerW         float64          `json:"peak_power_w"`
+	PeakDeflectionMM   float64          `json:"peak_deflection_mm"`
 	EstimatedSeconds   float64          `json:"estimated_seconds"`
 	Grid               DexelGrid        `json:"grid"`
 	MoveStats          []MoveCutStat    `json:"move_stats"`
@@ -196,8 +236,9 @@ func defaultFallbackTool() CutTool {
 		Kind:          "endmill",
 		DiameterMM:    3.175,
 		FluteLengthMM: 12.0,
-		StickoutMM:    20.0,
+		StickoutMM:    defaultToolStickoutMM,
 		Flutes:        2,
+		ToolMaterial:  "carbide",
 	}
 }
 
@@ -211,9 +252,19 @@ func normalizeCutTool(t CutTool, allowZeroDefault bool) (CutTool, error) {
 		t.Kind = strings.ToLower(strings.TrimSpace(t.Kind))
 	}
 	switch t.Kind {
-	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill":
+	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill", "threadmill":
 	default:
 		return CutTool{}, fmt.Errorf("unsupported tool kind %q", t.Kind)
+	}
+	if t.ToolMaterial == "" {
+		t.ToolMaterial = "carbide"
+	} else {
+		t.ToolMaterial = strings.ToLower(strings.TrimSpace(t.ToolMaterial))
+	}
+	switch t.ToolMaterial {
+	case "carbide", "hss":
+	default:
+		return CutTool{}, fmt.Errorf("unsupported tool material %q (supported: carbide, hss)", t.ToolMaterial)
 	}
 	if t.DiameterMM == 0 && allowZeroDefault {
 		t.DiameterMM = 3.175
@@ -244,6 +295,114 @@ func normalizeCutTool(t CutTool, allowZeroDefault bool) (CutTool, error) {
 		return CutTool{}, errors.New("tool tip angle must be strictly between 0 and 180 degrees")
 	}
 	return t, nil
+}
+
+func toolYoungsModulusMPa(tool CutTool) float64 {
+	if tool.ToolMaterial == "hss" {
+		return hssYoungsModulusMPa
+	}
+	return carbideYoungsModulusMPa
+}
+
+func effectiveToolStickoutMM(tool CutTool) float64 {
+	if tool.StickoutMM > 0 {
+		return tool.StickoutMM
+	}
+	if tool.FluteLengthMM > defaultToolStickoutMM {
+		return tool.FluteLengthMM
+	}
+	return defaultToolStickoutMM
+}
+
+// binCellEngagementSectors maps a freshly cut cell's lateral span [w - latHalf, w + latHalf]
+// on the leading half of the cutter circle (radius R) into 16 angular sectors across [-pi/2, +pi/2].
+func binCellEngagementSectors(w, latHalf, radius, r2 float64) uint16 {
+	wLo := w - latHalf
+	if w-2.0*latHalf < -radius || wLo < -radius {
+		wLo = -radius
+	}
+	wHi := w + latHalf
+	if w+2.0*latHalf > radius || wHi > radius {
+		wHi = radius
+	}
+	if wLo > wHi {
+		return 0
+	}
+	uLo := math.Sqrt(math.Max(0, r2-wLo*wLo))
+	uHi := math.Sqrt(math.Max(0, r2-wHi*wHi))
+	aLo := math.Atan2(wLo, uLo)
+	aHi := math.Atan2(wHi, uHi)
+
+	const sectorRad = math.Pi / float64(engagementSectorCount)
+	iLo := int(math.Ceil((aLo+math.Pi*0.5)/sectorRad - 0.5))
+	iHi := int(math.Floor((aHi+math.Pi*0.5)/sectorRad - 0.5))
+	if iLo > iHi {
+		aMid := 0.5 * (aLo + aHi)
+		s := int(math.Floor((aMid + math.Pi*0.5) / sectorRad))
+		if s < 0 {
+			s = 0
+		} else if s >= engagementSectorCount {
+			s = engagementSectorCount - 1
+		}
+		return uint16(1) << s
+	}
+	if iLo < 0 {
+		iLo = 0
+	}
+	if iHi >= engagementSectorCount {
+		iHi = engagementSectorCount - 1
+	}
+	if iLo > iHi {
+		return 0
+	}
+	return uint16(((uint32(1) << (iHi - iLo + 1)) - 1) << iLo)
+}
+
+// computeStepPhysics evaluates Kienzle tangential cutting force (N), spindle cutting power (W),
+// and cantilever cutter deflection (mm) for a single cutting step.
+func computeStepPhysics(engDeg, depthMM, feedMMMin, rpm float64, tool CutTool, mat MaterialLimits) (forceN, powerW, deflectionMM float64) {
+	if engDeg <= 0 || depthMM <= 0 || tool.DiameterMM <= 0 {
+		return 0, 0, 0
+	}
+	engRad := engDeg * math.Pi / 180.0
+	aeRatio := 0.5 * (1.0 - math.Cos(engRad))
+	if aeRatio <= 0 {
+		return 0, 0, 0
+	}
+	if aeRatio > 1.0 {
+		aeRatio = 1.0
+	}
+
+	fz := defaultFallbackChipLoadMM
+	if feedMMMin > 0 && rpm > 0 && tool.Flutes > 0 {
+		fz = feedMMMin / (rpm * float64(tool.Flutes))
+	}
+	hm := fz * math.Sqrt(aeRatio)
+	if hm <= 0 {
+		return 0, 0, 0
+	}
+
+	// Kienzle tangential force: Fc = kc1.1 * ap * hm^(1 - mc) [N].
+	forceN = mat.Kc11MPa * depthMM * math.Pow(hm, 1.0-mat.Mc)
+
+	// Required spindle cutting power: P = Fc * vc [W], with vc = pi * D * RPM / 60000 [m/s].
+	if rpm > 0 {
+		vcMS := math.Pi * tool.DiameterMM * rpm / 60000.0
+		powerW = forceN * vcMS
+	}
+
+	// Cantilever beam deflection: delta = Fr * L^3 / (3 * E * I) [mm],
+	// where Fr = 0.45 * Fc, I = pi * (0.8 * D)^4 / 64, and E is in N/mm^2 (MPa).
+	fr := radialToTangentialForceRatio * forceN
+	stickout := effectiveToolStickoutMM(tool)
+	coreDia := fluteCoreDiameterRatio * tool.DiameterMM
+	inertia := math.Pi * coreDia * coreDia * coreDia * coreDia / 64.0
+	modulus := toolYoungsModulusMPa(tool)
+	denom := 3.0 * modulus * inertia
+	if denom > 0 {
+		deflectionMM = (fr * stickout * stickout * stickout) / denom
+	}
+	return forceN, powerW, deflectionMM
 }
 
 func resolveMaterial(name string) (MaterialLimits, error) {
@@ -279,7 +438,7 @@ func toolBottomZ(kind string, radialDist, tipZ float64, tool CutTool) float64 {
 		}
 		halfRad := (tipAngle * 0.5) * math.Pi / 180.0
 		return tipZ + radialDist/math.Tan(halfRad)
-	default: // "endmill", "facemill"
+	default: // "endmill", "facemill", "threadmill"
 		if tool.CornerRadiusMM > 0 {
 			rc := math.Min(tool.CornerRadiusMM, r)
 			flatR := r - rc
@@ -432,6 +591,15 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	cellBefore := make([]float32, nx*ny)
 	var moveSeq uint32
 
+	type engWindowEntry struct {
+		dist  float64
+		mask  uint16
+		depth float64
+	}
+	engWin := make([]engWindowEntry, 0, 64)
+	engWindowDist := 1.25 * math.Max(dx, dy)
+	cellHalfMax := 0.5 * math.Max(dx, dy)
+
 	// Count total simulated cutting moves up front for even snapshot spacing.
 	totalCutMoves := 0
 	if maxSnapshots > 0 {
@@ -471,6 +639,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	var elapsedSec float64
 	cutMoveCount := 0
 	lastSnapshotCutMove := -1
+	hasLowEngagementPass := false
 
 	for moveIdx, m := range report.Moves {
 		if !isSimulatableMove(m) {
@@ -479,6 +648,8 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 
 		startG54 := Vec3{*m.Start[0], *m.Start[1], *m.Start[2]}
 		endG54 := Vec3{*m.End[0], *m.End[1], *m.End[2]}
+		startPlate := setup.WorkOrigin.Apply(startG54)
+		endPlate := setup.WorkOrigin.Apply(endG54)
 
 		var stockPts []Vec3
 		var pathLen, xyLen float64
@@ -492,8 +663,8 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			xyLen = m.Arc.Radius * m.Arc.Sweep
 			pathLen = math.Hypot(xyLen, dz)
 		} else {
-			a := setup.Stock.Pose.Inverse(setup.WorkOrigin.Apply(startG54))
-			b := setup.Stock.Pose.Inverse(setup.WorkOrigin.Apply(endG54))
+			a := setup.Stock.Pose.Inverse(startPlate)
+			b := setup.Stock.Pose.Inverse(endPlate)
 			stockPts = []Vec3{a, b}
 			d := sub(b, a)
 			xyLen = math.Hypot(d[0], d[1])
@@ -521,7 +692,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 
 		radius := tool.DiameterMM * 0.5
 		r2 := radius * radius
-		isFlat := (tool.Kind == "endmill" || tool.Kind == "facemill") && tool.CornerRadiusMM == 0
+		isFlat := (tool.Kind == "endmill" || tool.Kind == "facemill" || tool.Kind == "threadmill") && tool.CornerRadiusMM == 0
 
 		if m.Motion == "G0" {
 			var worstInterference float64
@@ -597,6 +768,15 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			continue
 		}
 
+		var feedVal float64
+		if m.Feed != nil {
+			feedVal = *m.Feed
+		}
+		var rpmVal float64
+		if m.SpindleRPM != nil {
+			rpmVal = *m.SpindleRPM
+		}
+
 		// Cutting move: G1, G2, or G3.
 		moveSeq++
 		var moveRemovedVol float64
@@ -606,20 +786,48 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		var throughCutPt Vec3
 		hitThroughCut := false
 
+		engWin = engWin[:0]
+		winHead := 0
+		moveXYTraveled := 0.0
+		var moveMaxEngDeg float64
+		var moveMaxEngPt Vec3
+		var moveMaxForceN float64
+		var moveMaxPowerW float64
+		var moveMaxPowerPt Vec3
+		var moveMaxDeflectionMM float64
+		var moveMaxDeflectionPt Vec3
+		hasLowEngWithinMove := false
+
 		for s := 0; s < len(stockPts)-1; s++ {
 			a, b := stockPts[s], stockPts[s+1]
+			segXY := math.Hypot(b[0]-a[0], b[1]-a[1])
 			if a[2] >= sz && b[2] >= sz {
+				moveXYTraveled += segXY
 				continue
 			}
-			segXY := math.Hypot(b[0]-a[0], b[1]-a[1])
+			hasLateral := segXY > 1e-9
+			var fx, fy, latHalf, stepDist float64
+			if hasLateral {
+				fx = (b[0] - a[0]) / segXY
+				fy = (b[1] - a[1]) / segXY
+				latHalf = 0.5 * (dx*math.Abs(fy) + dy*math.Abs(fx))
+			}
 			steps := 1
 			if segXY > 0 {
 				steps = int(math.Ceil(segXY / maxStep))
 				if steps < 1 {
 					steps = 1
 				}
+				stepDist = segXY / float64(steps)
 			}
-			for k := 0; k <= steps; k++ {
+			kStart := 0
+			if s > 0 {
+				kStart = 1
+			}
+			for k := kStart; k <= steps; k++ {
+				if k > 0 {
+					moveXYTraveled += stepDist
+				}
 				t := float64(k) / float64(steps)
 				px := a[0] + (b[0]-a[0])*t
 				py := a[1] + (b[1]-a[1])*t
@@ -631,6 +839,9 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 				if ixMin > ixMax || iyMin > iyMax {
 					continue
 				}
+				var stepMask uint16
+				var stepMaxDepth float64
+				stepCutCells := 0
 				for iy := iyMin; iy <= iyMax; iy++ {
 					cy := -halfSY + (float64(iy)+0.5)*dy
 					dyc := cy - py
@@ -673,7 +884,57 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 								maxDepth = cellDepth
 								maxDepthPt = Vec3{cx, cy, clampedZ}
 							}
+							if cellDepth > stepMaxDepth {
+								stepMaxDepth = cellDepth
+							}
+							stepCutCells++
+							if hasLateral {
+								u := dxc*fx + dyc*fy
+								if u >= -cellHalfMax {
+									w := -dxc*fy + dyc*fx
+									stepMask |= binCellEngagementSectors(w, latHalf, radius, r2)
+								}
+							}
 						}
+					}
+				}
+				if hasLateral && stepCutCells > 0 && stepMask != 0 {
+					engWin = append(engWin, engWindowEntry{
+						dist:  moveXYTraveled,
+						mask:  stepMask,
+						depth: stepMaxDepth,
+					})
+					for winHead < len(engWin) && moveXYTraveled-engWin[winHead].dist > engWindowDist {
+						winHead++
+					}
+					var combinedMask uint16
+					var winDepth float64
+					for wi := winHead; wi < len(engWin); wi++ {
+						combinedMask |= engWin[wi].mask
+						if engWin[wi].depth > winDepth {
+							winDepth = engWin[wi].depth
+						}
+					}
+					stepEngDeg := float64(bits.OnesCount16(combinedMask)) * (180.0 / float64(engagementSectorCount))
+					if moveXYTraveled >= engWindowDist && stepEngDeg > 0 && stepEngDeg <= lowEngagementBaselineDeg {
+						hasLowEngWithinMove = true
+					}
+					stepPt := Vec3{px, py, math.Max(0, pz)}
+					if stepEngDeg > moveMaxEngDeg {
+						moveMaxEngDeg = stepEngDeg
+						moveMaxEngPt = stepPt
+					}
+					forceN, powerW, deflMM := computeStepPhysics(stepEngDeg, winDepth, feedVal, rpmVal, tool, matLimits)
+					if forceN > moveMaxForceN {
+						moveMaxForceN = forceN
+					}
+					if powerW > moveMaxPowerW {
+						moveMaxPowerW = powerW
+						moveMaxPowerPt = stepPt
+					}
+					if deflMM > moveMaxDeflectionMM {
+						moveMaxDeflectionMM = deflMM
+						moveMaxDeflectionPt = stepPt
 					}
 				}
 			}
@@ -698,14 +959,6 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			mrr = moveRemovedVol / moveDurSec
 		}
 
-		var feedVal float64
-		if m.Feed != nil {
-			feedVal = *m.Feed
-		}
-		var rpmVal float64
-		if m.SpindleRPM != nil {
-			rpmVal = *m.SpindleRPM
-		}
 		var chipLoad float64
 		if moveRemovedVol > 0 && feedVal > 0 && rpmVal > 0 && tool.Flutes > 0 {
 			chipLoad = feedVal / (rpmVal * float64(tool.Flutes))
@@ -720,20 +973,38 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		if chipLoad > res.PeakChipLoadMM {
 			res.PeakChipLoadMM = chipLoad
 		}
+		if moveMaxEngDeg > res.PeakEngagementDeg {
+			res.PeakEngagementDeg = moveMaxEngDeg
+		}
+		if moveMaxForceN > res.PeakForceN {
+			res.PeakForceN = moveMaxForceN
+		}
+		if moveMaxPowerW > res.PeakPowerW {
+			res.PeakPowerW = moveMaxPowerW
+		}
+		if moveMaxDeflectionMM > res.PeakDeflectionMM {
+			res.PeakDeflectionMM = moveMaxDeflectionMM
+		}
 
 		stat := MoveCutStat{
-			Line:             m.Line,
-			Motion:           m.Motion,
-			Tool:             toolNum,
-			FeedMMMin:        feedVal,
-			SpindleRPM:       rpmVal,
-			PathLengthMM:     pathLen,
-			DurationSec:      moveDurSec,
-			RemovedVolumeMM3: moveRemovedVol,
-			MaxDepthMM:       maxDepth,
-			EstimatedWidthMM: estWidth,
-			MRRMM3PerSec:     mrr,
-			ChipLoadMM:       chipLoad,
+			Line:               m.Line,
+			Motion:             m.Motion,
+			Tool:               toolNum,
+			StartPlate:         startPlate,
+			EndPlate:           endPlate,
+			FeedMMMin:          feedVal,
+			SpindleRPM:         rpmVal,
+			PathLengthMM:       pathLen,
+			DurationSec:        moveDurSec,
+			RemovedVolumeMM3:   moveRemovedVol,
+			MaxDepthMM:         maxDepth,
+			EstimatedWidthMM:   estWidth,
+			MRRMM3PerSec:       mrr,
+			ChipLoadMM:         chipLoad,
+			EngagementAngleDeg: moveMaxEngDeg,
+			CuttingForceN:      moveMaxForceN,
+			SpindlePowerW:      moveMaxPowerW,
+			DeflectionMM:       moveMaxDeflectionMM,
 		}
 		if len(res.MoveStats) < maxMoveCutStats {
 			res.MoveStats = append(res.MoveStats, stat)
@@ -813,6 +1084,55 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 						Coordinates: warnPlatePt,
 					})
 				}
+			}
+			if xyLen > 1e-6 {
+				safeSlotDepth := matLimits.MaxDepthMM * 0.5
+				if (hasLowEngagementPass || hasLowEngWithinMove) && moveMaxEngDeg > cornerEngagementSpikeDeg {
+					addWarning(PhysicsWarning{
+						Line:        m.Line,
+						Code:        "corner_engagement_spike",
+						Severity:    "warning",
+						Message:     fmt.Sprintf("Line %d (%s): radial engagement spikes to %.1f° (limit %.1f° after low-engagement passes)", m.Line, m.Motion, moveMaxEngDeg, cornerEngagementSpikeDeg),
+						Metric:      moveMaxEngDeg,
+						Limit:       cornerEngagementSpikeDeg,
+						Coordinates: setup.Stock.Pose.Apply(moveMaxEngPt),
+					})
+				} else if moveMaxEngDeg >= fullSlotEngagementDeg && maxDepth > safeSlotDepth {
+					addWarning(PhysicsWarning{
+						Line:        m.Line,
+						Code:        "corner_engagement_spike",
+						Severity:    "warning",
+						Message:     fmt.Sprintf("Line %d (%s): full-slot engagement %.1f° at %.2f mm depth exceeds safe %s slot depth %.2f mm", m.Line, m.Motion, moveMaxEngDeg, maxDepth, matLimits.Name, safeSlotDepth),
+						Metric:      moveMaxEngDeg,
+						Limit:       cornerEngagementSpikeDeg,
+						Coordinates: setup.Stock.Pose.Apply(moveMaxEngPt),
+					})
+				}
+				if moveMaxEngDeg > 0 && moveMaxEngDeg <= lowEngagementBaselineDeg && xyLen >= engWindowDist {
+					hasLowEngagementPass = true
+				}
+			}
+			if moveMaxDeflectionMM > maxDeflectionWarningMM {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "excessive_deflection",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): cantilever tool deflection %.4f mm exceeds %.2f mm limit", m.Line, m.Motion, moveMaxDeflectionMM, maxDeflectionWarningMM),
+					Metric:      moveMaxDeflectionMM,
+					Limit:       maxDeflectionWarningMM,
+					Coordinates: setup.Stock.Pose.Apply(moveMaxDeflectionPt),
+				})
+			}
+			if moveMaxPowerW > maxSpindlePowerWarningW {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "spindle_power_limit",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): cutting power %.1f W exceeds Carvera Air %.0f W limit (200 W spindle envelope)", m.Line, m.Motion, moveMaxPowerW, maxSpindlePowerWarningW),
+					Metric:      moveMaxPowerW,
+					Limit:       maxSpindlePowerWarningW,
+					Coordinates: setup.Stock.Pose.Apply(moveMaxPowerPt),
+				})
 			}
 		}
 

@@ -94,6 +94,18 @@ func resourceDefinitions() []resourceDefinition {
 			Description: "Persisted Z auto-leveling surface probe grids in work coordinates.",
 			MimeType:    "application/json",
 		},
+		{
+			URI:         "cncdeck://camcraft/context",
+			Name:        "CamCraft Context",
+			Description: "CamCraft export context describing active Carvera Air workspace revision, G54 origin, stock size, measured spans, fixture STL filename, and tool count.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "cncdeck://vision/checkpoints",
+			Name:        "Visual Checkpoints",
+			Description: "Recent captured camera visual checkpoints with timestamps, stage, machine state, and image metadata.",
+			MimeType:    "application/json",
+		},
 	}
 }
 
@@ -146,6 +158,30 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest) *rpcRe
 		data, err = s.ctrl.ListFAIReports()
 	case "cncdeck://surface-maps":
 		data, err = s.ctrl.ListSurfaceMaps()
+	case "cncdeck://camcraft/context":
+		bundle, bErr := s.ctrl.ExportCamCraft(ctx)
+		if bErr != nil {
+			return &rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: rpcErrInternal, Message: bErr.Error()},
+			}
+		}
+		return &rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"contents": []resourceContent{
+					{
+						URI:      params.URI,
+						MimeType: "application/json",
+						Text:     string(bundle.ContextJSON),
+					},
+				},
+			},
+		}
+	case "cncdeck://vision/checkpoints":
+		data, err = s.ctrl.ListVisualCheckpoints("")
 	default:
 		return &rpcResponse{
 			JSONRPC: "2.0",

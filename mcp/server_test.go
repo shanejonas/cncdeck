@@ -209,6 +209,8 @@ func TestMCPHandshakeToolsAndResources(t *testing.T) {
 		"cncdeck://telemetry",
 		"cncdeck://fai-reports",
 		"cncdeck://surface-maps",
+		"cncdeck://camcraft/context",
+		"cncdeck://vision/checkpoints",
 	}
 	if len(resList.Resources) != len(expectedURIs) {
 		t.Fatalf("expected %d resources, got %d", len(expectedURIs), len(resList.Resources))

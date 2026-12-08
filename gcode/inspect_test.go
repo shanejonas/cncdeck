@@ -60,7 +60,7 @@ func TestLimitsFeedAndUnknowns(t *testing.T) {
 	if e != nil || !hasIssue(r, "travel_limit") || !hasIssue(r, "feed_limit") {
 		t.Fatal(r, e)
 	}
-	for _, program := range []string{"#1=5\nG1 X10 F100", "M98 P1\nG1 X10 F100", "G10 L20 P1 X0\nG1 X10 F100", "G18 G2 X5 Z5 I5", "G1 X[2+3]", "G90 G91 G1 X1", "G81 X5 Z-5 R2", "G1 X2 A30"} {
+	for _, program := range []string{"#1=5\nG1 X10 F100", "M98 P1\nG1 X10 F100", "G10 L20 P1 X0\nG1 X10 F100", "G18 G2 X5 Z5 J5", "G1 X[2+3]", "G90 G91 G1 X1", "G81 X5 Z-5 R2", "G1 X2 A30"} {
 		r, e := Inspect([]byte(program), setup())
 		if e != nil || r.GeometryComplete || len(r.Issues) == 0 {
 			t.Fatal(program, r, e)
@@ -159,7 +159,7 @@ func TestMoveArcParamsAndModalFields(t *testing.T) {
 	if m1.Arc == nil {
 		t.Fatalf("expected Arc on G3 move")
 	}
-	if math.Abs(m1.Arc.Center[0]) > 1e-6 || math.Abs(m1.Arc.Center[1]) > 1e-6 ||
+	if m1.Arc.Plane != "G17" || math.Abs(m1.Arc.Center[0]) > 1e-6 || math.Abs(m1.Arc.Center[1]) > 1e-6 ||
 		math.Abs(m1.Arc.Radius-10) > 1e-6 || m1.Arc.Clockwise ||
 		math.Abs(m1.Arc.StartAngle) > 1e-6 || math.Abs(m1.Arc.Sweep-math.Pi) > 1e-6 {
 		t.Fatalf("unexpected G3 ArcParams: %+v", m1.Arc)
@@ -170,7 +170,7 @@ func TestMoveArcParamsAndModalFields(t *testing.T) {
 
 	// Move 2: G2 CW helical semicircle using R10, center (0,0), radius 10, start angle pi, sweep pi.
 	m2 := r.Moves[2]
-	if m2.Arc == nil || !m2.Arc.Clockwise || math.Abs(m2.Arc.Radius-10) > 1e-6 || math.Abs(m2.Arc.Sweep-math.Pi) > 1e-6 {
+	if m2.Arc == nil || m2.Arc.Plane != "G17" || !m2.Arc.Clockwise || math.Abs(m2.Arc.Radius-10) > 1e-6 || math.Abs(m2.Arc.Sweep-math.Pi) > 1e-6 {
 		t.Fatalf("unexpected G2 ArcParams: %+v", m2.Arc)
 	}
 
@@ -238,6 +238,9 @@ func TestAllowMultiToolAndToolSegments(t *testing.T) {
 	r, err := Inspect([]byte(prog), sMulti)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !r.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true with AllowMultiTool=true, got issues=%+v", r.Issues)
 	}
 	if len(r.Moves) != 4 {
 		t.Fatalf("got %d moves, want 4", len(r.Moves))
@@ -401,5 +404,195 @@ func TestMultiToolWithEXTAndVacuumMCodes(t *testing.T) {
 	// Sharing M6 with M851 on one line remains rejected.
 	if _, _, err := PrepareMultiToolProgram([]byte("M6 T1 M851 S100\nM30\n"), 0); err == nil {
 		t.Fatal("expected error for M6 T1 M851 S100 on the same line")
+	}
+}
+
+func TestInspectG18G19ArcsAndHelices(t *testing.T) {
+	// G18 (ZX plane, right-handed u=Z, v=X, helical w=Y):
+	// From (X=10, Y=5, Z=0) to (X=-10, Y=5, Z=0) with center (X=0, Z=0):
+	// G2 (CW viewed from +Y) arches UP to Z=+10; G3 (CCW) arches DOWN to Z=-10.
+	s := setup()
+	s.IncludeMoves = true
+	rUp, err := Inspect([]byte("G21 G90 G54 G18\nG0 X10 Y5 Z0\nG2 X-10 Y5 Z0 I-10 K0 F300\n"), s)
+	if err != nil || !rUp.GeometryComplete || len(rUp.Issues) != 0 {
+		t.Fatalf("G18 G2 failed: err=%v complete=%v issues=%+v", err, rUp.GeometryComplete, rUp.Issues)
+	}
+	if math.Abs(rUp.MachineBounds["Z"].Min-0) > 1e-6 || math.Abs(rUp.MachineBounds["Z"].Max-10) > 1e-6 {
+		t.Fatalf("G18 G2 Z bounds = %+v, want [0, 10]", rUp.MachineBounds["Z"])
+	}
+	if len(rUp.Moves) != 2 || rUp.Moves[1].Arc == nil || rUp.Moves[1].Arc.Plane != "G18" ||
+		!rUp.Moves[1].Arc.Clockwise || math.Abs(rUp.Moves[1].Arc.Radius-10) > 1e-6 ||
+		math.Abs(rUp.Moves[1].Arc.Sweep-math.Pi) > 1e-6 {
+		t.Fatalf("unexpected G18 G2 ArcParams: %+v", rUp.Moves)
+	}
+
+	rDown, err := Inspect([]byte("G21 G90 G54 G18\nG0 X10 Y5 Z0\nG3 X-10 Y5 Z0 I-10 K0 F300\n"), s)
+	if err != nil || !rDown.GeometryComplete {
+		t.Fatalf("G18 G3 failed: err=%v complete=%v issues=%+v", err, rDown.GeometryComplete, rDown.Issues)
+	}
+	if math.Abs(rDown.MachineBounds["Z"].Min+10) > 1e-6 || math.Abs(rDown.MachineBounds["Z"].Max-0) > 1e-6 {
+		t.Fatalf("G18 G3 Z bounds = %+v, want [-10, 0]", rDown.MachineBounds["Z"])
+	}
+
+	// G18 helical arc with Y movement and R-format G18 arc.
+	rHelix18, err := Inspect([]byte("G21 G90 G54 G18\nG0 X10 Y0 Z0\nG2 X-10 Y10 Z0 R10 F120\n"), s)
+	if err != nil || !rHelix18.GeometryComplete {
+		t.Fatalf("G18 R helix failed: err=%v complete=%v issues=%+v", err, rHelix18.GeometryComplete, rHelix18.Issues)
+	}
+	if math.Abs(rHelix18.MachineBounds["Z"].Max-10) > 1e-6 || math.Abs(rHelix18.MachineBounds["Y"].Max-10) > 1e-6 {
+		t.Fatalf("unexpected G18 helical bounds: %+v", rHelix18.MachineBounds)
+	}
+	want18Sec := (10.0/assumedRapidMMMin)*60.0 + (math.Hypot(10*math.Pi, 10)/120.0)*60.0
+	if math.Abs(rHelix18.EstimatedSeconds-want18Sec) > 1e-6 {
+		t.Fatalf("G18 helical EstimatedSeconds = %.6f, want %.6f", rHelix18.EstimatedSeconds, want18Sec)
+	}
+
+	// G19 (YZ plane, right-handed u=Y, v=Z, helical w=X):
+	// From (X=5, Y=10, Z=0) to (X=5, Y=-10, Z=0) with center (Y=0, Z=0):
+	// G3 (CCW viewed from +X) arches UP to Z=+10; G2 (CW) arches DOWN to Z=-10.
+	r19Up, err := Inspect([]byte("G21 G90 G54 G19\nG0 X5 Y10 Z0\nG3 X5 Y-10 Z0 J-10 K0 F300\n"), s)
+	if err != nil || !r19Up.GeometryComplete || len(r19Up.Issues) != 0 {
+		t.Fatalf("G19 G3 failed: err=%v complete=%v issues=%+v", err, r19Up.GeometryComplete, r19Up.Issues)
+	}
+	if math.Abs(r19Up.MachineBounds["Z"].Min-0) > 1e-6 || math.Abs(r19Up.MachineBounds["Z"].Max-10) > 1e-6 {
+		t.Fatalf("G19 G3 Z bounds = %+v, want [0, 10]", r19Up.MachineBounds["Z"])
+	}
+	if r19Up.Moves[1].Arc == nil || r19Up.Moves[1].Arc.Plane != "G19" || r19Up.Moves[1].Arc.Clockwise {
+		t.Fatalf("unexpected G19 G3 ArcParams: %+v", r19Up.Moves[1].Arc)
+	}
+
+	r19Down, err := Inspect([]byte("G21 G90 G54 G19\nG0 X5 Y10 Z0\nG2 X15 Y-10 Z0 R10 F120\n"), s)
+	if err != nil || !r19Down.GeometryComplete {
+		t.Fatalf("G19 G2 R helix failed: err=%v complete=%v issues=%+v", err, r19Down.GeometryComplete, r19Down.Issues)
+	}
+	if math.Abs(r19Down.MachineBounds["Z"].Min+10) > 1e-6 || math.Abs(r19Down.MachineBounds["X"].Max-15) > 1e-6 {
+		t.Fatalf("unexpected G19 G2 bounds: %+v", r19Down.MachineBounds)
+	}
+	want19Sec := (math.Hypot(5, 10)/assumedRapidMMMin)*60.0 + (math.Hypot(10*math.Pi, 10)/120.0)*60.0
+	if math.Abs(r19Down.EstimatedSeconds-want19Sec) > 1e-6 {
+		t.Fatalf("G19 helical EstimatedSeconds = %.6f, want %.6f", r19Down.EstimatedSeconds, want19Sec)
+	}
+
+	// Reject wrong center-offset letter for each plane and missing plane.
+	for _, bad := range []string{
+		"G17\nG0 X10 Y0 Z0\nG2 X-10 Y0 I-10 K0 F100",
+		"G18\nG0 X10 Y0 Z0\nG2 X-10 Z0 I-10 J0 F100",
+		"G19\nG0 X0 Y10 Z0\nG3 Y-10 Z0 I0 J-10 F100",
+	} {
+		rb, err := Inspect([]byte(bad), s)
+		if err != nil || rb.GeometryComplete || !hasIssue(rb, "arc") {
+			t.Fatalf("expected arc error for %q, got complete=%v issues=%+v err=%v", bad, rb.GeometryComplete, rb.Issues, err)
+		}
+	}
+	sNoPlane := setup()
+	sNoPlane.Plane = ""
+	rb, err := Inspect([]byte("G0 X10 Y0 Z0\nG2 X-10 Y0 I-10 J0 F100"), sNoPlane)
+	if err != nil || rb.GeometryComplete || !hasIssue(rb, "arc") {
+		t.Fatalf("expected arc error with empty plane, got complete=%v issues=%+v err=%v", rb.GeometryComplete, rb.Issues, err)
+	}
+}
+
+func TestInspectMultiToolGeometryComplete(t *testing.T) {
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X0 Y0",
+		"G1 X20 Y10 Z-2 F300",
+		"M5",
+		"M6 T2",
+		"M3 S18000",
+		"G0 Z15",
+		"G0 X40 Y30",
+		"G1 X60 Y30 Z-4 F400",
+		"M5",
+		"M30",
+	}, "\n")
+
+	s := setup()
+	s.IncludeMoves = true
+	s.AllowMultiTool = true
+	r, err := Inspect([]byte(prog), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true after mid-job M6, got issues=%+v", r.Issues)
+	}
+	foundNote := false
+	for _, note := range r.Notes {
+		if strings.Contains(note, "M490.2") {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("expected non-blocking note about M490.2 measurement, got notes=%+v", r.Notes)
+	}
+	// XY travel limits after M6 must still be checked.
+	overXY := strings.Replace(prog, "G1 X60 Y30 Z-4 F400", "G1 X150 Y30 Z-4 F400", 1)
+	rOver, err := Inspect([]byte(overXY), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasIssue(rOver, "travel_limit") {
+		t.Fatalf("expected post-M6 X travel_limit issue, got issues=%+v", rOver.Issues)
+	}
+	// Incremental move on unknown axis immediately after M6 still marks GeometryComplete=false.
+	badG91 := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"G0 X0 Y0 Z15",
+		"M5",
+		"M6 T2",
+		"G91 G1 X10 F200",
+		"M30",
+	}, "\n")
+	rG91, err := Inspect([]byte(badG91), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rG91.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=false for G91 move from unknown post-M6 position")
+	}
+	// Missing WCS offset after M6 still marks GeometryComplete=false.
+	badWCS := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"G0 X0 Y0 Z15",
+		"M5",
+		"M6 T2",
+		"G56 G0 X10 Y10 Z15",
+		"M30",
+	}, "\n")
+	rWCS, err := Inspect([]byte(badWCS), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rWCS.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=false when switching to unmapped WCS after M6")
+	}
+}
+
+func TestInspectMoveCap100000(t *testing.T) {
+	s := setup()
+	s.IncludeMoves = true
+
+	prog12k := "G21 G90 G54\n" + strings.Repeat("G1 X1 F300\n", 12000)
+	r12k, err := Inspect([]byte(prog12k), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r12k.GeometryComplete || r12k.MovesTruncated || len(r12k.Moves) != 12000 {
+		t.Fatalf("12k moves unexpectedly truncated: complete=%v truncated=%v moves=%d", r12k.GeometryComplete, r12k.MovesTruncated, len(r12k.Moves))
+	}
+
+	prog100k := "G21 G90 G54\n" + strings.Repeat("G1 X1 F300\n", 100002)
+	r100k, err := Inspect([]byte(prog100k), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r100k.MovesTruncated || len(r100k.Moves) != 100000 || r100k.MotionBlocks != 100002 {
+		t.Fatalf("100002 moves cap mismatch: truncated=%v moves=%d motionBlocks=%d", r100k.MovesTruncated, len(r100k.Moves), r100k.MotionBlocks)
 	}
 }

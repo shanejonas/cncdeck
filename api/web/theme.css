@@ -4,7 +4,7 @@ body{background:radial-gradient(ellipse at 90% 0,#1c1713 0,transparent 45%),#0b0
 .sidebar{background:#0c0c0ef5!important}.brand{color:#f3f0eb!important}.brand-mark{background:#ff8a36!important;color:#211006!important}
 button,.button{color:#211006}button:hover:not(:disabled),.button:hover{background:#ffaa65}
 button.secondary,.button.secondary{background:#232326!important;color:#eeeae5!important;border-color:#46464a!important}button.secondary:hover:not(:disabled){background:#303034!important}
-button.quiet{background:transparent!important;color:#b4b0aa!important;border-color:#363639!important}button:disabled{background:#27272b!important;color:#aaa5a0!important;border-color:#3a3a3f!important}
+button.quiet,.button.quiet{background:transparent!important;color:#b4b0aa!important;border-color:#363639!important}button.quiet:hover:not(:disabled),.button.quiet:hover{background:#202023!important;color:#f3f0eb!important}button:disabled{background:#27272b!important;color:#aaa5a0!important;border-color:#3a3a3f!important}
 button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline-color:#ffad6d!important}
 nav a:hover{background:#202023!important;color:#f3f0eb!important}nav a[aria-current=page]{background:#2c1d13!important;color:#ff9b52!important;box-shadow:inset 2px 0 #ff8a36!important}
 .dot.live{background:#ff8a36!important;box-shadow:0 0 0 4px #ff8a361a!important}
@@ -21,5 +21,5 @@ label{color:#d2cec8!important}input,select,textarea{background:#101012!important
 .setup-op-card.status-in_progress{border-left-color:#edc46a!important}
 .setup-op-card.status-completed{border-left-color:#ff8a36!important}
 nav a .nav-badge{background:#ff8a36!important;color:#211006!important}
-.vac-live-box,.vac-policy-form,.tele-chart-card,.tele-alerts-list li,.metro-fai-report,.pendant-axis-card,.pendant-step-pill span,.ws-cutsim-kpi,.ws-playback-bar,.ws-wh-item,.ws-cutsim-warn-list li{background:#111113!important;border-color:#363639!important}
+.vac-live-box,.vac-policy-form,.tele-chart-card,.tele-alerts-list li,.metro-fai-report,.pendant-axis-card,.pendant-step-pill span,.ws-cutsim-kpi,.ws-playback-bar,.ws-wh-item,.ws-cutsim-warn-list li,.ws-optipath-card,.ws-op2-card,.vision-card,.tl-advanced-details{background:#111113!important;border-color:#363639!important}
 .vac-on-badge{background:#342012!important;border-color:#ff8a36!important;color:#ffad70!important}

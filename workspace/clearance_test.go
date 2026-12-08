@@ -116,9 +116,18 @@ func TestMoveClearanceTransformsAndUnits(t *testing.T) {
 func TestMoveClearanceOutputLimitAndInvalidEnvelope(t *testing.T) {
 	s := Default()
 	start := Vec3{0, 0, 100}
-	p, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 10002)), ClearanceOptions{InitialPosition: &start})
-	if e != nil || p.MoveClearance.CoverageComplete || len(p.MoveClearance.CheckedMoves) != 10000 || p.MoveClearance.UnrecordedBlocks != 2 {
-		t.Fatal(e, p.MoveClearance.UnrecordedBlocks)
+	// 12,000 moves must fit within the 100,000-move cap without truncation.
+	p12k, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 12000)), ClearanceOptions{InitialPosition: &start})
+	if e != nil || !p12k.MoveClearance.CoverageComplete || len(p12k.MoveClearance.CheckedMoves) != 12000 || p12k.MoveClearance.UnrecordedBlocks != 0 {
+		t.Fatalf("expected 12,000 moves without truncation, err=%v complete=%v checked=%d unrecorded=%d", e, p12k.MoveClearance.CoverageComplete, len(p12k.MoveClearance.CheckedMoves), p12k.MoveClearance.UnrecordedBlocks)
+	}
+	// 100,002 moves trips the 100,000-move cap.
+	p, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 100002)), ClearanceOptions{InitialPosition: &start})
+	if e != nil || p.MoveClearance.CoverageComplete || len(p.MoveClearance.CheckedMoves) != 100000 || p.MoveClearance.UnrecordedBlocks != 2 {
+		t.Fatal(e, len(p.MoveClearance.CheckedMoves), p.MoveClearance.UnrecordedBlocks)
+	}
+	if !strings.Contains(strings.Join(p.MoveClearance.Warnings, " "), "100,000-move") {
+		t.Fatalf("expected 100,000-move limit warning, got %+v", p.MoveClearance.Warnings)
 	}
 	if _, e = InspectProgramWithClearance(s, []byte("G21"), ClearanceOptions{Tool: &ToolEnvelope{Diameter: -1}}); e == nil {
 		t.Fatal("negative dimensions accepted")
@@ -319,5 +328,75 @@ func TestMoveClearanceMultiToolEnvelopes(t *testing.T) {
 	}
 	if c.Issues[1].Code != "holder_stock_overlap" || c.Issues[1].Tool == nil || *c.Issues[1].Tool != 3 {
 		t.Fatalf("unexpected second issue: %+v", c.Issues[1])
+	}
+}
+
+func TestMoveClearanceG18AndG19Arcs(t *testing.T) {
+	s := Default()
+	s.Vises = nil
+	s.Stock.Removed = true
+	s.WorkOrigin = Pose{}
+	tool := &ToolEnvelope{Diameter: 6, Stickout: 20, HolderDiameter: 20, HolderLength: 30}
+
+	// Fixture plate top is at Z=17.8.
+	// G18 (ZX plane): from (X=160, Y=100, Z=25) to (X=120, Y=110, Z=25) centered at (X=140, Z=25), R=20.
+	// G2 (CW viewed from +Y) arches UP to Z=45 (clears fixture plate); Y interpolates 100 -> 110.
+	start18 := Vec3{160, 100, 25}
+	p18Clear, err := InspectProgramWithClearance(s, []byte("G21 G90 G54 G18\nG2 X120 Y110 Z25 I-20 K0 F300"), ClearanceOptions{Tool: tool, InitialPosition: &start18})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p18Clear.MoveClearance.CoverageComplete || len(p18Clear.MoveClearance.Issues) != 0 {
+		t.Fatalf("expected upward G18 G2 arc to clear plate, got %+v", p18Clear.MoveClearance)
+	}
+	pts18 := p18Clear.MoveClearance.CheckedMoves[0].SampledPoints
+	if len(pts18) < 5 {
+		t.Fatalf("expected sampled points for G18 arc, got %d", len(pts18))
+	}
+	n18 := len(pts18) - 1
+	for k, pt := range pts18 {
+		r := math.Hypot(pt[0]-140, pt[2]-25)
+		wantY := 100.0 + 10.0*float64(k)/float64(n18)
+		if math.Abs(r-20) > 1e-6 || pt[2] < 25-1e-6 || math.Abs(pt[1]-wantY) > 1e-6 {
+			t.Fatalf("G18 G2 sampled point %d (%v) off upward ZX helix (r=%.6f wantY=%.6f)", k, pt, r, wantY)
+		}
+	}
+
+	// G3 (CCW viewed from +Y) with same endpoints arches DOWN to Z=5, hitting the fixture plate at Z=17.8!
+	p18Hit, err := InspectProgramWithClearance(s, []byte("G21 G90 G54 G18\nG3 X120 Y110 Z25 I-20 K0 F300"), ClearanceOptions{Tool: tool, InitialPosition: &start18})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p18Hit.MoveClearance.Issues) == 0 || !strings.Contains(p18Hit.MoveClearance.Issues[0].Obstacle, "fixture plate") {
+		t.Fatalf("expected downward G18 G3 arc to hit fixture plate, got %+v", p18Hit.MoveClearance.Issues)
+	}
+
+	// G19 (YZ plane): from (X=140, Y=120, Z=25) to (X=150, Y=80, Z=25) centered at (Y=100, Z=25), R=20.
+	// G3 (CCW viewed from +X) arches UP to Z=45 (clears fixture plate); X interpolates 140 -> 150.
+	start19 := Vec3{140, 120, 25}
+	p19Clear, err := InspectProgramWithClearance(s, []byte("G21 G90 G54 G19\nG3 X150 Y80 Z25 J-20 K0 F300"), ClearanceOptions{Tool: tool, InitialPosition: &start19})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p19Clear.MoveClearance.CoverageComplete || len(p19Clear.MoveClearance.Issues) != 0 {
+		t.Fatalf("expected upward G19 G3 arc to clear plate, got %+v", p19Clear.MoveClearance)
+	}
+	pts19 := p19Clear.MoveClearance.CheckedMoves[0].SampledPoints
+	n19 := len(pts19) - 1
+	for k, pt := range pts19 {
+		r := math.Hypot(pt[1]-100, pt[2]-25)
+		wantX := 140.0 + 10.0*float64(k)/float64(n19)
+		if math.Abs(r-20) > 1e-6 || pt[2] < 25-1e-6 || math.Abs(pt[0]-wantX) > 1e-6 {
+			t.Fatalf("G19 G3 sampled point %d (%v) off upward YZ helix (r=%.6f wantX=%.6f)", k, pt, r, wantX)
+		}
+	}
+
+	// G2 (CW viewed from +X) arches DOWN to Z=5, hitting the fixture plate!
+	p19Hit, err := InspectProgramWithClearance(s, []byte("G21 G90 G54 G19\nG2 X150 Y80 Z25 J-20 K0 F300"), ClearanceOptions{Tool: tool, InitialPosition: &start19})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p19Hit.MoveClearance.Issues) == 0 || !strings.Contains(p19Hit.MoveClearance.Issues[0].Obstacle, "fixture plate") {
+		t.Fatalf("expected downward G19 G2 arc to hit fixture plate, got %+v", p19Hit.MoveClearance.Issues)
 	}
 }

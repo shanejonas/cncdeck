@@ -141,9 +141,9 @@ The tool library stores cutter and probe geometry in SQLite so job review and wo
 
 - Built-in probe entries **T0** (Wired Z Probe) and **T999990** (3D XYZ Probe) are seeded by default and cannot be deleted.
 - Cutters use numbers **1–99**.
-- Valid tool kinds: `endmill`, `ballnose`, `chamfer`, `drill`, `facemill`, `vbit`, `engraver`, `probe_3d`, `probe_z`.
+- Valid tool kinds: `endmill`, `ballnose`, `chamfer`, `drill`, `facemill`, `vbit`, `engraver`, `threadmill`, `probe_3d`, `probe_z`.
 - Valid materials: `carbide`, `hss`, `diamond`, `steel`, `ceramic` (or empty).
-- Validation ranges: `diameter_mm` 0.05–50, `flute_length_mm` 0–100, `stickout_mm` 0.5–150, `flutes` 0–12, `corner_radius_mm` 0–25, `holder_diameter_mm` 1–80, `holder_length_mm` 1–150.
+- Validation ranges: `diameter_mm` 0.05–50, `flute_length_mm` 0–100, `stickout_mm` 0.5–150, `flutes` 0–12, `corner_radius_mm` 0–25, `pitch_mm` 0–25, `pitch_min_mm` 0–25 (must not exceed `pitch_mm`), `tip_angle_deg` 0–180, `holder_diameter_mm` 1–80, `holder_length_mm` 1–150.
 - Calibrating a tool automatically records `last_measured_tlo_mm` and `last_calibrated_at`; completed jobs accumulate `usage_seconds` and `job_count`.
 
 ```sh
@@ -152,6 +152,11 @@ cncdeck tool-library show 3
 cncdeck tool-library set 3 \
   --name "1/8 2FL Flat Endmill" --kind endmill \
   --diameter 3.175 --stickout 18 --flute-length 12 --flutes 2 \
+  --holder-diameter 16 --holder-length 25 --material carbide
+cncdeck tool-library set 7 \
+  --name "M6 Single-Form Threadmill" --kind threadmill \
+  --diameter 4.5 --stickout 22 --flute-length 14 --flutes 3 \
+  --pitch 1.0 --pitch-min 0.5 --tip-angle 60 --single-form \
   --holder-diameter 16 --holder-length 25 --material carbide
 cncdeck tool-library delete 3
 ```
@@ -165,12 +170,12 @@ Because the Carvera Air uses manual collet tool changes with a fixed tool-length
 1. Put each tool change on its own `M6 Tn` or `Tn M6` line (`T1–T99`).
 2. Include `M5` before every `M6` following an `M3`/`M4` spindle start, and `M5` after the last spindle start.
 3. Prepare and calibrate the program's initial cutter before uploading or starting the job (`cncdeck machining tool prepare 1 --confirm`, then `cncdeck machining tool confirm` after installing the cutter).
-4. During program preparation, CNCdeck rewrites only the first `M6 Tn` matching the already-loaded initial tool to `Tn` so the machine does not pause redundantly at program start.
-5. Every subsequent `M6 Tn` remains in the uploaded program. When the firmware reaches a mid-job tool change, it pauses for the operator to swap cutters; confirming with `cncdeck machining tool confirm` (or the web UI) resumes and runs the firmware's tool-setter measurement (`M490.2`).
+4. During program preparation, CNCdeck rewrites any standalone `M6 Tn` whose tool already matches the active tool (the initially loaded tool or a consecutive section repeating the same tool) to `Tn` so the machine does not pause redundantly for an unchanged cutter.
+5. Every remaining `M6 Tn` that switches to a different tool stays in the uploaded program. When the firmware reaches a mid-job tool change, it pauses for the operator to swap cutters; confirming with `cncdeck machining tool confirm` (or the web UI) resumes and runs the firmware's tool-setter measurement (`M490.2`).
 
 ### Arc and Helix Clearance Checking
 
-Workspace preflight and `cncdeck machining job review` inspect both straight moves and `G17` XY circular/helical `G2`/`G3` arcs:
+Workspace preflight, offline G-code inspection, and `cncdeck machining job review` inspect straight moves and circular/helical `G2`/`G3` arcs in `G17` (XY), `G18` (XZ), and `G19` (YZ) planes:
 
 - Arcs are sampled into chords with at most **0.05 mm** radial sagitta (minimum 4 segments, maximum 512 segments per arc).
 - When tools are defined in the Tool Library, each move is checked using the swept cutter and holder cylinder (`diameter_mm`, `stickout_mm`, `holder_diameter_mm`, `holder_length_mm`) for that move's active tool number.
@@ -356,3 +361,85 @@ cncdeck metrology surface-map warp MAP_ID pcb.nc --max-segment 1.5 --out pcb-war
 cncdeck restart-plan --line 420 --clearance-z 10 --plunge-feed 120 --job JOB_ID --out resume.nc
 cncdeck restart-plan --line 420 --clearance-z 10 --plunge-feed 120 part.nc --out resume.nc
 ```
+
+## CamCraft Export, Feed Optimization, Two-Sided IPS, Rotation, Visual Checkpoints, and OpenAPI
+
+### CamCraft Context Export (`cncdeck camcraft export`)
+
+CNCdeck exports the active machine profile, Tool Library (including `threadmill` definitions with `pitch_mm`, `pitch_min_mm`, `tip_angle_deg`, and `single_form`), workspace stock/G54 origin metadata, and combined fixture obstacle geometry as a CamCraft bundle:
+
+- **HTTP endpoints:**
+  - `GET /camcraft/export` — bundle metadata (`context`, `fixture_filename`, `fixture_summary`, `machine_mch`, `tools_camtools`, `fixtures_stl_bytes`)
+  - `GET /camcraft/machine.mch` — raw machine definition JSON (axis travel, rapid/cutting feeds, spindle RPM and power)
+  - `GET /camcraft/tools.camtools` — raw CamCraft tool library JSON mapped from CNCdeck's Tool Library
+  - `GET /camcraft/fixtures.stl` — raw binary STL of all modeled fixtures in the workspace coordinate frame
+- **MCP tool:** `export_camcraft_context`
+- **Multi-tool and arc review:** Programs generated by CamCraft or other CAM systems are checked for `G17`/`G18`/`G19` circular and helical arcs, and consecutive duplicate `M6 Tn` lines targeting the active tool are deduplicated to `Tn` during multi-tool preparation.
+
+```sh
+cncdeck camcraft export --out-dir ./camcraft-bundle
+cncdeck camcraft export --out-dir ./camcraft-bundle --url http://127.0.0.1:8080 --token "$CNCDECK_API_TOKEN" --json
+```
+
+The command creates `--out-dir` and writes `machine.mch`, `tools.camtools`, `<fixture_filename>` (such as `fixtures-rev1.stl`), and formatted `context.json`.
+
+### Cutting Physics and OptiPath Feed Optimization (`cncdeck optimize-feed`)
+
+CNCdeck models Kienzle cutting force, cantilever tool deflection, spindle power, and cutter engagement angle across dexel material removal and rewrites per-line `F` feed words to stay within machine and tool limits while accelerating light finishing passes:
+
+- **HTTP endpoint:** `POST /workspace/optimize-feed` (`{"gcode", "material", "cell_mm", "max_cutting_force_n", "max_deflection_mm", "max_spindle_power_w", "target_engagement_deg", "min_feed_scale", "max_feed_scale", "use_tool_library"}`)
+- **MCP tool:** `optimize_gcode_feeds`
+- **Output:** Before/after peak cutting force (N), peak tool deflection (mm), peak spindle power (W), cycle time (s), slowed and accelerated move counts, up to 500 per-line change entries, and the rewritten G-code program.
+
+```sh
+cncdeck optimize-feed roughing.nc \
+  --material aluminum_6061 --max-force 25 --max-deflection 0.03 \
+  --max-power 180 --target-engagement 90 --min-scale 0.35 --max-scale 1.35 \
+  --cell 1.0 --out roughing-opt.nc
+```
+
+### Multi-Op Two-Sided IPS and Flip Simulation (`cncdeck simulate-op2`)
+
+For two-sided parts (Op 1 -> 180° flip around stock-local `X` or `Y` -> Op 2), CNCdeck tracks both `TopZ` and `BottomZ` across every dexel column to simulate Op 2 removal on the flipped Op 1 in-process stock (IPS):
+
+- **HTTP endpoint:** `POST /workspace/simulate-op2` (`{"op1_gcode", "op2_gcode", "flip_axis", "op2_z_offset_mm", "material", "cell_mm", "use_tool_library"}`)
+- **MCP tool:** `simulate_op2_flip`
+- **Output:** Op 1 removal volume, flip axis, Op 2 removal volume, remaining part volume, minimum/maximum remaining wall thickness, breakthrough (`through_cut_cells`) count, and carrier-hat warnings when Op 2 breaks through into Op 1 cavities.
+
+```sh
+cncdeck simulate-op2 --op1 op1.nc --op2 op2.nc --flip X --z-offset 0 --material aluminum_6061 --cell 1.0
+```
+
+### Host-Side XY G-Code Rotation (`cncdeck rotate-gcode`)
+
+When stock is clamped at a measured skew angle (for example from `cncdeck metrology stock-angle`) and firmware does not support `G68` coordinate rotation, CNCdeck rotates work-coordinate XY moves and `G17` `I`/`J` arc offsets counter-clockwise around `(origin_x, origin_y)` on the host while preserving `G53` machine-coordinate moves, comments, `Z`, `F`, `S`, `T`, and `M` codes:
+
+- **HTTP endpoint:** `POST /gcode/rotate` (`{"gcode", "origin_x", "origin_y", "angle_degrees"}`)
+- **MCP tool:** `rotate_gcode_xy`
+
+```sh
+cncdeck rotate-gcode part.nc --angle 1.5 --origin-x 0 --origin-y 0 --out part-rotated.nc
+cncdeck rotate-gcode part.nc --angle -0.45 > part-rotated.nc
+```
+
+When `--out` is omitted without `--json`, the rotated G-code is written to stdout and the rotation summary is written to stderr.
+
+### Visual Checkpoints (`cncdeck vision`)
+
+When the daemon is started with `--camera-url`, CNCdeck captures and stores timestamped camera snapshots (up to 10 MiB, `image/jpeg`, `image/png`, or `image/webp`) tagged with lifecycle stage (`pre_probe`, `post_tool_change`, `pre_start`, `mid_cut`, `completed`, or `manual`), machine state, machine position, active tool, job ID, and operator notes:
+
+- **HTTP endpoints:**
+  - `GET /vision/checkpoints?job_id=...&limit=...` — list saved checkpoints
+  - `POST /vision/checkpoints` (`{"stage", "job_id", "notes"}`) — capture and persist a new checkpoint
+  - `GET /vision/checkpoints/{id}/image` — download raw image bytes for a checkpoint
+- **MCP tools:** `capture_visual_checkpoint`, `list_visual_checkpoints`
+
+```sh
+cncdeck vision list --job JOB_ID --limit 10
+cncdeck vision capture --stage pre_start --job JOB_ID --notes "vise tightened" --out pre-start.jpg
+```
+
+### OpenAPI 3.1 Schema (`GET /openapi.json`)
+
+Every running `cncdeck serve` daemon serves an OpenAPI 3.1 JSON specification at `GET /openapi.json` describing all HTTP endpoints, request payloads, and response schemas for client generation and automated tool discovery.
+

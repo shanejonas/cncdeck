@@ -302,12 +302,16 @@ func (a *cli) toolLibraryCommand(args []string) error {
 		f := a.flags("tool-library set")
 		base := f.String("url", "http://127.0.0.1:8080", "daemon URL")
 		name := f.String("name", "", "tool display name (required)")
-		kind := f.String("kind", "", "tool kind: endmill, ballnose, chamfer, drill, facemill, vbit, engraver, probe_3d, probe_z (required)")
+		kind := f.String("kind", "", "tool kind: endmill, ballnose, chamfer, drill, facemill, vbit, engraver, threadmill, probe_3d, probe_z (required)")
 		diameter := f.Float64("diameter", 0, "cutting diameter in mm (required)")
 		stickout := f.Float64("stickout", 0, "tool stickout below holder in mm (required)")
 		fluteLength := f.Float64("flute-length", 0, "cutting flute length in mm")
 		flutes := f.Int("flutes", 0, "number of flutes (0–12)")
 		cornerRadius := f.Float64("corner-radius", 0, "corner radius in mm")
+		pitch := f.Float64("pitch", 0, "thread pitch in mm for threadmills (0–25)")
+		pitchMin := f.Float64("pitch-min", 0, "minimum thread pitch in mm for single-form threadmills (0–25)")
+		tipAngle := f.Float64("tip-angle", 0, "included tip angle in degrees (0–180)")
+		singleForm := f.Bool("single-form", false, "mark threadmill as single-form")
 		holderDiameter := f.Float64("holder-diameter", 16.0, "holder/collet nut outer diameter in mm (1–80)")
 		holderLength := f.Float64("holder-length", 25.0, "holder length in mm (1–150)")
 		material := f.String("material", "", "tool material: carbide, hss, diamond, steel, ceramic")
@@ -343,6 +347,10 @@ func (a *cli) toolLibraryCommand(args []string) error {
 			StickoutMM:       *stickout,
 			Flutes:           *flutes,
 			CornerRadiusMM:   *cornerRadius,
+			PitchMM:          *pitch,
+			PitchMinMM:       *pitchMin,
+			TipAngleDeg:      *tipAngle,
+			SingleForm:       *singleForm,
 			HolderDiameterMM: *holderDiameter,
 			HolderLengthMM:   *holderLength,
 			Material:         *material,

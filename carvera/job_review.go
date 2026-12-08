@@ -202,6 +202,57 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		p.Problems = append(p.Problems, msg)
 		p.Diagnostics = append(p.Diagnostics, DiagnosticItem{Code: i.Code, Severity: SeverityBlocker, Message: msg, Line: i.Line})
 	}
+	if p.MultiTool {
+		seenSubsequent := map[int]bool{}
+		for _, toolNum := range p.Tools[1:] {
+			if seenSubsequent[toolNum] {
+				continue
+			}
+			seenSubsequent[toolNum] = true
+			def, toolErr := c.GetTool(toolNum)
+			if toolErr != nil || def.LastMeasuredTLO == nil {
+				continue
+			}
+			var zMin, zMax float64
+			hasZ := false
+			for segIdx, seg := range p.Program.ToolSegments {
+				if segIdx == 0 || seg.Tool != toolNum {
+					continue
+				}
+				ext, ok := seg.WorkBounds["Z"]
+				if !ok {
+					continue
+				}
+				if !hasZ {
+					zMin, zMax = ext.Min, ext.Max
+					hasZ = true
+				} else {
+					zMin = min(zMin, ext.Min)
+					zMax = max(zMax, ext.Max)
+				}
+			}
+			if hasZ {
+				estMin := p.Origin[2] + *def.LastMeasuredTLO + zMin
+				estMax := p.Origin[2] + *def.LastMeasuredTLO + zMax
+				p.Diagnostics = append(p.Diagnostics, NewInfo(
+					"multi_tool_estimated_z_bounds",
+					fmt.Sprintf("T%d estimated post-M6 machine Z bounds from stored TLO (%.3f mm): %.3f to %.3f mm", toolNum, *def.LastMeasuredTLO, estMin, estMax),
+					"Actual post-M6 Z limits are set by M490.2 tool-setter calibration at tool change.",
+				))
+			} else {
+				p.Diagnostics = append(p.Diagnostics, NewInfo(
+					"multi_tool_estimated_z_bounds",
+					fmt.Sprintf("T%d has stored TLO %.3f mm in the tool library for post-M6 reference", toolNum, *def.LastMeasuredTLO),
+					"Actual post-M6 Z limits are set by M490.2 tool-setter calibration at tool change.",
+				))
+			}
+		}
+		p.Diagnostics = append(p.Diagnostics, NewWarning(
+			"multi_tool_z_limits_pending",
+			"Post-M6 machine-Z soft limits depend on M490.2 tool-setter calibration at tool change.",
+			"Verify tool stickout and clearance before resuming after each M6 tool-change pause.",
+		))
+	}
 	if rpm := p.Program.SpindleRPM; rpm != nil && rpm.Max > 24000 {
 		p.Problems = append(p.Problems, "program spindle speed exceeds 24,000 RPM")
 	}

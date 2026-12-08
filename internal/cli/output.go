@@ -700,6 +700,18 @@ func humanOutput(command string, v any) string {
 		h.row("Stickout (mm)", m["stickout_mm"])
 		h.row("Flutes", m["flutes"])
 		h.row("Corner radius (mm)", m["corner_radius_mm"])
+		if m["pitch_mm"] != nil {
+			h.row("Pitch (mm)", m["pitch_mm"])
+		}
+		if m["pitch_min_mm"] != nil {
+			h.row("Min pitch (mm)", m["pitch_min_mm"])
+		}
+		if m["tip_angle_deg"] != nil {
+			h.row("Tip angle (deg)", m["tip_angle_deg"])
+		}
+		if m["single_form"] == true {
+			h.row("Single form", m["single_form"])
+		}
 		h.row("Holder diameter (mm)", m["holder_diameter_mm"])
 		h.row("Holder length (mm)", m["holder_length_mm"])
 		if m["material"] != nil && m["material"] != "" {
@@ -1159,6 +1171,129 @@ func humanOutput(command string, v any) string {
 		}
 		h.notes("Lead-in commands", m["lead_in_commands"])
 		h.notes("Warnings", m["warnings"])
+	case "camcraft-export":
+		h.line("CamCraft bundle exported")
+		h.row("Output directory", m["out_dir"])
+		h.row("Workspace revision", m["workspace_revision"])
+		if m["wcs"] != nil && m["wcs"] != "" {
+			h.row("WCS", m["wcs"])
+		}
+		h.row("Tools", m["tool_count"])
+		h.row("Fixture file", m["fixture_filename"])
+		h.row("Fixture triangles", m["fixture_triangles"])
+		h.row("Fixture bytes", m["fixture_bytes"])
+		h.notes("Written files", m["files"])
+	case "optimize-feed":
+		h.line("Feed rate optimization")
+		h.row("Peak force (N)", value(m["original_peak_force_n"])+" -> "+value(m["optimized_peak_force_n"]))
+		h.row("Peak deflection (mm)", value(m["original_peak_deflection_mm"])+" -> "+value(m["optimized_peak_deflection_mm"]))
+		h.row("Peak power (W)", value(m["original_peak_power_w"])+" -> "+value(m["optimized_peak_power_w"]))
+		h.row("Cycle time (s)", value(m["original_seconds"])+" -> "+value(m["optimized_seconds"])+" ("+value(m["time_delta_percent"])+"%)")
+		h.row("Modified lines", m["modified_lines"])
+		h.row("Slowed moves", m["slowed_lines"])
+		h.row("Accelerated moves", m["accelerated_lines"])
+		if m["changes_truncated"] == true {
+			h.line("  Additional per-line changes were omitted after the 500-entry report limit.")
+		}
+	case "rotate-gcode":
+		rep := object(m["report"])
+		h.line("G-code XY rotation")
+		h.row("Angle (deg)", rep["angle_degrees"])
+		h.row("Origin XY (mm)", rep["origin_xy_mm"])
+		h.row("Rotated moves", rep["rotated_moves"])
+		h.row("Rotated arcs", rep["rotated_arcs"])
+		h.row("Skipped G53 moves", rep["skipped_machine_moves"])
+		h.notes("Notes", rep["notes"])
+	case "simulate-op2":
+		op1 := object(m["op1"])
+		flipped := object(m["flipped"])
+		op2 := object(m["op2"])
+		op2Cut := object(op2["op2_cut"])
+		finalStock := object(op2["final_stock"])
+		flipAxis := flipped["flipped_axis"]
+		if flipAxis == nil || flipAxis == "" {
+			flipAxis = finalStock["flipped_axis"]
+		}
+		h.line("Two-sided Op 1 / Op 2 simulation")
+		if op1["material"] != nil && op1["material"] != "" {
+			h.row("Material", op1["material"])
+		}
+		h.row("Op 1 removed (mm³)", op1["removed_volume_mm3"])
+		if op1["removed_percent"] != nil {
+			h.row("Op 1 removed (%)", op1["removed_percent"])
+		}
+		h.row("Flip axis", flipAxis)
+		if op2["removed_op2_volume_mm3"] != nil {
+			h.row("Op 2 removed (mm³)", op2["removed_op2_volume_mm3"])
+		} else {
+			h.row("Op 2 removed (mm³)", op2Cut["removed_volume_mm3"])
+		}
+		h.row("Remaining volume (mm³)", op2["remaining_part_volume_mm3"])
+		h.row("Remaining cells", op2["remaining_part_cells"])
+		h.row("Breakthrough cells", op2["through_cut_cells"])
+		h.row("Thickness min/max (mm)", value(op2["min_part_thickness_mm"])+" / "+value(op2["max_part_thickness_mm"]))
+		var carrierWarnings []any
+		if num, ok := op2["through_cut_cells"].(json.Number); ok {
+			if n, err := num.Int64(); err == nil && n > 0 {
+				carrierWarnings = append(carrierWarnings, fmt.Sprintf("Op 2 cuts through Op 1 cavities in %d cells; verify carrier hat, tabs, or soft-jaw support before release.", n))
+				if remNum, ok := op2["remaining_part_cells"].(json.Number); ok {
+					if r, err := remNum.Int64(); err == nil && r == 0 {
+						carrierWarnings = append(carrierWarnings, "All stock columns were cut through (0 remaining part cells).")
+					}
+				}
+			}
+		}
+		for _, w := range array(m["warnings"]) {
+			carrierWarnings = append(carrierWarnings, w)
+		}
+		if len(carrierWarnings) > 0 {
+			h.notes("Carrier-hat and breakthrough warnings", carrierWarnings)
+		}
+		if warnings := array(op2Cut["warnings"]); len(warnings) > 0 {
+			h.line("\nOp 2 physics warnings")
+			for _, item := range warnings {
+				w := object(item)
+				h.line("  Line %s · [%s] %s: %s", value(w["line"]), value(w["severity"]), value(w["code"]), value(w["message"]))
+			}
+		}
+	case "vision-list":
+		h.line("Visual checkpoints")
+		var rows [][]string
+		for _, item := range array(v) {
+			cp := object(item)
+			rows = append(rows, []string{
+				value(cp["id"]),
+				value(cp["stage"]),
+				value(cp["job_id"]),
+				value(cp["machine_state"]),
+				value(cp["bytes"]),
+				value(cp["captured_at"]),
+				value(cp["notes"]),
+			})
+		}
+		if len(rows) == 0 {
+			h.line("  No visual checkpoints.")
+		} else {
+			h.table([]string{"ID", "STAGE", "JOB", "STATE", "BYTES", "CAPTURED", "NOTES"}, rows)
+		}
+	case "vision-capture":
+		h.line("Visual checkpoint %s · %s", value(m["id"]), value(m["stage"]))
+		if m["job_id"] != nil && m["job_id"] != "" {
+			h.row("Job ID", m["job_id"])
+		}
+		h.row("Captured", m["captured_at"])
+		h.row("Content type", m["content_type"])
+		h.row("Bytes", m["bytes"])
+		h.row("SHA-256", m["sha256"])
+		if m["machine_state"] != nil && m["machine_state"] != "" {
+			h.row("Machine state", m["machine_state"])
+		}
+		if m["active_tool"] != nil {
+			h.row("Active tool", "T"+value(m["active_tool"]))
+		}
+		if m["notes"] != nil && m["notes"] != "" {
+			h.row("Notes", m["notes"])
+		}
 	default:
 		h.line("%s", label(strings.ReplaceAll(command, "-", " ")))
 		h.generic(v, "  ")
@@ -1235,6 +1370,11 @@ Usage: cncdeck [--json] COMMAND [options]
   vacuum              status | on | off | policy for EXT SSR dust collector
   telemetry           recent | watchdog | recordings | recording JOB_ID
   simulate-cut FILE   Run 3D dexel material removal simulation and CAD diff
+  simulate-op2        Simulate two-sided Op 1 -> flip -> Op 2 material removal
+  optimize-feed FILE  Optimize G-code feed rates using cutting physics
+  rotate-gcode FILE   Rotate work-coordinate XY moves and G17 arcs
+  camcraft            export CamCraft machine, tool library, and fixture STL bundle
+  vision              list | capture camera visual checkpoints
   metrology           calibration | calibrate | stock-angle | fai | surface-map
   restart-plan        Build a modal-restored G-code restart plan from a line
   config              backup | list | show | diff
@@ -1286,6 +1426,8 @@ HTTP API responses keep their structured format regardless of CLI output mode.
 			"vacuum":       "status                              Show EXT relay state, firmware auto_ext_out, policy, and cooldown\non [--key KEY]                      Turn EXT SSR output on\noff [--key KEY]                     Turn EXT SSR output off\npolicy [--auto-ext=bool] [--cooldown SEC] [--pause-on-tool-change=bool] [--power PCT]  Update EXT vacuum policy\n",
 			"telemetry":    "recent [--limit N]                  Show recent telemetry samples, watchdog policy, and alerts\nwatchdog [--enabled=bool] [--droop PCT] [--min-target-rpm RPM] [--samples N] [--max-temp C] [--action alert|feed_drop_50|hold]  Configure spindle watchdog\nrecordings                          List saved per-job flight recordings\nrecording JOB_ID                    Show flight recording summary and alerts for one job\n",
 			"metrology":    "calibration                         Show saved 3D probe ball calibration and runout offsets\ncalibrate FILE.json --confirm       Run 3D probe calibration against a ring bore or gauge block\nstock-angle FILE.json --confirm     Probe two points along a stock edge and measure skew angle\nfai list                            List saved first-article inspection (FAI) reports\nfai show ID                         Show one FAI report and feature deviations\nfai run FILE.json --confirm         Run a multi-feature FAI plan\nsurface-map list                    List saved Z auto-level surface maps\nsurface-map show ID                 Show one Z surface map\nsurface-map review FILE.json        Review a Z surface grid probing plan\nsurface-map run REVIEW_ID --confirm Run a reviewed Z surface grid probing plan\nsurface-map warp MAP_ID FILE.nc [--max-segment 2.0] [--out OUT.nc]  Warp G-code Z depths onto a surface map\n",
+			"camcraft":     "export --out-dir DIR [--url URL] [--token TOKEN]  Export machine.mch, tools.camtools, fixture STL, and context.json\n",
+			"vision":       "list [--job JOB_ID] [--limit N]                   List saved visual checkpoints\ncapture [--stage manual] [--job JOB_ID] [--notes TEXT] [--out FILE]  Capture a camera checkpoint and optionally save its image\n",
 		}
 		text = "Usage: cncdeck " + group + " SUBCOMMAND [options]\n\n" + groups[group] + "\nUse a subcommand with --help for options. Add --json for scripts.\n"
 	}

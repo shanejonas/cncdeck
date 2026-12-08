@@ -3,14 +3,14 @@ import {createScene} from './workspace-scene.js';
 import {stockControls,xyz} from './machining.js';
 import {convertModel} from './workspace-models.js';
 import {fixtureControls,holdingControls} from './workspace-fixtures.js';
-import {mountCutSimAndWorkholding} from './cut-sim.js';
+import {mountCutSimInspector,mountWorkholdingInspector} from './cut-sim.js';
 
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const clone=v=>structuredClone(v);
 const number=v=>Number(v).toFixed(2);
 const pretty=v=>JSON.stringify(v,(_,x)=>typeof x==='number'?Math.round(x*10000)/10000:x,2);
 
-export async function mountWorkspace(host,api,headers) {
+export async function mountWorkspace(host,api,headers,hooks={}) {
   const [initial,catalog,fixtureCatalog,machine]=await Promise.all([
     api('/workspace'),api('/workspace/catalog'),api('/workspace/fixtures'),api('/status')
   ]);
@@ -51,44 +51,126 @@ export async function mountWorkspace(host,api,headers) {
     step='stock';
     journey='stock';
   }
+  const simulateMode = hooks.mode === 'simulate';
+  let wsPanel = 'vise';
   if(!host.isConnected)return {dispose(){}};
-  host.innerHTML=`<div class="ws-summary"><span class="ws-name"></span>${simulator?'<small>Simulator</small>':''}<small id="ws-revision"></small><button id="ws-save" disabled>Save setup</button></div>
-    <div class="ws-journeys"><button class="secondary" data-journey="fixture">Set up fixed jaw</button><button class="secondary" data-journey="stock">Replace stock</button><button class="quiet" data-planning>Plan both jaws</button><button class="quiet" data-settings>Settings</button></div>
-    <div class="ws-layout"><div><section class="ws-stage" aria-label="Workspace views"><div class="ws-toolbar"><div class="ws-views" role="group" aria-label="View orientation">${['perspective','top','front','side'].map(v=>`<button class="secondary" data-view="${v}" aria-pressed="${v==='perspective'}">${v==='perspective'?'3D Perspective':v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><button class="quiet" id="ws-fit">Reset view</button></div>
-    <div class="ws-canvas" aria-label="3D fixture and stock view"><div class="ws-view-label">Perspective</div><div class="ws-legend"><span id="ws-fixture-legend"><i class="ws-key ws-fixture-key"></i>SMW fixtures</span><span id="ws-stock-legend"><i class="ws-key ws-stock-key"></i>Stock</span></div><div class="ws-scale">Drag to orbit · Scroll to zoom</div></div></section>
-    <div class="ws-stock-stat"><span><small>STOCK SIZE</small><b id="ws-stock-size"></b></span><span><small>BOTTOM CENTER / PLATE</small><b id="ws-stock-pos"></b></span></div>
-    <div id="ws-cutsim-mount" class="ws-cutsim-mount"></div>
+  if(simulateMode) {
+    host.innerHTML=`<div class="ws-summary ws-sim-context"><span class="ws-name"></span>${simulator?'<small>Simulator</small>':''}<small id="ws-revision"></small><small class="ws-sim-stock-pill">Stock <b id="ws-stock-size"></b> mm</small><a class="button quiet ws-sim-edit-link" href="#workspace">Edit fixtures &amp; stock</a></div>
+      <div class="ws-error" role="alert" hidden></div>
+      <div class="ws-layout ws-layout-simulate"><div><section class="ws-stage" aria-label="3D cut simulation viewport"><div class="ws-toolbar"><div class="ws-views" role="group" aria-label="View orientation">${['perspective','top','front','side'].map(v=>`<button class="secondary" data-view="${v}" aria-pressed="${v==='perspective'}">${v==='perspective'?'3D Perspective':v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><div class="ws-toolbar-right"><button type="button" class="secondary" id="ws-camcraft-btn">Export to CamCraft</button><button class="quiet" id="ws-fit">Reset view</button></div></div>
+      <div id="ws-camcraft-popover" class="ws-camcraft-popover" hidden></div>
+      <div id="ws-move-inspector" class="ws-move-inspector" hidden></div>
+      <div id="ws-cockpit-hud" class="ws-cockpit-hud" hidden></div>
+      <div class="ws-canvas" aria-label="3D cut simulation and stock view"><div class="ws-view-label">Perspective</div><div class="ws-legend"><span id="ws-fixture-legend"><i class="ws-key ws-fixture-key"></i>SMW fixtures</span><span id="ws-stock-legend"><i class="ws-key ws-stock-key"></i>Stock</span></div><div class="ws-scale">Drag to orbit · Scroll to zoom</div></div></section></div>
+      <aside class="ws-inspector ws-sim-inspector" id="ws-cutsim-mount" aria-label="Cut simulation and optimization controls"></aside></div>`;
+  } else {
+    host.innerHTML=`<div class="ws-summary"><span class="ws-name"></span>${simulator?'<small>Simulator</small>':''}<small id="ws-revision"></small><button id="ws-save" disabled>Save setup</button></div>
+      <div class="ws-mode-bar"><div class="ws-mode-tabs" role="tablist" aria-label="Workspace mode"><button type="button" class="secondary" role="tab" data-ws-panel="vise" aria-selected="true">Vise &amp; Stock Setup</button><button type="button" class="secondary" role="tab" data-ws-panel="workholding" aria-selected="false">Workholding &amp; Clamps</button></div><a class="button quiet ws-sim-jump-link" href="#simulate">Simulate cuts in 3D →</a></div>
+      <div class="ws-journeys" id="ws-vise-journeys"><button class="secondary" data-journey="fixture">Set up fixed jaw</button><button class="secondary" data-journey="stock">Replace stock</button><button class="quiet" data-planning>Plan both jaws</button><button class="quiet" data-settings>Settings</button></div>
+      <div class="ws-layout"><div><section class="ws-stage" aria-label="Workspace views"><div class="ws-toolbar"><div class="ws-views" role="group" aria-label="View orientation">${['perspective','top','front','side'].map(v=>`<button class="secondary" data-view="${v}" aria-pressed="${v==='perspective'}">${v==='perspective'?'3D Perspective':v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><div class="ws-toolbar-right"><button type="button" class="secondary" id="ws-camcraft-btn">Export to CamCraft</button><button class="quiet" id="ws-fit">Reset view</button></div></div>
+      <div id="ws-camcraft-popover" class="ws-camcraft-popover" hidden></div>
+      <div class="ws-canvas" aria-label="3D fixture and stock view"><div class="ws-view-label">Perspective</div><div class="ws-legend"><span id="ws-fixture-legend"><i class="ws-key ws-fixture-key"></i>SMW fixtures</span><span id="ws-stock-legend"><i class="ws-key ws-stock-key"></i>Stock</span></div><div class="ws-scale">Drag to orbit · Scroll to zoom</div></div></section>
+      <div class="ws-stock-stat"><span><small>STOCK SIZE</small><b id="ws-stock-size"></b></span><span><small>BOTTOM CENTER / PLATE</small><b id="ws-stock-pos"></b></span></div>
     <div class="ws-library"><details id="ws-model-library" class="ws-card"><summary>Vendor models & imports</summary><div id="ws-models"></div><div class="ws-import"><label for="ws-import-file">Import STEP or STL (up to 32 MiB)</label><input type="file" id="ws-import-file" accept=".step,.stp,.stl"></div><div id="ws-model-list"></div></details><details id="ws-preflight-section" class="ws-card" ${machining?'hidden':''}><summary>Program clearance</summary><p>Check supported straight moves against the setup. Geometry and physical clearance remain unverified.</p><details id="ws-clearance-options"><summary>Assumed tool & initial position</summary><p>Optional software assumptions, not calibrated hardware. Without tool dimensions, checks cover only the tool-tip centerline. Leave initial XYZ blank to keep the first move unknown.</p><label><input type="checkbox" id="ws-use-tool"> Include assumed exposed tool and holder envelopes</label><div class="ws-fields two"><div><label for="ws-tool-diameter">Max exposed diameter · mm</label><input id="ws-tool-diameter" type="number" min="0.1" max="500" value="6"></div><div><label for="ws-tool-stickout">Tool stickout · mm</label><input id="ws-tool-stickout" type="number" min="0.1" max="500" value="25"></div><div><label for="ws-holder-diameter">Holder diameter · mm</label><input id="ws-holder-diameter" type="number" min="0.1" max="500" value="20"></div><div><label for="ws-holder-length">Holder length · mm</label><input id="ws-holder-length" type="number" min="0.1" max="500" value="40"></div></div><div class="ws-fields">${['X','Y','Z'].map((a,i)=>`<div><label for="ws-initial-${i}">Initial ${a} · planned G54</label><input id="ws-initial-${i}" type="number" step="any" placeholder="Unknown"></div>`).join('')}</div></details><label for="ws-program">G-code</label><textarea id="ws-program" rows="4" placeholder="G21 G90 G54\nG0 X0 Y0 Z10\nG1 X40 Y20 Z-2 F200"></textarea><div class="actions"><button class="secondary" id="ws-preflight">Inspect against this setup</button></div><div id="ws-preflight-result"></div></details></div></div>
-    <aside class="ws-inspector"><nav id="ws-steps" aria-label="Setup steps"></nav><div class="ws-error" role="alert" hidden></div><div id="ws-fields"></div><div id="ws-step-actions" class="actions"></div><div id="ws-clamp-record"></div><details class="ws-record-tools"><summary>Setup records</summary><button class="quiet" id="ws-revert">Discard edits</button><button class="quiet" id="ws-export">Export JSON</button></details></aside></div>
-    <dialog id="ws-jaw-review" aria-labelledby="ws-review-title">
-      <h2 id="ws-review-title" tabindex="-1" autofocus></h2>
-      <p id="ws-sweep-status" role="status"></p>
-      <p id="ws-review-error" role="alert" class="ws-problem" hidden></p>
-      <div id="ws-stock-search" hidden><label for="ws-y-buffer">Y search buffer per side · mm</label><input type="number" id="ws-y-buffer" value="10" step="any" min="0" max="47" required></div>
-      <div id="ws-review-body"></div>
-      <div class="actions"><button class="danger" id="ws-stop-sweep" hidden>Halt motion</button><button class="quiet" id="ws-close-review">Close</button></div>
-    </dialog>
-    <div id="ws-parking" hidden>${simulator?`<section id="ws-measurement-panel"><h3>Simulate stock measurement</h3><details><summary>Search & clearance settings</summary><div class="ws-fields"><div><label for="ws-clearance">Clearance mm</label><input id="ws-clearance" type="number" min="1" max="100" value="10"></div><div><label for="ws-search">Search mm</label><input id="ws-search" type="number" min="1" max="50" value="8"></div><div><label for="ws-feed">Feed mm/min</label><input id="ws-feed" type="number" min="1" max="300" value="60"></div></div></details><div class="ws-measure-buttons"><button class="secondary" data-plan="top">Top plane</button><button class="secondary" data-plan="rectangle">Sides + top</button><button class="secondary" data-plan="corner">Corner + top</button></div><div id="ws-plan-result"></div></section>`:''}</div>`;
+      <aside class="ws-inspector"><div class="ws-error" role="alert" hidden></div><div id="ws-vise-inspector"><nav id="ws-steps" aria-label="Setup steps"></nav><div id="ws-fields"></div><div id="ws-step-actions" class="actions"></div><div id="ws-clamp-record"></div><details class="ws-record-tools"><summary>Setup records</summary><button class="quiet" id="ws-revert">Discard edits</button><button class="quiet" id="ws-export">Export JSON</button></details></div><div id="ws-workholding-mount" hidden></div></aside></div>
+      <dialog id="ws-jaw-review" aria-labelledby="ws-review-title">
+        <h2 id="ws-review-title" tabindex="-1" autofocus></h2>
+        <p id="ws-sweep-status" role="status"></p>
+        <p id="ws-review-error" role="alert" class="ws-problem" hidden></p>
+        <div id="ws-stock-search" hidden><label for="ws-y-buffer">Y search buffer per side · mm</label><input type="number" id="ws-y-buffer" value="10" step="any" min="0" max="47" required></div>
+        <div id="ws-review-body"></div>
+        <div class="actions"><button class="danger" id="ws-stop-sweep" hidden>Halt motion</button><button class="quiet" id="ws-close-review">Close</button></div>
+      </dialog>
+      <div id="ws-parking" hidden>${simulator?`<section id="ws-measurement-panel"><h3>Simulate stock measurement</h3><details><summary>Search & clearance settings</summary><div class="ws-fields"><div><label for="ws-clearance">Clearance mm</label><input id="ws-clearance" type="number" min="1" max="100" value="10"></div><div><label for="ws-search">Search mm</label><input id="ws-search" type="number" min="1" max="50" value="8"></div><div><label for="ws-feed">Feed mm/min</label><input id="ws-feed" type="number" min="1" max="300" value="60"></div></div></details><div class="ws-measure-buttons"><button class="secondary" data-plan="top">Top plane</button><button class="secondary" data-plan="rectangle">Sides + top</button><button class="secondary" data-plan="corner">Corner + top</button></div><div id="ws-plan-result"></div></section>`:''}</div>`;
+  }
   const $=s=>host.querySelector(s),scene=createScene($('.ws-canvas'),fixtureCatalog);
-  const cutSim=mountCutSimAndWorkholding($('#ws-cutsim-mount'),{
+  let camcraftExportData=null;
+  async function downloadEndpoint(path,filename,method='GET',body=undefined){
+    const res=await fetch(path,{method,credentials:'omit',redirect:'error',headers:{...headers(),...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(120000)});
+    if(!res.ok){const txt=await res.text();let errMsg=txt.trim();try{errMsg=JSON.parse(txt).error||errMsg}catch{}throw new Error(errMsg||`Download failed (${res.status})`);}
+    const blob=await res.blob();
+    const u=URL.createObjectURL(blob),a=document.createElement('a');a.href=u;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);
+  }
+  async function openCamCraftPopover(){
+    const pop=$('#ws-camcraft-popover');
+    if(!pop)return;
+    if(!pop.hidden&&camcraftExportData){pop.hidden=true;return;}
+    pop.hidden=false;
+    pop.innerHTML='<div class="ws-camcraft-head"><h3>Export to CamCraft</h3><button type="button" class="quiet ws-move-inspector-close" id="ws-camcraft-close">Close</button></div><p class="fine">Building CamCraft context bundle…</p>';
+    try{
+      const data=await api('/camcraft/export');
+      if(disposed)return;
+      camcraftExportData=data;
+      const c=data.context||{};
+      const fs=data.fixture_summary||{};
+      const g54=Array.isArray(c.g54_plate_origin_mm)?c.g54_plate_origin_mm.map(v=>Number(v).toFixed(2)).join(', ')+' mm':'—';
+      const stock=Array.isArray(c.stock_size_mm)?c.stock_size_mm.map(v=>Number(v).toFixed(1)).join(' × ')+' mm':'—';
+      const stlKb=Number.isFinite(data.fixtures_stl_bytes)?`${(data.fixtures_stl_bytes/1024).toFixed(1)} KiB`:'—';
+      const tris=fs.triangle_count??fs.triangles??'—';
+      pop.innerHTML=`<div class="ws-camcraft-head"><h3>CamCraft Context Bundle</h3><button type="button" class="quiet ws-move-inspector-close" id="ws-camcraft-close">Close</button></div>
+        <dl class="ws-camcraft-kv">
+          <dt>Workspace rev</dt><dd>Rev ${esc(c.workspace_revision??setup.revision)}</dd>
+          <dt>Tools exported</dt><dd>${esc(c.tool_count??0)}</dd>
+          <dt>Fixture mesh</dt><dd>${esc(tris)} tris · ${esc(stlKb)}</dd>
+          <dt>G54 plate origin</dt><dd>${esc(g54)}</dd>
+          <dt>Stock size</dt><dd>${esc(stock)}</dd>
+        </dl>
+        <div class="ws-camcraft-downloads">
+          <button type="button" class="secondary" data-camcraft-dl="machine">machine.mch</button>
+          <button type="button" class="secondary" data-camcraft-dl="tools">tools.camtools</button>
+          <button type="button" class="secondary" data-camcraft-dl="fixtures">${esc(data.fixture_filename||'fixtures.stl')}</button>
+          <button type="button" class="secondary" data-camcraft-dl="context">context.json</button>
+        </div>`;
+    }catch(e){
+      if(!disposed)pop.innerHTML=`<div class="ws-camcraft-head"><h3>Export to CamCraft</h3><button type="button" class="quiet ws-move-inspector-close" id="ws-camcraft-close">Close</button></div><p class="ws-problem">${esc(e.message||e)}</p>`;
+    }
+  }
+  const cutSim=simulateMode ? mountCutSimInspector($('#ws-cutsim-mount'),{
     api,
+    headers,
     scene,
     fixtureCatalog,
+    stageEl:$('.ws-stage'),
+    hudEl:$('#ws-cockpit-hud'),
+    inspectorEl:$('#ws-move-inspector'),
     getSetup:()=>setup,
     syncSpindle:()=>syncSpindle(machineStatus),
     showError:error,
     onSetupMutated:()=>changed(),
+    openRestart:hooks.openRestartWithProgram,
+    openCamCraft:openCamCraftPopover,
+    downloadEndpoint,
+    initialProgram:hooks.initialProgram||'',
+    autoSimulate:!!hooks.autoSimulate,
+  }) : mountWorkholdingInspector($('#ws-workholding-mount'),{
+    api,
+    fixtureCatalog,
+    getSetup:()=>setup,
+    showError:error,
+    onSetupMutated:()=>changed(),
   });
+  function setWorkspacePanel(next){
+    if(simulateMode)return;
+    wsPanel=next==='workholding'?'workholding':'vise';
+    host.querySelectorAll('[data-ws-panel]').forEach(btn=>btn.setAttribute('aria-selected',String(btn.dataset.wsPanel===wsPanel)));
+    const journeys=$('#ws-vise-journeys');
+    if(journeys)journeys.hidden=wsPanel!=='vise';
+    const viseBox=$('#ws-vise-inspector');
+    if(viseBox)viseBox.hidden=wsPanel!=='vise';
+    const whBox=$('#ws-workholding-mount');
+    if(whBox)whBox.hidden=wsPanel!=='workholding';
+    if(wsPanel==='workholding')finishPicking();
+  }
   const measurementPanel=$('#ws-measurement-panel');
   const clampPanel=$('#ws-clamp-record');
   const dialog=$('#ws-jaw-review');
   let sweepRunning=false, reviewTrigger='';
-  dialog.addEventListener('cancel',event=>{if(sweepRunning)event.preventDefault()});
-  dialog.addEventListener('close',()=>{
+  dialog?.addEventListener('cancel',event=>{if(sweepRunning)event.preventDefault()});
+  dialog?.addEventListener('close',()=>{
     if(dialog.open)return;
     sweep=null;
-    $('#ws-stock-search').hidden=true;
-    $('#ws-review-body').replaceChildren();
+    const ss=$('#ws-stock-search');if(ss)ss.hidden=true;
+    $('#ws-review-body')?.replaceChildren();
     if(!disposed && reviewTrigger)$('#'+reviewTrigger)?.focus({preventScroll:true});
   });
   function reviewError(message){
@@ -115,10 +197,12 @@ export async function mountWorkspace(host,api,headers) {
   }
   function controlState(){
     dirty=hasChanges();
-    $('[data-journey="stock"]').disabled=!fixedMountValid();
-    $('#ws-save').disabled=!dirty || invalidMount();
+    const stockJourney=$('[data-journey="stock"]');
+    if(stockJourney)stockJourney.disabled=!fixedMountValid();
+    const saveBtn=$('#ws-save');
+    if(saveBtn)saveBtn.disabled=!dirty || invalidMount();
     const next=$('#ws-next');
-    if(next && step==='check' && !machining)next.disabled=$('#ws-save').disabled;
+    if(next && step==='check' && !machining && saveBtn)next.disabled=saveBtn.disabled;
     if(!busy)return;
     for(const control of host.querySelectorAll('button,input,select')){
       if(control.id==='ws-stop-sweep' || control.id==='ws-close-review')continue;
@@ -134,6 +218,7 @@ export async function mountWorkspace(host,api,headers) {
   function currentVise(){const index=Math.max(0,setup.vises.findIndex(v=>v.id===activeVise));return [setup.vises[index],index]}
   function steps(){return journey==='stock'?['stock','adjustable','check']:['fixed','indicate','stock','adjustable','check']}
   function fields(){
+    if(simulateMode)return;
     if(measurementPanel)$('#ws-parking').append(measurementPanel);
     $('#ws-parking').append(clampPanel);
     const [v,index]=currentVise();if(v)activeVise=v.id;
@@ -328,7 +413,18 @@ export async function mountWorkspace(host,api,headers) {
     return null;
   }
   function syncSpindle(status){scene.setSpindlePosition?.(spindlePlatePosition(status),status?.report?.state||'Idle')}
-  function stockStats(s,preview=false){$('#ws-stock-size').textContent=s.stock.size.map(number).join(' × ');$('#ws-stock-pos').textContent=s.stock.pose.position.map(number).join(', ');$('#ws-stock-size').previousElementSibling.textContent=preview?'PREVIEW STOCK SIZE':'STOCK SIZE';$('#ws-stock-pos').previousElementSibling.textContent=preview?'PREVIEW BOTTOM CENTER / PLATE':'BOTTOM CENTER / PLATE';}
+  function stockStats(s,preview=false){
+    const szEl=$('#ws-stock-size');
+    if(szEl){
+      szEl.textContent=s.stock.size.map(number).join(' × ');
+      if(!simulateMode&&szEl.previousElementSibling)szEl.previousElementSibling.textContent=preview?'PREVIEW STOCK SIZE':'STOCK SIZE';
+    }
+    const posEl=$('#ws-stock-pos');
+    if(posEl){
+      posEl.textContent=s.stock.pose.position.map(number).join(', ');
+      if(posEl.previousElementSibling)posEl.previousElementSibling.textContent=preview?'PREVIEW BOTTOM CENTER / PLATE':'BOTTOM CENTER / PLATE';
+    }
+  }
   function update(){dirty=hasChanges();previewCandidate=null;$('.ws-scale').textContent=view==='perspective'?'Drag to orbit · Scroll to zoom':'Scroll to zoom · Right-drag to pan';scene.update(setup);scene.setMounts?.(mounts);syncSpindle(machineStatus);cutSim.syncSetup?.();$('#ws-revision').textContent=`Revision ${setup.revision}${dirty?' · Unsaved changes':''}`;$('#ws-revision').className=dirty?'ws-dirty':'';stockStats(setup);$('.ws-name').textContent=setup.name;$('#ws-fixture-legend').innerHTML='<span><i class="ws-key ws-fixed-key"></i>Fixed jaw</span><span><i class="ws-key ws-adjustable-key"></i>Adjustable jaw</span>';$('#ws-stock-legend').innerHTML=`<i class="ws-key ws-stock-key"></i>${setup.stock.example?'Example stock':'Stock'}`;controlState()}
   async function previewJaws(args={}, draft=setup){
     const result=await api('/workspace/jaws/preview','POST',{setup:draft,...args});
@@ -351,9 +447,9 @@ export async function mountWorkspace(host,api,headers) {
   function candidateDetail(i){const root=$('#ws-candidate-detail'),c=alternatives?.candidates[i];if(!root||!c)return;root.innerHTML=`<p>Fixed ${esc(c.fixed.bolt_holes.join(' / '))}<br>Adjustable ${esc(c.adjustable.bolt_holes.join(' / '))}<br>Slot ${number(c.adjustable.slot_offset_mm)} mm · overlap ${number(c.contact_check.fixed_lateral_overlap_mm)} / ${number(c.contact_check.adjustable_lateral_overlap_mm)} mm</p><div class="actions"><button class="secondary" data-candidate-view="${i}">Preview</button>${c.mode==='adjustable'?`<button data-candidate-adjustable="${i}" ${setup.stock.holding.clamp_state==='operator-reported'?'disabled':''}>Use this mount</button>`:`<button data-candidate-commit="${i}">Save intended setup</button>`}</div>`;}
   function chooseView(name){view=name;$('.ws-scale').textContent=name==='perspective'?'Orbit: drag · Zoom: scroll · Pan: right-drag':'Zoom: scroll · Pan: right-drag';scene.showModel?.(null);scene.view(name);host.querySelectorAll('[data-view]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.view===name));$('.ws-view-label').textContent=previewCandidate?'INTENDED CANDIDATE / INSTALLED SETUP UNCHANGED':`${name.toUpperCase()} / PLATE COORDINATES`;}
   function pickMode(key){if(picking===key){finishPicking();fields();return}picking=key;scene.pickHoles?.(picking?h=>action(async()=>{const [id,kind]=picking.split(':');await previewJaws({action:'mount',vise_id:id,kind,anchor_hole_id:h.id});$('.ws-view-label').textContent=`${kind.toUpperCase()} · ${h.id}`;}):null);if(picking){chooseView('top');$('.ws-view-label').textContent='SELECT '+picking.split(':')[1].toUpperCase()+' LEFT BOLT HOLE';}fields();}
-  function changed(){aboveInsert=null;sweep=null;dirty=hasChanges();alternatives=null;scene.showModel?.(null);$('.ws-view-label').textContent=picking?'SELECT COMPONENT MOUNTING HOLE':`${view.toUpperCase()} / PLATE COORDINATES`;$('.ws-legend').hidden=false;plan=null;measurement=null;scene.plan(null);scene.preflight?.(null);if($('#ws-plan-result'))$('#ws-plan-result').innerHTML='';$('#ws-preflight-result').innerHTML='';update()}
+  function changed(){aboveInsert=null;sweep=null;dirty=hasChanges();alternatives=null;scene.showModel?.(null);$('.ws-view-label').textContent=picking?'SELECT COMPONENT MOUNTING HOLE':`${view.toUpperCase()} / PLATE COORDINATES`;$('.ws-legend').hidden=false;plan=null;measurement=null;scene.plan(null);scene.preflight?.(null);if($('#ws-plan-result'))$('#ws-plan-result').innerHTML='';if($('#ws-preflight-result'))$('#ws-preflight-result').innerHTML='';update()}
   function saveFile(name,value){const u=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)}
-  function sources(){ $('#ws-models').innerHTML=catalog.map(c=>`<div class="ws-source"><strong>${esc(c.name)}</strong><p><a href="${esc(c.source)}" target="_blank" rel="noopener noreferrer">Vendor source ↗</a></p><button class="secondary" data-download-model="${esc(c.id)}">Download STEP</button><details><summary>Dimensions & source notes</summary><ul>${c.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></details></div>`).join(''); }
+  function sources(){ if(simulateMode||!$('#ws-models'))return; $('#ws-models').innerHTML=catalog.map(c=>`<div class="ws-source"><strong>${esc(c.name)}</strong><p><a href="${esc(c.source)}" target="_blank" rel="noopener noreferrer">Vendor source ↗</a></p><button class="secondary" data-download-model="${esc(c.id)}">Download STEP</button><details><summary>Dimensions & source notes</summary><ul>${c.notes.map(n=>`<li>${esc(n)}</li>`).join('')}</ul></details></div>`).join(''); }
   host.addEventListener('input',event=>{
     const input=event.target;
     if(input.id.startsWith('ws-search-stock-')){
@@ -554,7 +650,17 @@ export async function mountWorkspace(host,api,headers) {
     if(b.id==='ws-view-intended')showCandidate(setup.intended_setup.candidate);
     if(b.id==='ws-show-installed'){update();$('.ws-view-label').textContent=hasChanges()?'CURRENT DRAFT':'INSTALLED / RECORDED SETUP';}
     if(b.id==='ws-report-released')action(async()=>{if(dirty)throw new Error('Save setup first.');setup=await api('/workspace/jaws/clamp-report','POST',{revision:setup.revision,vise_id:setup.stock.holding.vise_id||activeVise,action:'report-released',operator_reported:true});saved=clone(setup);dirty=false;await statuses();});
+    if(b.dataset.wsPanel){setWorkspacePanel(b.dataset.wsPanel);return;}
     if(b.dataset.view){scene.showModel?.(null);$('.ws-legend').hidden=false;view=b.dataset.view;scene.view(view);host.querySelectorAll('[data-view]').forEach(x=>x.setAttribute('aria-pressed',x===b));$('.ws-view-label').textContent=previewCandidate?'INTENDED CANDIDATE / INSTALLED SETUP UNCHANGED':`${view.toUpperCase()} / PLATE COORDINATES`;$('.ws-scale').textContent=view==='perspective'?'Orbit: drag · Zoom: scroll · Pan: right-drag':'Zoom: scroll · Pan: right-drag';return}
+    if(b.id==='ws-camcraft-btn'){openCamCraftPopover();return;}
+    if(b.id==='ws-camcraft-close'){$('#ws-camcraft-popover').hidden=true;return;}
+    if(b.dataset.camcraftDl){
+      const kind=b.dataset.camcraftDl;
+      if(kind==='context'&&camcraftExportData){saveFile('context.json',camcraftExportData.context||{});return;}
+      if(kind==='machine'){action(()=>downloadEndpoint('/camcraft/machine.mch','machine.mch'));return;}
+      if(kind==='tools'){action(()=>downloadEndpoint('/camcraft/tools.camtools','tools.camtools'));return;}
+      if(kind==='fixtures'){action(()=>downloadEndpoint('/camcraft/fixtures.stl',camcraftExportData?.fixture_filename||'fixtures.stl'));return;}
+    }
     if(b.id==='ws-fit'){
       scene.showModel?.(null);
       scene.view(view);
@@ -576,7 +682,7 @@ export async function mountWorkspace(host,api,headers) {
     if(b.id==='ws-clear-plate-model'){setup.plate.visual={model_id:'',offset:[0,0,0],rotation_degrees:[0,0,0]};scene.setPlateModel?.(null);fields();changed()}
     if(b.id==='ws-preflight')action(async()=>{if(dirty)throw new Error('Save the setup before inspection.');const initial=[0,1,2].map(i=>$('#ws-initial-'+i).value),options={};if(initial.some(v=>v!=='')){if(initial.some(v=>v===''))throw new Error('Enter all initial XYZ coordinates, or leave all unknown.');options.initial_work_position_mm=initial.map(Number)}if($('#ws-use-tool').checked)options.tool={diameter_mm:Number($('#ws-tool-diameter').value),stickout_mm:Number($('#ws-tool-stickout').value),holder_diameter_mm:Number($('#ws-holder-diameter').value),holder_length_mm:Number($('#ws-holder-length').value)};const p=await api('/workspace/preflight','POST',{revision:setup.revision,program:$('#ws-program').value,...options});scene.preflight?.(p);const c=p.move_clearance,hits=c.checked_moves.filter(m=>m.possible_overlaps.length);$('#ws-preflight-result').innerHTML=`<div class="ws-note">${c.checked_moves.length} moves checked · ${c.skipped.length+c.unrecorded_motion_blocks} skipped · ${hits.length} with possible overlap<br>Path coverage: ${c.path_coverage_complete?'complete for this supported program':'incomplete'} · Assembly geometry: incomplete<br>${c.assumed_tool?'Assumed tool + holder envelopes':'Tool-tip centerline only; cutter and holder unchecked'}. No physical clearance approval.</div>${hits.length?`<div class="ws-result">${hits.slice(0,20).map(m=>`Line ${m.line} ${m.motion}: ${esc(m.possible_overlaps.join(', '))}`).join('\n')}</div>`:''}<p>Cyan segments: G0 rapids. Orange segments: G1/G2/G3 cuts. Red segments: possible overlap. Unsupported segments are omitted.</p><details><summary>Full report & limitations</summary><div class="ws-result">${esc(pretty(p))}</div></details>`});
   });
-  async function loadModels(){models=await api('/workspace/models');cutSim.syncModels?.(models);$('#ws-model-list').innerHTML=models.map(m=>`<div class="ws-model-row"><strong>${esc(m.name)}</strong><small>${esc(m.format)} · ${esc(m.bytes)} bytes · ${esc(m.sha256.slice(0,12))}</small><small>${esc(m.source_url||'Local import')}<br>${esc(m.note)}</small><button class="secondary" data-preview-model="${esc(m.id)}">${m.mesh_available?'View cached CAD':'Convert & view CAD'}</button>${m.catalog_id==='smw-air-m6'?`<button class="quiet" data-plate-model="${esc(m.id)}">Use CAD minimum as plate origin</button>`:''}</div>`).join('')}
+  async function loadModels(){models=await api('/workspace/models');cutSim.syncModels?.(models);const ml=$('#ws-model-list');if(ml)ml.innerHTML=models.map(m=>`<div class="ws-model-row"><strong>${esc(m.name)}</strong><small>${esc(m.format)} · ${esc(m.bytes)} bytes · ${esc(m.sha256.slice(0,12))}</small><small>${esc(m.source_url||'Local import')}<br>${esc(m.note)}</small><button class="secondary" data-preview-model="${esc(m.id)}">${m.mesh_available?'View cached CAD':'Convert & view CAD'}</button>${m.catalog_id==='smw-air-m6'?`<button class="quiet" data-plate-model="${esc(m.id)}">Use CAD minimum as plate origin</button>`:''}</div>`).join('')}
   async function loadPlate(){if(!setup.plate.visual.model_id){scene.setPlateModel?.(null);return}try{scene.setPlateModel?.(await api(`/workspace/models/${setup.plate.visual.model_id}/mesh`))}catch{scene.setPlateModel?.(null);error(new Error('Assigned plate CAD is unavailable; showing simplified geometry.'))}}
   host.addEventListener('input',e=>{
     if(e.target.id==='ws-y-buffer'){
@@ -626,6 +732,7 @@ export async function mountWorkspace(host,api,headers) {
     const previouslyAlarmed=machineStatus.report?.state==='Alarm';
     machineStatus=status;
     syncSpindle(status);
+    cutSim.observeStatus?.(status);
     if(machining && step==='check' && !busy && !dialog.open && !stockPolling){
       const change=stockRecords?.cutter?.state;
       if(['running','tool_change_wait'].includes(change) || previousTool!==JSON.stringify(status.report?.tool) || previousGeneration!==status.generation || previouslyAlarmed!==(status.report?.state==='Alarm')){

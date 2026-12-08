@@ -267,8 +267,8 @@ input[type=range] {
   accent-color: var(--green);
 }
 
-/* Machine extras: Overrides, MDI, General Probing, Shop Camera */
-.machine-overrides, .machine-mdi, .machine-probing, .machine-camera {
+/* Machine extras: Overrides, MDI, General Probing, Shop Camera, Vision Checkpoints & Chatter FFT */
+.machine-overrides, .machine-mdi, .machine-probing, .machine-camera, .machine-vision, .machine-chatter {
   grid-column: 1 / -1;
   min-width: 0;
 }
@@ -857,4 +857,149 @@ details.machine-probing { margin-top: 0; }
   .metro-kpi-grid { grid-template-columns: 1fr; }
   .vac-policy-nums { grid-template-columns: 1fr 1fr; }
   .vac-policy-submit { grid-column: 1 / -1; }
+  .vision-capture-bar { grid-template-columns: 1fr; }
 }
+
+/* Acoustic Chatter FFT Monitor */
+details.machine-chatter { margin-top: 0; }
+.chatter-summary-badge { margin-left: 10px; vertical-align: 1px; }
+.chatter-body { margin-top: 16px; display: grid; gap: 12px; }
+.chatter-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.chatter-params {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.chatter-param-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font: 11px var(--mono);
+  color: var(--muted);
+}
+.chatter-param-field input {
+  width: 78px;
+  min-height: 32px;
+  padding: 4px 7px;
+  font: 12px var(--mono);
+}
+.chatter-canvas-wrap {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0c0d10;
+}
+.chatter-canvas {
+  display: block;
+  width: 100%;
+  height: 240px;
+}
+.chatter-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+/* Visual Checkpoints Filmstrip */
+.vision-capture-bar {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr) auto;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 14px;
+}
+.vision-capture-bar select, .vision-capture-bar input {
+  min-height: 36px;
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.vision-capture-bar button {
+  min-height: 36px;
+  white-space: nowrap;
+}
+.vision-filmstrip {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding-bottom: 6px;
+}
+.vision-card {
+  flex: 0 0 220px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #111113;
+}
+.vision-thumb-wrap {
+  position: relative;
+  height: 132px;
+  background: #0a0b0d;
+  display: grid;
+  place-items: center;
+}
+.vision-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.vision-thumb-placeholder {
+  font: 11px var(--mono);
+  color: var(--muted);
+}
+.vision-stage-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  padding: 3px 7px;
+  font-size: 10px;
+}
+.vision-card-body {
+  padding: 9px 10px;
+  display: grid;
+  gap: 3px;
+}
+.vision-card-body time { font-size: 10px; color: var(--muted); }
+.vision-card-body small { font-size: 10px; color: #ffac70; }
+.vision-card-body p { margin: 3px 0 0; font-size: 11px; color: #e2ded7; line-height: 1.4; }
+
+/* Threadmill advanced geometry & Host XY rotation */
+.tl-advanced-details {
+  margin: 12px 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #141417;
+}
+.tl-advanced-details > summary { font-weight: 600; color: #d5d1ca; }
+.metro-host-rotate {
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.metro-host-rotate textarea { min-height: 110px; }
+
+/* Grouped sidebar navigation for clear shop-floor workflow hierarchy */
+.sidebar { padding: 20px 16px; overflow-y: auto; }
+.brand { padding: 0 7px 18px; }
+.sidebar nav { gap: 3px; }
+.sidebar nav a { padding: 8px 11px; font-size: 13px; }
+.sidebar nav a span { width: 20px; font-size: 18px; }
+.nav-group-label {
+  font: 600 9px var(--mono);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: #7d7973;
+  padding: 12px 11px 4px;
+}
+.nav-group-label:first-child { padding-top: 2px; }
+@media(max-width:760px) { .nav-group-label { display: none; } }

@@ -93,8 +93,8 @@ func CheckStraightMoves(s Setup, report gcode.Report) MoveClearance {
 	return inspectMoves(s, report, ClearanceOptions{})
 }
 
-// CheckProgramMoves compares an interpreted path (including XY/helical arcs)
-// with fixture boxes and stock clearance rules using options.
+// CheckProgramMoves compares an interpreted path (including G17/G18/G19 circular
+// and helical arcs) with fixture boxes and stock clearance rules using options.
 func CheckProgramMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveClearance {
 	return inspectMoves(s, report, options)
 }
@@ -124,21 +124,28 @@ func sampleArcG54(start, end Vec3, arc *gcode.ArcParams) []Vec3 {
 	if n > arcMaxSegments {
 		n = arcMaxSegments
 	}
+	uAxis, vAxis, wAxis := 0, 1, 2
+	switch arc.Plane {
+	case "G18":
+		uAxis, vAxis, wAxis = 2, 0, 1
+	case "G19":
+		uAxis, vAxis, wAxis = 1, 2, 0
+	}
 	pts := make([]Vec3, n+1)
 	pts[0] = start
 	pts[n] = end
-	dz := end[2] - start[2]
+	dw := end[wAxis] - start[wAxis]
 	for k := 1; k < n; k++ {
 		frac := float64(k) / float64(n)
 		theta := arc.StartAngle + frac*arc.Sweep
 		if arc.Clockwise {
 			theta = arc.StartAngle - frac*arc.Sweep
 		}
-		pts[k] = Vec3{
-			arc.Center[0] + arc.Radius*math.Cos(theta),
-			arc.Center[1] + arc.Radius*math.Sin(theta),
-			start[2] + dz*frac,
-		}
+		var pt Vec3
+		pt[uAxis] = arc.Center[0] + arc.Radius*math.Cos(theta)
+		pt[vAxis] = arc.Center[1] + arc.Radius*math.Sin(theta)
+		pt[wAxis] = start[wAxis] + dw*frac
+		pts[k] = pt
 	}
 	return pts
 }
@@ -155,7 +162,7 @@ func inspectMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveCl
 	}
 	if out.UnrecordedBlocks > 0 {
 		out.CoverageComplete = false
-		out.Warnings = append(out.Warnings, fmt.Sprintf("%d motion blocks have no interpreted path (unknown state, unsupported commands or 10,000-move output limit); see program issues.", out.UnrecordedBlocks))
+		out.Warnings = append(out.Warnings, fmt.Sprintf("%d motion blocks have no interpreted path (unknown state, unsupported commands or 100,000-move output limit); see program issues.", out.UnrecordedBlocks))
 	}
 	obstacles := Obstacles(s)
 	var stock Box
