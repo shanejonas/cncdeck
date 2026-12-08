@@ -9,11 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
-	"net/url"
 	"strings"
-	"time"
 
 	"cncdeck/carvera"
 )
@@ -22,9 +19,7 @@ const (
 	protocolVersionCurrent  = "2025-03-26"
 	protocolVersionFallback = "2024-11-05"
 
-	maxRPCBodyBytes        = 16 << 20 // 16 MiB per JSON-RPC message
-	maxCameraSnapshotBytes = 10 << 20 // 10 MiB per camera image
-	cameraFetchTimeout     = 5 * time.Second
+	maxRPCBodyBytes = 16 << 20 // 16 MiB per JSON-RPC message
 
 	rpcErrParse          = -32700
 	rpcErrInvalidRequest = -32600
@@ -397,46 +392,8 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcRespon
 
 // FetchCameraSnapshot retrieves a JPEG, PNG, or WebP image from rawURL with a
 // 5-second timeout and a 10 MiB size limit.
+// FetchCameraSnapshot retrieves a single image snapshot from the configured
+// HTTP/HTTPS snapshot URL or local USB camera (avfoundation: / v4l2:).
 func FetchCameraSnapshot(ctx context.Context, rawURL string) ([]byte, string, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, "", errors.New("camera snapshot URL must use http or https")
-	}
-	fetchCtx, cancel := context.WithTimeout(ctx, cameraFetchTimeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return nil, "", err
-	}
-	client := &http.Client{Timeout: cameraFetchTimeout}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, "", err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, "", fmt.Errorf("camera snapshot returned HTTP %d", resp.StatusCode)
-	}
-	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if err != nil {
-		return nil, "", errors.New("camera snapshot returned an invalid Content-Type header")
-	}
-	switch mediaType {
-	case "image/jpeg", "image/png", "image/webp":
-	default:
-		return nil, "", fmt.Errorf("camera snapshot returned unsupported Content-Type %q", mediaType)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCameraSnapshotBytes+1))
-	if err != nil {
-		return nil, "", err
-	}
-	if len(data) == 0 {
-		return nil, "", errors.New("camera snapshot response body was empty")
-	}
-	if len(data) > maxCameraSnapshotBytes {
-		return nil, "", errors.New("camera snapshot exceeds 10 MiB limit")
-	}
-	return data, mediaType, nil
+	return carvera.CaptureCameraSnapshot(ctx, rawURL)
 }

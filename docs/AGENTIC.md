@@ -426,7 +426,7 @@ When `--out` is omitted without `--json`, the rotated G-code is written to stdou
 
 ### Visual Checkpoints (`cncdeck vision`)
 
-When the daemon is started with `--camera-url`, CNCdeck captures and stores timestamped camera snapshots (up to 10 MiB, `image/jpeg`, `image/png`, or `image/webp`) tagged with lifecycle stage (`pre_probe`, `post_tool_change`, `pre_start`, `mid_cut`, `completed`, or `manual`), machine state, machine position, active tool, job ID, and operator notes:
+When the daemon is started with `--camera-url` (an `http://`/`https://` snapshot URL, macOS USB camera `avfoundation:0`, or Linux USB camera `v4l2:/dev/video0`), CNCdeck captures and stores timestamped camera snapshots (up to 10 MiB, `image/jpeg`, `image/png`, or `image/webp`) tagged with lifecycle stage (`pre_probe`, `post_tool_change`, `pre_start`, `mid_cut`, `completed`, or `manual`), machine state, machine position, active tool, job ID, and operator notes:
 
 - **HTTP endpoints:**
   - `GET /vision/checkpoints?job_id=...&limit=...` — list saved checkpoints

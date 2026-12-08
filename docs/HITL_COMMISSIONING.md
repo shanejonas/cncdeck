@@ -1,6 +1,6 @@
 # Carvera Air Hardware-in-the-Loop (HITL) Commissioning Guide
 
-This runbook defines the step-by-step online commissioning sequence for CNCdeck on a physical **Makera Carvera Air (`CA1`)** running **Carvera Community Firmware `2.2.0c`** (`MACHINE_IP:2222`, framed protocol) with an SMW fixture plate + smooth-insert vise, an **EXT-port SSR shop vacuum** (`M851`/`M852`), a **wireless 3D probe (`T999990`)**, and a dedicated USB webcam + mic attached to a dedicated local host next to the mill (using `--camera-url` and daemon-side `--audio-input`).
+This runbook defines the step-by-step online commissioning sequence for CNCdeck on a physical **Makera Carvera Air (`CA1`)** running **Carvera Community Firmware `2.2.0c`** (`MACHINE_IP:2222`, framed protocol) with an SMW fixture plate + smooth-insert vise, an **EXT-port SSR shop vacuum** (`M851`/`M852`), a **wired 3D touch probe**, and a dedicated USB webcam + mic attached to a dedicated local host next to the mill (using `--camera-url avfoundation:0` and daemon-side `--audio-input avfoundation::0`).
 
 > **Local Host Deployment**: Run `cncdeck serve` directly on a dedicated host next to the mill so daemon-side acoustic capture (`--audio-input`), live chatter auto-nudge (`M220`), and camera snapshots stay local to the enclosure USB webcam and work from any LAN browser or iPad over plain HTTP (no browser microphone prompt or HTTPS required). On macOS, grant **Microphone** and **Camera** permissions in **System Settings → Privacy & Security** to the host process (Terminal / `launchd` app or `sshd-keygen-wrapper` if launched over SSH); macOS returns `-120 dB` digital silence until Microphone permission is approved.
 
@@ -22,9 +22,9 @@ This runbook defines the step-by-step online commissioning sequence for CNCdeck 
    - `soft_endstop.x_min`, `soft_endstop.y_min`, `soft_endstop.z_min` (confirm `-302 / -212 / -121` and note whether positive max limits are configured)
    - `switch.extendout.output_pin` and `auto_ext_out` (for EXT SSR vacuum interaction)
    - `stop_on_cover_open` (previously `false` on `2.2.0c`)
-4. Start CNCdeck on the local host in read-only mode with the saved profile, enclosure webcam URL, and daemon audio capture (optional `--audio-input avfoundation::0` or leave blank to pick the USB webcam mic from the UI dropdown):
+4. Start CNCdeck on the local host in read-only mode with the saved profile, local USB webcam, and daemon audio capture (optional `--audio-input avfoundation::0` or leave blank to pick the USB webcam mic from the UI dropdown):
    ```sh
-   ./bin/cncdeck serve --listen 0.0.0.0:8080 --profile .cncdeck/air.json --camera-url http://127.0.0.1:8081/snapshot.jpg --audio-input avfoundation::0
+   ./bin/cncdeck serve --listen 0.0.0.0:8080 --profile .cncdeck/air.json --camera-url avfoundation:0 --audio-input avfoundation::0
    ```
 5. Verify in the Web UI (from a LAN browser or tablet at `http://HOST_LAN_IP:8080`): live status, TLO report agreement, enclosure camera snapshot, and `GET /camcraft/export` matching the real machine profile limits.
 
@@ -40,7 +40,7 @@ This runbook defines the step-by-step online commissioning sequence for CNCdeck 
    - **Cover**: open → closed → open (record exact polarity)
    - **Emergency Stop**: press → release (verify alarm state & clear path)
    - **Wired Z Touchplate**: touch tip to clip → release
-   - **Wireless 3D Probe**: deflect stylus gently → release (confirm wireless link & battery)
+   - **Wired 3D Touch Probe**: plug into probe jack, deflect stylus gently → release (confirm probe input transition)
 2. **EXT SSR Vacuum Commissioning** (`#machine` and `#pendant`):
    - Toggle EXT SSR ON (`M851 S100`) and OFF (`M852`).
    - Confirm physical SSR LED lights up, shop vacuum turns ON cleanly, `M852` turns it OFF, post-job cooldown timer stops vacuum after the configured delay, and pressing E-stop / Halt turns EXT output OFF.
@@ -70,7 +70,7 @@ This runbook defines the step-by-step online commissioning sequence for CNCdeck 
 
 ## Gate H3 — SMW Fixed-Jaw Indication, 3D Probe Calibration & Metrology (3D Probe Mounted)
 
-**Prerequisites**: Gate H2 passed. Mount SMW plate & vise (smooth inserts). Install wireless 3D probe (`T999990`). Re-confirm probe input triggers before starting motion. Keep probe feeds conservative (`F30–F60`).
+**Prerequisites**: Gate H2 passed. Mount SMW plate & vise (smooth inserts). Install and plug in the wired 3D touch probe. Re-confirm probe input triggers before starting motion. Keep probe feeds conservative (`F30–F60`).
 
 1. **Fixed-Jaw Indication (`--live-indication`)**: Walk through `#workspace` → *Vise & Stock Setup* fixed-jaw indication twice; confirm repeatability (`≤ 0.02 mm` position, `≤ 0.05°` yaw).
 2. **3D Probe Calibration (`#metrology`)**: Probe a known gauge ring or 1-2-3 block in X and Y; inspect effective ball diameter and XY runout; save calibration.

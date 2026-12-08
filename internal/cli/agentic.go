@@ -23,15 +23,11 @@ import (
 )
 
 func validateCameraURL(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
+	v, err := carvera.ValidateCameraSource(raw)
+	if err != nil {
+		return "", fmt.Errorf("--camera-url: %w", err)
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", errors.New("--camera-url must be an http:// or https:// URL")
-	}
-	return trimmed, nil
+	return v, nil
 }
 
 func (a *cli) apiRequest(base, method, endpoint string, body any, key, command string) error {
@@ -106,7 +102,7 @@ func (a *cli) mcpCommand(args []string) error {
 	sim := f.Bool("simulator", false, "run an embedded simulator controller in-process over stdio")
 	autonomy := f.String("autonomy", "", "initial autonomy level in --simulator mode")
 	db := f.String("db", "", "SQLite state file for --simulator mode (in-memory when omitted)")
-	cameraURL := f.String("camera-url", "", "optional HTTP/HTTPS shop camera snapshot URL for --simulator mode")
+	cameraURL := f.String("camera-url", "", "optional shop camera source (http(s):// snapshot URL, avfoundation:0, or v4l2:/dev/video0) for --simulator mode")
 	f.Usage = func() {
 		fmt.Fprintln(a.Err, "Usage: cncdeck mcp [--url URL] | cncdeck mcp --simulator [--autonomy LEVEL] [--db PATH] [--camera-url URL]")
 		f.PrintDefaults()

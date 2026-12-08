@@ -973,6 +973,22 @@ type dspState struct {
 	warnedSilent  bool
 }
 
+const (
+	audioNoiseGateMinDB = -52.0
+	audioNoiseGateMaxDB = -42.0
+)
+
+func applyChatterRMSFloor(chatterIndex, rmsDB float64) float64 {
+	if rmsDB <= audioNoiseGateMinDB {
+		return 0
+	}
+	if rmsDB >= audioNoiseGateMaxDB {
+		return chatterIndex
+	}
+	scale := (rmsDB - audioNoiseGateMinDB) / (audioNoiseGateMaxDB - audioNoiseGateMinDB)
+	return math.Round(chatterIndex*scale*100) / 100
+}
+
 func (d *dspState) processWindow(ctx context.Context, window []float64, now time.Time) {
 	mags := computeFFT2048(window)
 	if !d.hasSmoothed {
@@ -985,9 +1001,10 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 	}
 
 	rpm, flutes, threshold, autoNudge := d.am.effectiveParams()
-	chatterIndex, peakHz, toothHz := analyzeChatterSpectrum(d.smoothed[:], rpm, flutes)
-	chatterActive := chatterIndex >= threshold
 	rmsDB := computeRMSdB(window)
+	chatterIndex, peakHz, toothHz := analyzeChatterSpectrum(d.smoothed[:], rpm, flutes)
+	chatterIndex = applyChatterRMSFloor(chatterIndex, rmsDB)
+	chatterActive := chatterIndex >= threshold
 	bins := downsampleSpectrumBins(d.smoothed[:])
 
 	d.am.mu.Lock()

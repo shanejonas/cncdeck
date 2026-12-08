@@ -244,7 +244,14 @@ func (s Server) agenticRoutes(mux *http.ServeMux) {
 
 	// Camera Snapshot Proxy
 	mux.HandleFunc("GET /camera/status", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, map[string]bool{"configured": strings.TrimSpace(s.CameraSnapshotURL) != ""}, nil)
+		raw := strings.TrimSpace(s.CameraSnapshotURL)
+		out := map[string]any{"configured": raw != ""}
+		if raw != "" {
+			if backend, _, err := carvera.ParseCameraSource(raw); err == nil {
+				out["backend"] = backend
+			}
+		}
+		respond(w, out, nil)
 	})
 	mux.HandleFunc("GET /camera/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		rawURL := strings.TrimSpace(s.CameraSnapshotURL)

@@ -1,6 +1,7 @@
 package carvera
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,10 +27,13 @@ import (
 const (
 	visionCheckpointRecordKind = "vision-checkpoint"
 	visionFetchTimeout         = 5 * time.Second
+	visionUSBCaptureTimeout    = 10 * time.Second
 	visionMaxImageBytes        = 10 << 20 // 10 MiB
 	visionMaxNotesRunes        = 1000
 	visionMaxRefIDRunes        = 128
 )
+
+var usbCameraCaptureMu sync.Mutex
 
 // Visual checkpoint lifecycle stages.
 const (
@@ -227,16 +232,216 @@ func (c *Controller) deleteVisionImage(id, contentType string) {
 	_ = os.Remove(dst)
 }
 
-func fetchVisionImage(ctx context.Context, cameraURL string) ([]byte, string, error) {
-	u, err := url.Parse(strings.TrimSpace(cameraURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, "", errors.New("camera URL must use http or https")
+// ParseCameraSource validates a camera source configured on the daemon command line
+// and returns its backend ("http", "avfoundation", or "v4l2") and normalized spec.
+func ParseCameraSource(raw string) (backend, spec string, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", errors.New("camera source is empty")
+	}
+	if len(trimmed) > 512 {
+		return "", "", errors.New("camera source exceeds 512 characters")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", "", errors.New("camera source contains invalid control characters")
+		}
 	}
 
+	switch {
+	case strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://"):
+		u, parseErr := url.Parse(trimmed)
+		if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return "", "", errors.New("camera URL must be a valid http:// or https:// URL")
+		}
+		return "http", u.String(), nil
+	case strings.HasPrefix(trimmed, "avfoundation:"):
+		spec = strings.TrimSpace(strings.TrimPrefix(trimmed, "avfoundation:"))
+		if err := validateUSBCameraSpec("avfoundation", spec); err != nil {
+			return "", "", err
+		}
+		return "avfoundation", normalizeAVFoundationVideoSpec(spec), nil
+	case strings.HasPrefix(trimmed, "v4l2:"):
+		spec = strings.TrimSpace(strings.TrimPrefix(trimmed, "v4l2:"))
+		if err := validateUSBCameraSpec("v4l2", spec); err != nil {
+			return "", "", err
+		}
+		return "v4l2", spec, nil
+	default:
+		return "", "", errors.New("camera source must use http://, https://, avfoundation:, or v4l2:")
+	}
+}
+
+// ValidateCameraSource validates an optional camera source string. An empty
+// string is allowed and indicates no camera is configured.
+func ValidateCameraSource(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if _, _, err := ParseCameraSource(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+func validateUSBCameraSpec(backend, spec string) error {
+	if spec == "" {
+		return fmt.Errorf("%s camera device specification is empty", backend)
+	}
+	if len(spec) > 128 {
+		return fmt.Errorf("%s camera device specification exceeds 128 characters", backend)
+	}
+	if strings.HasPrefix(spec, "-") {
+		return errors.New("camera device specification must not start with '-'")
+	}
+	if strings.Contains(spec, "://") {
+		return errors.New("camera device specification must not contain a URI scheme")
+	}
+	return nil
+}
+
+func normalizeAVFoundationVideoSpec(spec string) string {
+	// If only a video device index/name is supplied (e.g. "0" or "GENERAL Webcam"),
+	// append ":none" so ffmpeg opens only video and does not grab the microphone.
+	if !strings.Contains(spec, ":") {
+		return spec + ":none"
+	}
+	return spec
+}
+
+// CaptureCameraSnapshot fetches or captures a single image frame from an HTTP/HTTPS
+// snapshot URL or a local USB camera (avfoundation: on macOS, v4l2: on Linux).
+func CaptureCameraSnapshot(ctx context.Context, cameraSource string) ([]byte, string, error) {
+	backend, spec, err := ParseCameraSource(cameraSource)
+	if err != nil {
+		return nil, "", err
+	}
+	switch backend {
+	case "http":
+		return fetchHTTPVisionImage(ctx, spec)
+	case "avfoundation", "v4l2":
+		return captureUSBCameraJPEG(ctx, backend, spec)
+	default:
+		return nil, "", fmt.Errorf("unsupported camera backend %q", backend)
+	}
+}
+
+func captureUSBCameraJPEG(ctx context.Context, backend, spec string) ([]byte, string, error) {
+	ffmpegPath, err := findFFmpegBinary()
+	if err != nil {
+		return nil, "", fmt.Errorf("ffmpeg is required for %s camera capture: %w", backend, err)
+	}
+
+	usbCameraCaptureMu.Lock()
+	defer usbCameraCaptureMu.Unlock()
+
+	if backend == "avfoundation" {
+		// Most UVC webcams on macOS require an explicit framerate and uyvy422 pixel format.
+		data, firstErr := runFFmpegCameraFrame(ctx, ffmpegPath, []string{
+			"-nostdin",
+			"-loglevel", "error",
+			"-f", "avfoundation",
+			"-framerate", "30",
+			"-video_size", "640x480",
+			"-pixel_format", "uyvy422",
+			"-i", spec,
+			"-frames:v", "1",
+			"-q:v", "4",
+			"-f", "image2pipe",
+			"-vcodec", "mjpeg",
+			"pipe:1",
+		})
+		if firstErr == nil {
+			return data, "image/jpeg", nil
+		}
+		// Fallback to letting ffmpeg negotiate default device resolution/pixel format.
+		if ctx.Err() == nil {
+			if fallbackData, fallbackErr := runFFmpegCameraFrame(ctx, ffmpegPath, []string{
+				"-nostdin",
+				"-loglevel", "error",
+				"-f", "avfoundation",
+				"-framerate", "30",
+				"-i", spec,
+				"-frames:v", "1",
+				"-q:v", "4",
+				"-f", "image2pipe",
+				"-vcodec", "mjpeg",
+				"pipe:1",
+			}); fallbackErr == nil {
+				return fallbackData, "image/jpeg", nil
+			}
+		}
+		return nil, "", firstErr
+	}
+
+	data, err := runFFmpegCameraFrame(ctx, ffmpegPath, []string{
+		"-nostdin",
+		"-loglevel", "error",
+		"-f", "v4l2",
+		"-i", spec,
+		"-frames:v", "1",
+		"-q:v", "4",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"pipe:1",
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return data, "image/jpeg", nil
+}
+
+func runFFmpegCameraFrame(ctx context.Context, ffmpegPath string, args []string) ([]byte, error) {
+	capCtx, cancel := context.WithTimeout(ctx, visionUSBCaptureTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(capCtx, ffmpegPath, args...)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg camera stdout pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start ffmpeg camera capture: %w", err)
+	}
+
+	data, readErr := io.ReadAll(io.LimitReader(stdout, visionMaxImageBytes+1))
+	waitErr := cmd.Wait()
+	if errors.Is(capCtx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("camera capture timed out after %s: %w", visionUSBCaptureTimeout, context.DeadlineExceeded)
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("camera capture failed: %s", msg)
+		}
+		return nil, fmt.Errorf("camera capture failed: %w", waitErr)
+	}
+	if len(data) == 0 {
+		return nil, errors.New("camera capture returned an empty image")
+	}
+	if len(data) > visionMaxImageBytes {
+		return nil, errors.New("camera image exceeds 10 MiB limit")
+	}
+	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
+		return nil, errors.New("camera capture did not produce a valid JPEG image")
+	}
+	return data, nil
+}
+
+func fetchHTTPVisionImage(ctx context.Context, cameraURL string) ([]byte, string, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, visionFetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, cameraURL, nil)
 	if err != nil {
 		return nil, "", err
 	}
@@ -270,6 +475,10 @@ func fetchVisionImage(ctx context.Context, cameraURL string) ([]byte, string, er
 		return nil, "", errors.New("camera image exceeds 10 MiB limit")
 	}
 	return data, mediaType, nil
+}
+
+func fetchVisionImage(ctx context.Context, cameraURL string) ([]byte, string, error) {
+	return CaptureCameraSnapshot(ctx, cameraURL)
 }
 
 // CaptureVisualCheckpoint fetches a camera snapshot from cameraURL (5-second timeout,

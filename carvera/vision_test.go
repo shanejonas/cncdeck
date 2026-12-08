@@ -382,3 +382,52 @@ func TestVisionRejectsInvalidInputsAndContentTypes(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCameraSourceAndUSBCameraValidation(t *testing.T) {
+	validCases := []struct {
+		raw         string
+		wantBackend string
+		wantSpec    string
+	}{
+		{"http://cam.local:8081/snap.jpg", "http", "http://cam.local:8081/snap.jpg"},
+		{"https://cam.local/latest.png", "http", "https://cam.local/latest.png"},
+		{"avfoundation:0", "avfoundation", "0:none"},
+		{"avfoundation:0:none", "avfoundation", "0:none"},
+		{"avfoundation:GENERAL Webcam", "avfoundation", "GENERAL Webcam:none"},
+		{"v4l2:/dev/video0", "v4l2", "/dev/video0"},
+	}
+	for _, tc := range validCases {
+		backend, spec, err := ParseCameraSource(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseCameraSource(%q) unexpected error: %v", tc.raw, err)
+		}
+		if backend != tc.wantBackend || spec != tc.wantSpec {
+			t.Fatalf("ParseCameraSource(%q) = (%q, %q), want (%q, %q)", tc.raw, backend, spec, tc.wantBackend, tc.wantSpec)
+		}
+		if got, err := ValidateCameraSource(tc.raw); err != nil || got != tc.raw {
+			t.Fatalf("ValidateCameraSource(%q) = (%q, %v)", tc.raw, got, err)
+		}
+	}
+
+	if got, err := ValidateCameraSource("   "); err != nil || got != "" {
+		t.Fatalf("ValidateCameraSource(empty) = (%q, %v), want empty nil", got, err)
+	}
+
+	invalidCases := []string{
+		"",
+		"ftp://cam.local/snap.jpg",
+		"file:///etc/passwd",
+		"http://",
+		"avfoundation:",
+		"avfoundation:-loglevel",
+		"avfoundation:http://127.0.0.1:8080/a",
+		"v4l2:",
+		"v4l2:-i",
+		"v4l2:/dev/video0\n-f",
+	}
+	for _, bad := range invalidCases {
+		if _, _, err := ParseCameraSource(bad); err == nil {
+			t.Fatalf("ParseCameraSource(%q) expected error, got nil", bad)
+		}
+	}
+}

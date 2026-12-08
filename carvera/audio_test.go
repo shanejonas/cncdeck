@@ -364,6 +364,17 @@ func TestAudioDeviceParsers(t *testing.T) {
 		t.Fatalf("unexpected AVFoundation device 1: %+v", avfDevs[1])
 	}
 
+	// Verify quiet-room RMS floor suppresses USB mic self-noise without dulling loud cuts.
+	if got := applyChatterRMSFloor(90.0, -55.0); got != 0 {
+		t.Fatalf("expected 0 at -55 dB, got %.2f", got)
+	}
+	if got := applyChatterRMSFloor(90.0, -47.0); math.Abs(got-45.0) > 0.01 {
+		t.Fatalf("expected 45.0 at -47 dB midpoint, got %.2f", got)
+	}
+	if got := applyChatterRMSFloor(90.0, -28.0); got != 90.0 {
+		t.Fatalf("expected unattenuated 90.0 at -28 dB, got %.2f", got)
+	}
+
 	alsaOut := `
 **** List of CAPTURE Hardware Devices ****
 card 1: Webcam [USB Webcam], device 0: USB Audio [USB Audio]
