@@ -659,9 +659,23 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			for i, pt := range g54Pts {
 				stockPts[i] = setup.Stock.Pose.Inverse(setup.WorkOrigin.Apply(pt))
 			}
-			dz := endG54[2] - startG54[2]
-			xyLen = m.Arc.Radius * m.Arc.Sweep
-			pathLen = math.Hypot(xyLen, dz)
+			wAxis := 2
+			switch m.Arc.Plane {
+			case "G18":
+				wAxis = 1
+			case "G19":
+				wAxis = 0
+			}
+			dw := endG54[wAxis] - startG54[wAxis]
+			arcLen := m.Arc.Radius * m.Arc.Sweep
+			pathLen = math.Hypot(arcLen, dw)
+			if m.Arc.Plane == "G18" || m.Arc.Plane == "G19" {
+				for i := 0; i < len(stockPts)-1; i++ {
+					xyLen += math.Hypot(stockPts[i+1][0]-stockPts[i][0], stockPts[i+1][1]-stockPts[i][1])
+				}
+			} else {
+				xyLen = arcLen
+			}
 		} else {
 			a := setup.Stock.Pose.Inverse(startPlate)
 			b := setup.Stock.Pose.Inverse(endPlate)
@@ -705,12 +719,20 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 				if a[2] >= sz && b[2] >= sz {
 					continue
 				}
+				ca, cb, ok := clipSegmentXY(a, b, -halfSX-radius, halfSX+radius, -halfSY-radius, halfSY+radius)
+				if !ok {
+					continue
+				}
+				a, b = ca, cb
 				segXY := math.Hypot(b[0]-a[0], b[1]-a[1])
 				steps := 1
 				if segXY > 0 {
 					steps = int(math.Ceil(segXY / maxStep))
 					if steps < 1 {
 						steps = 1
+					}
+					if steps > 100000 {
+						steps = 100000
 					}
 				}
 				for k := 0; k <= steps; k++ {
@@ -805,20 +827,33 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 				moveXYTraveled += segXY
 				continue
 			}
-			hasLateral := segXY > 1e-9
+			ca, cb, ok := clipSegmentXY(a, b, -halfSX-radius, halfSX+radius, -halfSY-radius, halfSY+radius)
+			if !ok {
+				moveXYTraveled += segXY
+				continue
+			}
+			preClipDist := math.Hypot(ca[0]-a[0], ca[1]-a[1])
+			postClipDist := math.Hypot(b[0]-cb[0], b[1]-cb[1])
+			moveXYTraveled += preClipDist
+			a, b = ca, cb
+			clippedXY := math.Hypot(b[0]-a[0], b[1]-a[1])
+			hasLateral := clippedXY > 1e-9
 			var fx, fy, latHalf, stepDist float64
 			if hasLateral {
-				fx = (b[0] - a[0]) / segXY
-				fy = (b[1] - a[1]) / segXY
+				fx = (b[0] - a[0]) / clippedXY
+				fy = (b[1] - a[1]) / clippedXY
 				latHalf = 0.5 * (dx*math.Abs(fy) + dy*math.Abs(fx))
 			}
 			steps := 1
-			if segXY > 0 {
-				steps = int(math.Ceil(segXY / maxStep))
+			if clippedXY > 0 {
+				steps = int(math.Ceil(clippedXY / maxStep))
 				if steps < 1 {
 					steps = 1
 				}
-				stepDist = segXY / float64(steps)
+				if steps > 100000 {
+					steps = 100000
+				}
+				stepDist = clippedXY / float64(steps)
 			}
 			kStart := 0
 			if s > 0 {
@@ -938,6 +973,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					}
 				}
 			}
+			moveXYTraveled += postClipDist
 		}
 
 		totalRemovedVol += moveRemovedVol
@@ -1221,4 +1257,46 @@ func footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY float64, nx, n
 		iyMax = ny - 1
 	}
 	return ixMin, ixMax, iyMin, iyMax
+}
+
+// clipSegmentXY clips 3D segment (a, b) in XY against [minX, maxX] x [minY, maxY]
+// using Liang-Barsky, interpolating Z linearly so out-of-stock moves do not loop.
+func clipSegmentXY(a, b Vec3, minX, maxX, minY, maxY float64) (Vec3, Vec3, bool) {
+	dx := b[0] - a[0]
+	dy := b[1] - a[1]
+	t0, t1 := 0.0, 1.0
+	clipEdge := func(p, q float64) bool {
+		if math.Abs(p) < 1e-12 {
+			return q >= 0
+		}
+		r := q / p
+		if p < 0 {
+			if r > t1 {
+				return false
+			}
+			if r > t0 {
+				t0 = r
+			}
+		} else {
+			if r < t0 {
+				return false
+			}
+			if r < t1 {
+				t1 = r
+			}
+		}
+		return true
+	}
+	if !clipEdge(-dx, a[0]-minX) || !clipEdge(dx, maxX-a[0]) ||
+		!clipEdge(-dy, a[1]-minY) || !clipEdge(dy, maxY-a[1]) {
+		return Vec3{}, Vec3{}, false
+	}
+	lerp := func(t float64) Vec3 {
+		return Vec3{
+			a[0] + dx*t,
+			a[1] + dy*t,
+			a[2] + (b[2]-a[2])*t,
+		}
+	}
+	return lerp(t0), lerp(t1), true
 }

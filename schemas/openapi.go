@@ -323,7 +323,7 @@ func buildPaths() map[string]any {
 					idPath,
 					pathParam("action", "Job control action", map[string]any{
 						"type": "string",
-						"enum": []string{"start", "pause", "resume", "abort"},
+						"enum": []string{"start", "pause", "resume", "abort", "cancel"},
 					}),
 					idempotencyHeader,
 				},
@@ -815,47 +815,83 @@ func buildPaths() map[string]any {
 				map[string]any{"200": jsonResponse("3D dexel cut simulation result", schemaRef("CutSimResult"))}),
 		},
 		"/workspace/optimize-feed": map[string]any{
-			"post": op("Workspace & Simulation", "optimizeFeed", "Optimize G-code feed rates using dexel engagement",
-				"Uses 3D dexel material engagement and Carvera Air 200 W spindle limits to scale cutting feed rates per move, throttling heavy engagement spikes and speeding up light passes.",
+			"post": op("Workspace & Simulation", "optimizeFeed", "Optimize G-code feed rates using dexel cutting physics",
+				"Uses 3D dexel engagement, Kienzle cutting force, cantilever tool deflection, and Carvera Air 200 W spindle limits to scale cutting feed rates per move while preserving exact geometry.",
 				nil,
 				jsonRequestBody("Feed-rate optimization request", map[string]any{
-					"type":     "object",
-					"required": []string{"program"},
+					"type": "object",
 					"properties": map[string]any{
-						"program":                stringType(),
-						"material":               stringType(),
-						"resolution_mm":          numberType(),
-						"target_mrr_mm3_per_sec": numberType(),
-						"min_feed_scale":         numberType(),
-						"max_feed_scale":         numberType(),
-						"use_tool_library":       boolType(),
+						"gcode":                 stringType(),
+						"program":               stringType(),
+						"material":              stringType(),
+						"cell_mm":               numberType(),
+						"resolution_mm":         numberType(),
+						"max_cutting_force_n":   numberType(),
+						"max_deflection_mm":     numberType(),
+						"max_spindle_power_w":   numberType(),
+						"target_engagement_deg": numberType(),
+						"min_feed_scale":        numberType(),
+						"max_feed_scale":        numberType(),
+						"use_tool_library":      boolType(),
 					},
 				}, true),
 				map[string]any{"200": jsonResponse("Optimized G-code and feed summary", schemaRef("FeedOptimizeResult"))}),
 		},
-		"/workspace/simulate-multi-op": map[string]any{
-			"post": op("Workspace & Simulation", "simulateMultiOpIPS", "Run multi-operation Op2 in-process stock (IPS) simulation",
-				"Chains sequential machining operations (such as Op1 and flipped/re-oriented Op2) by carrying the resulting in-process stock (IPS) dexel state across setups.",
+		"/workspace/simulate-op2": map[string]any{
+			"post": op("Workspace & Simulation", "simulateOp2Flip", "Simulate two-sided Op 1 to Op 2 flip and breakthrough",
+				"Simulates Op 1 dexel removal, converts to a two-sided in-process stock, flips 180 degrees around X or Y, and simulates Op 2 facing/contour removal to report breakthrough cells and final thickness.",
 				nil,
-				jsonRequestBody("Multi-operation IPS simulation request", map[string]any{
+				jsonRequestBody("Two-sided Op 2 flip simulation request", map[string]any{
 					"type":     "object",
-					"required": []string{"operations"},
+					"required": []string{"op1_gcode", "op2_gcode"},
 					"properties": map[string]any{
-						"material":      stringType(),
-						"resolution_mm": numberType(),
-						"operations": arrayOf(map[string]any{
-							"type":     "object",
-							"required": []string{"name", "program"},
-							"properties": map[string]any{
-								"name":       stringType(),
-								"program":    stringType(),
-								"flip_axis":  map[string]any{"type": "string", "enum": []string{"none", "x", "y"}},
-								"rotate_deg": numberType(),
-							},
-						}),
+						"op1_gcode":        stringType(),
+						"op2_gcode":        stringType(),
+						"flip_axis":        map[string]any{"type": "string", "enum": []string{"X", "Y"}},
+						"op2_z_offset_mm":  numberType(),
+						"material":         stringType(),
+						"cell_mm":          numberType(),
+						"use_tool_library": boolType(),
 					},
 				}, true),
-				map[string]any{"200": jsonResponse("Multi-op IPS simulation result", schemaRef("MultiOpSimResult"))}),
+				map[string]any{"200": jsonResponse("Op 1, flipped two-sided stock, and Op 2 simulation result", freeObject())}),
+		},
+		"/workspace/fixtures/export.stl": map[string]any{
+			"get": op("Workspace & Simulation", "exportWorkspaceFixturesSTL", "Export active workspace fixtures as binary STL",
+				"Exports active workspace plate, vise, and clamp meshes transformed into G54 coordinates as binary STL.",
+				nil, nil,
+				map[string]any{
+					"200": map[string]any{
+						"description": "Binary STL mesh of active fixtures",
+						"content": map[string]any{
+							"application/octet-stream": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
+						},
+					},
+				}),
+		},
+		"/workspace/dexel/export.stl": map[string]any{
+			"post": op("Workspace & Simulation", "exportDexelSTL", "Simulate a cut and export the machined stock as binary STL",
+				"Runs 3D dexel material removal and streams the resulting watertight machined billet as a binary STL file.",
+				nil,
+				jsonRequestBody("Dexel STL export request", map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"gcode":            stringType(),
+						"program":          stringType(),
+						"material":         stringType(),
+						"cell_mm":          numberType(),
+						"resolution_mm":    numberType(),
+						"use_tool_library": boolType(),
+					},
+				}, true),
+				map[string]any{
+					"200": map[string]any{
+						"description": "Watertight binary STL mesh of machined stock",
+						"content": map[string]any{
+							"application/octet-stream": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
+						},
+					},
+				}),
 		},
 
 		// ---------------------------------------------------------------------
@@ -1029,7 +1065,7 @@ func buildPaths() map[string]any {
 				[]map[string]any{
 					pathParam("action", "Manual action name", map[string]any{
 						"type": "string",
-						"enum": []string{"jog", "home", "clear-alarm", "ext-on", "ext-off"},
+						"enum": []string{"jog", "home", "clear-alarm", "ext"},
 					}),
 					idempotencyHeader,
 				},
@@ -1196,8 +1232,9 @@ func buildPaths() map[string]any {
 					"type":     "object",
 					"required": []string{"command"},
 					"properties": map[string]any{
-						"command":   stringType(),
-						"confirmed": boolType(),
+						"command":       stringType(),
+						"confirmed":     boolType(),
+						"allow_spindle": boolType(),
 					},
 				}, true),
 				map[string]any{"200": jsonResponse("MDI execution result", freeObject())}),
@@ -1455,18 +1492,19 @@ func buildPaths() map[string]any {
 					},
 				})}),
 		},
-		"/metrology/rotate-gcode": map[string]any{
+		"/gcode/rotate": map[string]any{
 			"post": op("Metrology", "rotateGCodeXY", "Rotate G-code XY coordinates to match stock skew angle",
-				"Transforms XY linear and arc coordinates (including I/J centers) around an optional pivot point by angle_deg to compensate for probed stock misalignment.",
+				"Transforms XY linear and G17 arc coordinates (including I/J centers) around an origin by angle_degrees while leaving G53 machine moves untouched.",
 				nil,
 				jsonRequestBody("XY G-code rotation request", map[string]any{
 					"type":     "object",
-					"required": []string{"program", "angle_deg"},
+					"required": []string{"gcode", "angle_degrees"},
 					"properties": map[string]any{
-						"program":   stringType(),
-						"angle_deg": numberType(),
-						"pivot_x":   numberType(),
-						"pivot_y":   numberType(),
+						"gcode":         stringType(),
+						"program":       stringType(),
+						"origin_x":      numberType(),
+						"origin_y":      numberType(),
+						"angle_degrees": numberType(),
 					},
 				}, true),
 				map[string]any{"200": jsonResponse("Rotated G-code program and summary", schemaRef("RotateGCodeResult"))}),
@@ -1513,10 +1551,18 @@ func buildPaths() map[string]any {
 		// ---------------------------------------------------------------------
 		"/vision/checkpoints": map[string]any{
 			"get": op("Vision & Camera", "listVisualCheckpoints", "List captured visual checkpoints",
-				"Returns visual checkpoint metadata ordered newest first, optionally filtered by job_id.",
-				[]map[string]any{queryParam("job_id", "Optional job ID filter", false, stringType())},
+				"Returns visual checkpoint metadata ordered newest first, optionally filtered by job_id and limited by limit.",
+				[]map[string]any{
+					queryParam("job_id", "Optional job ID filter", false, stringType()),
+					queryParam("limit", "Optional maximum checkpoints to return", false, integerType()),
+				},
 				nil,
 				map[string]any{"200": jsonResponse("Visual checkpoints", arrayOf(schemaRef("VisualCheckpoint")))}),
+			"post": op("Vision & Camera", "createVisualCheckpoint", "Capture a visual checkpoint from the configured camera",
+				"Fetches a JPEG, PNG, or WebP frame from the server-configured camera URL (5-second timeout, 10 MiB max), persists image bytes and SQLite metadata, and publishes a vision_checkpoint SSE event.",
+				nil,
+				jsonRequestBody("Visual checkpoint capture metadata", schemaRef("CaptureCheckpointRequest"), false),
+				map[string]any{"201": jsonResponse("Captured visual checkpoint", schemaRef("VisualCheckpoint"))}),
 		},
 		"/vision/checkpoints/capture": map[string]any{
 			"post": op("Vision & Camera", "captureVisualCheckpoint", "Capture a visual checkpoint from the configured camera",

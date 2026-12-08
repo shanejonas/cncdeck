@@ -78,7 +78,7 @@ const {chromium} = require(process.env.CNCDECK_PLAYWRIGHT_MODULE || 'playwright'
     await page.getByRole('link',{name:'Continue to job'}).click();
     await page.locator('.job-setup').getByText(/Stock X .* Y 149.890 mm/).waitFor();
     const nav=page.getByRole('navigation',{name:'Primary navigation'});
-    assert.deepEqual(await nav.getByRole('link').evaluateAll(links=>links.slice(0,3).map(link=>link.dataset.page)),['machine','workspace','files']);
+    assert.deepEqual(await nav.getByRole('link').evaluateAll(links=>links.slice(0,5).map(link=>link.dataset.page)),['machine','pendant','files','simulate','workspace']);
 
     const good = 'G21 G90 G54\nT3 M6\nG0 Z10\nG0 X30 Y30\nS1000 M3\nG1 Z-0.1 F100\nG1 X35\nG0 Z10\nM5\nM30\n';
     const job = await upload('part.nc',good);

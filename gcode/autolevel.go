@@ -443,7 +443,12 @@ func WarpGCode(data []byte, grid SurfaceGrid, maxSegmentMM float64) ([]byte, War
 		}
 
 		// Subdivide G1 move into equal XY segments of at most maxSegmentMM.
-		steps := int(math.Ceil(distXY / maxSegmentMM))
+		const maxWarpOutputLines = 250000
+		stepsFloat := math.Ceil(distXY / maxSegmentMM)
+		if math.IsNaN(stepsFloat) || math.IsInf(stepsFloat, 0) || stepsFloat > maxWarpOutputLines || int64(len(outLines))+int64(stepsFloat) > maxWarpOutputLines {
+			return nil, WarpReport{}, fmt.Errorf("autolevel warp exceeded maximum output limit of %d lines (move length %.1f mm with segment %.3f mm)", maxWarpOutputLines, distXY, maxSegmentMM)
+		}
+		steps := int(stepsFloat)
 		if steps < 2 {
 			steps = 2
 		}

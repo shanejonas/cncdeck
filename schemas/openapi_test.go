@@ -68,7 +68,9 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 		"/workspace/workholding/mesh-clearance":  {"post"},
 		"/workspace/simulate-cut":                {"post"},
 		"/workspace/optimize-feed":               {"post"},
-		"/workspace/simulate-multi-op":           {"post"},
+		"/workspace/simulate-op2":                {"post"},
+		"/workspace/fixtures/export.stl":         {"get"},
+		"/workspace/dexel/export.stl":            {"post"},
 
 		// Tool Library, Autonomy, Approvals, Setup Sheets
 		"/tool-library":                       {"get"},
@@ -116,7 +118,7 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 		"/metrology/surface-maps":          {"get"},
 		"/metrology/surface-maps/{id}":     {"get"},
 		"/metrology/surface-maps/{id}/warp": {"post"},
-		"/metrology/rotate-gcode":          {"post"},
+		"/gcode/rotate":                     {"post"},
 
 		// CamCraft
 		"/camcraft/export":         {"get"},
@@ -125,7 +127,7 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 		"/camcraft/fixtures.stl":   {"get"},
 
 		// Vision & Camera
-		"/vision/checkpoints":            {"get"},
+		"/vision/checkpoints":            {"get", "post"},
 		"/vision/checkpoints/capture":    {"post"},
 		"/vision/checkpoints/{id}":       {"get"},
 		"/vision/checkpoints/{id}/image": {"get"},

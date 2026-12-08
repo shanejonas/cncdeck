@@ -24,7 +24,7 @@ type ManualRequest struct {
 }
 
 func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest, key string) (Record, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
 	if !q.Confirmed {
@@ -55,7 +55,19 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 	}
 	profile, err := c.profileFor(r.Identity)
 	if err != nil {
-		return Record{}, err
+		if c.cfg.Capability == Simulation {
+			xMin, yMin, zMin := -302.0, -212.0, -121.0
+			xMax, yMax, zMax := 0.0, 0.0, 20.0
+			profile = MachineProfile{
+				Axes: map[string]AxisLimits{
+					"X": {Minimum: &xMin, Maximum: &xMax},
+					"Y": {Minimum: &yMin, Maximum: &yMax},
+					"Z": {Minimum: &zMin, Maximum: &zMax},
+				},
+			}
+		} else {
+			return Record{}, err
+		}
 	}
 	if err = checkManualState(r, action); err != nil {
 		return Record{}, err

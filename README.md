@@ -476,14 +476,22 @@ and TLS termination are outside the current scope.
 
 ## Development and current validation
 
+Run the unified offline validation pipeline (Go build, `go vet`, `go test -race`, frontend JS syntax check, strict CSP audit, plain-language audit, and the 6-scenario Playwright E2E suite against local simulators):
+
+```sh
+./scripts/validate-offline.sh
+```
+
+Or run individual checks directly:
+
 ```sh
 go test -race ./...
 go vet ./...
 go test ./protocol -run '^$' -fuzz FuzzDecoder -fuzztime 5s
 CGO_ENABLED=0 go build -o bin/cncdeck ./cmd/cncdeck
-# Optional browser workflow tests; launch only their own simulators:
+# Unified Playwright E2E suite (supports --only SCENARIO and --list):
 uv run --with playwright playwright install chromium
-uv run --with playwright python tests/web_smoke.py
+uv run --with playwright python3 tests/e2e_suite.py
 ```
 
 Behavioral coverage includes framing corruption/fragmentation, arbitrary binary

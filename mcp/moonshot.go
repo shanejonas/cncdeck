@@ -347,11 +347,16 @@ func (s *Server) registerMoonshotTools() {
 				return toolErrMsg(err.Error())
 			}
 			outDir := strings.TrimSpace(args.OutDir)
-			action := carvera.ActionRead
 			if outDir != "" {
-				action = carvera.ActionPlan
+				pol, err := s.ctrl.Autonomy()
+				if err != nil {
+					return toolErrMsg(err.Error())
+				}
+				if pol.Level == carvera.AutonomyObserve {
+					return toolErrMsg("export_camcraft_context with out_dir writes files to disk and is not permitted in observe autonomy mode; omit out_dir for read-only JSON export")
+				}
 			}
-			if ok, res := s.gateAction(action, "", "", "", nil, nil); !ok {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
 				return res
 			}
 

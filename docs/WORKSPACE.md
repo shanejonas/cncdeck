@@ -389,22 +389,25 @@ There is no workspace endpoint for physical execution or applying a work origin.
 fixture/probe collisions, failure cases, model checksums, mesh validation, revisions,
 and zero workspace wire commands on a read-only connection. `go vet ./...` checks Go.
 
-`tests/workspace_smoke.cjs` starts its own temporary simulator. It uses Playwright
-and an installed Chromium, checks authentication, editing, simulation, STL import,
-view lifecycle and mobile layout, and does not accept a hardware URL.
+`scripts/validate-offline.sh` runs the full offline pipeline, including the
+unified Playwright E2E suite in `tests/e2e_suite.py` (scenarios
+`workspace_fixtures` and `simulate_cockpit`). Each scenario starts its own
+temporary simulator, checks authentication, editing, save/dirty/revert state,
+jaw orientation and grouped 90° rotation, indication/re-measurement, independent
+adjustable selection, explicit stock placement, simulated clamping and stock
+probing, invalidation, both-jaw preview/commit isolation, physical-clamp locks,
+workholding clamps persistence, G2/G3 program clearance preflight, local STL
+conversion/cache, 3D cut simulation/OptiPath/Op 2 Flip/CamCraft export, view
+lifecycle, orange theme, and mobile layout, and never accepts a hardware URL.
 
 ```sh
-CNCDECK_PLAYWRIGHT_MODULE=/path/to/node_modules/playwright \
-CNCDECK_TEST_BROWSER='/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' \
-node tests/workspace_smoke.cjs
+./scripts/validate-offline.sh
+
+# Or run only the workspace and 3D simulation browser scenarios:
+uv run --with playwright python3 tests/e2e_suite.py --only workspace_fixtures,simulate_cockpit
 ```
 
-`tests/jaws_smoke.cjs` (also available through `tests/fixtures_smoke.cjs`) starts
-its own simulator and verifies real canvas hole picking, indication/re-measurement,
-independent adjustable selection, explicit stock placement, simulated clamping and
-stock probing, invalidation, both-jaw preview/commit isolation, physical-clamp locks,
-save/reload, the fixed-first and recurring-stock journeys, smooth inserts, grouped
-rotation, expanded workspace height, clearance-panel spacing, the orange theme and
-narrow-screen layout. Run it with the same browser
-variables. Go tests additionally cover all four mounting rotations, slot limits,
-no-fit constraints, stale/tampered candidates, migration and persistent history.
+Go tests additionally cover all four mounting rotations, slot limits, no-fit
+constraints, stale/tampered candidates, migration, persistent history, and the
+live indication/machining browser harnesses (`tests/jaw_indication_smoke.cjs`
+and `tests/machining_smoke.cjs`).

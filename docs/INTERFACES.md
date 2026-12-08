@@ -111,30 +111,36 @@ when maintaining a long-lived SSE client.
 
 Go tests cover human/JSON output, help and argument order, artifact preservation,
 event formatting, same-origin/token checks, unexpected Host headers, and rejection
-of physical motion through browser requests. The browser test starts independent
-simulators on random loopback ports, from temporary working directories. It
-checks backup/profile/diff, TLO comparison, a failed constant-input test, G-code
-inspection/preflight, exact file readback/deletion, release fixtures, mobile
-layout, disconnect state, and token login/logout. It accepts no hardware target.
+of physical motion through browser requests. The unified offline validation runner
+(`scripts/validate-offline.sh`) runs the Go build, `go vet`, `go test -race`,
+frontend JS syntax checks, strict CSP audit, plain-language audit, and the
+6-scenario Playwright E2E suite (`tests/e2e_suite.py`).
+
+`tests/e2e_suite.py` starts isolated simulators on random loopback ports from
+temporary working directories and accepts no hardware target. Its scenarios
+(`auth`, `workspace_fixtures`, `simulate_cockpit`, `machine_chatter_vision`,
+`metrology_tools_sheets`, `agent_pendant`) cover all-interface no-token defaults,
+explicit `--require-api-token` and `--require-api-token=false`, missing-token
+startup errors, API/CLI access, browser login/reload/logout, same-origin checks,
+API-only mode, backups/profiles/diffs, TLO comparison, constant-input failure,
+G-code inspection/preflight, exact file readback/deletion, release fixtures,
+live overrides/MDI/EXT vacuum/telemetry/vision/acoustic chatter FFT, 3D cut
+simulation/OptiPath/Op 2 Flip/CamCraft export, tool library, setup sheets,
+metrology XY rotation, MCP approvals, and the touchscreen/gamepad pendant.
 
 ```sh
-go test -race ./...
-go vet ./...
-CGO_ENABLED=0 go build -o bin/cncdeck ./cmd/cncdeck
+./scripts/validate-offline.sh
+
+# Or run the Playwright E2E suite directly (supports --only SCENARIO and --list):
 uv run --with playwright playwright install chromium
-uv run --with playwright python tests/web_smoke.py
+uv run --with playwright python3 tests/e2e_suite.py
 ```
 
 To reuse an existing Chromium installation, set `CNCDECK_TEST_BROWSER` to its
-executable path. Screenshots go to the ignored `.cncdeck/web-validation/` folder.
+executable path (on macOS, `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`
+is detected automatically when `CNCDECK_TEST_BROWSER` is unset).
 
 The default UI uses the approved orange-on-black palette in
 `api/web/theme.css`, loaded after the layout styles. Workspace canvas, grid and
 fixture materials use matching neutral colors in `workspace-scene.js`; stock
 material and axis colors retain their meanings. No browser override is needed.
-
-`tests/auth_smoke.cjs` verifies the all-interface no-token default, explicit
-`--require-api-token` and `--require-api-token=false`, missing-token startup errors,
-API/CLI access, browser login and same-origin checks.
-It starts isolated simulators; run with `CNCDECK_PLAYWRIGHT_MODULE` pointing to
-your Playwright module and `CNCDECK_TEST_BROWSER` pointing to Chromium.
