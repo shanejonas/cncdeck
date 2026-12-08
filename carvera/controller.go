@@ -50,12 +50,15 @@ type Config struct {
 	PollInterval           time.Duration
 	SimulatorFaults        simulator.Faults
 	AutonomyLevel          AutonomyLevel
+	AudioInput             string
+	AudioAutoStart         bool
 }
 type Controller struct {
 	cfg                  Config
 	session              *session
 	store                *store
 	Events               *Events
+	audio                *audioManager
 	sim                  *simulator.Server
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -129,6 +132,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		return nil, fmt.Errorf("directory must be /sd/headless- followed by 1–32 lowercase letters, digits or hyphens")
 	}
 	c := &Controller{machiningSession: newID(), cfg: cfg, Events: NewEvents(), owner: make(chan struct{}, 1), dispatchGate: make(chan struct{}, 1), sequenceStop: make(chan struct{})}
+	c.audio = newAudioManager(c, cfg.AudioInput)
 	address := cfg.Target
 	target := cfg.Target
 	if address == "" {
@@ -232,11 +236,20 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			}
 		}
 	}()
+	if cfg.AudioAutoStart && cfg.AudioInput != "" {
+		if _, e := c.StartAudio(c.ctx, AudioConfig{Input: cfg.AudioInput}, true); e != nil {
+			c.Close()
+			return nil, e
+		}
+	}
 	opened = true
 	return c, nil
 }
 func (c *Controller) Close() {
 	c.cancel()
+	if c.audio != nil {
+		c.audio.close()
+	}
 	c.session.close()
 	c.wg.Wait()
 	if c.sim != nil {

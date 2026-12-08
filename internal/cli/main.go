@@ -139,6 +139,8 @@ func (a *cli) serve(args []string) error {
 	directory := flags.String("directory", "/sd/headless-tests", "dedicated storage directory")
 	autonomy := flags.String("autonomy", "", "initial agent autonomy level: observe, propose, supervised_probe, supervised_run, autonomous_sim")
 	cameraURL := flags.String("camera-url", "", "optional HTTP/HTTPS shop camera snapshot URL")
+	audioInput := flags.String("audio-input", "", "optional daemon audio input for acoustic chatter FFT (e.g. avfoundation::0, alsa:default, pulse:default, or file:/path/to.wav)")
+	audioAutoStart := flags.Bool("audio-autostart", false, "start daemon acoustic chatter audio capture automatically on startup")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
@@ -211,7 +213,7 @@ func (a *cli) serve(args []string) error {
 	if a.JSON {
 		slog.SetDefault(slog.New(slog.NewJSONHandler(a.Err, nil)))
 	}
-	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy)})
+	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy), AudioInput: *audioInput, AudioAutoStart: *audioAutoStart})
 	if err != nil {
 		return err
 	}

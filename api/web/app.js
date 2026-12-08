@@ -42,10 +42,17 @@ const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='';
 const chatterMonitor = createChatterMonitor({
   api,
+  headers,
   getStatus: () => state.status,
+  onUnauthorized: showLogin,
   onFeedNudge(pct) {
-    state.overrideSliders.feed = pct;
-    api('/status').then(s => { state.status = s; updateLive(); }).catch(() => {});
+    if (Number.isFinite(pct) && pct > 0) state.overrideSliders.feed = pct;
+    api('/status').then(s => {
+      state.status = s;
+      const reported = Number(s?.report?.feed?.[2]);
+      if (Number.isFinite(reported) && reported > 0) state.overrideSliders.feed = reported;
+      updateLive();
+    }).catch(() => {});
   },
 });
 const gamepadController = createGamepadController({
@@ -456,7 +463,7 @@ function render() {
   const probingDetail=$('#machine-probing-panel');
   if(probingDetail) probingDetail.open=drafts.get('machine-probing-panel')===true || !!state.probeReview || !!state.probeResult;
   const chatterDetail=$('#machine-chatter-panel');
-  if(chatterDetail) chatterDetail.open=drafts.get('machine-chatter-panel')===true || chatterMonitor.state.mode!=='off';
+  if(chatterDetail) chatterDetail.open=drafts.get('machine-chatter-panel')===true || chatterMonitor.state.running;
   const wdDetail=$('#watchdog-config-details');
   if(wdDetail) wdDetail.open=drafts.get('watchdog-config-details')===true;
   for(const b of $('#content').querySelectorAll('button')) { if(state.busy && b.dataset.action!=='halt-machining') b.disabled=true; }
@@ -469,7 +476,7 @@ async function loadPage() {
     if(page==='machine') {
       await readMachine();
       if(['machining','simulator'].includes(state.status?.capability)) {
-        await Promise.all([ensureCameraStatus(), readVisionCheckpoints(), readVacuumAndTelemetry(true)]);
+        await Promise.all([ensureCameraStatus(), readVisionCheckpoints(), readVacuumAndTelemetry(true), chatterMonitor.refreshStatus()]);
       }
     }
     if(page==='tools') {
@@ -1191,7 +1198,7 @@ document.addEventListener('toggle',event=>{
 },true);
 document.addEventListener('change',event=>{
   const t=event.target;
-  if(chatterMonitor.handleInputOrChange(t)) return;
+  if(chatterMonitor.handleInputOrChange(t,'change')) return;
   if(t.id==='tl-kind'){
     const det=$('#tl-threadmill-details');
     if(det && ['threadmill','chamfer','vbit','drill'].includes(t.value)) det.open=true;
@@ -1232,7 +1239,7 @@ document.addEventListener('change',async event=>{
 });
 document.addEventListener('input',event=>{
   const t=event.target;
-  if(chatterMonitor.handleInputOrChange(t)) return;
+  if(chatterMonitor.handleInputOrChange(t,'input')) return;
   if(t.id==='program-text'){state.programText=t.value;state.programName='Pasted program';state.program=null;if($('#program-result'))$('#program-result').innerHTML=programResult(null);}
   if(t.id==='override-feed-slider'){state.overrideSliders.feed=Number(t.value);const el=$('#override-feed-slider-val');if(el)el.textContent=`${t.value}%`;}
   if(t.id==='override-spindle-slider'){state.overrideSliders.spindle=Number(t.value);const el=$('#override-spindle-slider-val');if(el)el.textContent=`${t.value}%`;}

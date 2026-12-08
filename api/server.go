@@ -35,6 +35,7 @@ func (s Server) Handler() http.Handler {
 	s.setupRoutes(mux)
 	s.workspaceRoutes(mux)
 	s.machiningRoutes(mux)
+	s.audioRoutes(mux)
 	s.agenticRoutes(mux)
 	s.pillarRoutes(mux)
 	s.moonshotRoutes(mux)

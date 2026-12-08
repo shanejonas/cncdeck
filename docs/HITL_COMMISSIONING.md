@@ -1,6 +1,8 @@
 # Carvera Air Hardware-in-the-Loop (HITL) Commissioning Guide
 
-This runbook defines the step-by-step online commissioning sequence for CNCdeck on a physical **Makera Carvera Air (`CA1`)** running **Carvera Community Firmware `2.2.0c`** (`MACHINE_IP:2222`, framed protocol) with an SMW fixture plate + smooth-insert vise, an **EXT-port SSR shop vacuum** (`M851`/`M852`), a **wireless 3D probe (`T999990`)**, and a dedicated enclosure webcam attached to the shop local host or Raspberry Pi (`--camera-url`).
+This runbook defines the step-by-step online commissioning sequence for CNCdeck on a physical **Makera Carvera Air (`CA1`)** running **Carvera Community Firmware `2.2.0c`** (`MACHINE_IP:2222`, framed protocol) with an SMW fixture plate + smooth-insert vise, an **EXT-port SSR shop vacuum** (`M851`/`M852`), a **wireless 3D probe (`T999990`)**, and a dedicated USB webcam + mic attached to a dedicated local host next to the mill (using `--camera-url` and daemon-side `--audio-input`).
+
+> **Local Host Deployment**: Run `cncdeck serve` directly on a dedicated host next to the mill so daemon-side acoustic capture (`--audio-input`), live chatter auto-nudge (`M220`), and camera snapshots stay local to the enclosure USB webcam and work from any LAN browser or iPad over plain HTTP (no browser microphone prompt or HTTPS required). On macOS, grant **Microphone** and **Camera** permissions in **System Settings → Privacy & Security** to the host process (Terminal / `launchd` app or `sshd-keygen-wrapper` if launched over SSH); macOS returns `-120 dB` digital silence until Microphone permission is approved.
 
 > **Strict Gate Rule**: Never skip a gate or advance to Gate N+1 if any check in Gate N fails or behaves unexpectedly. Keep one hand on the physical E-stop during every motion gate (H2–H6). Confirm no other controller (Carvera Community Controller / official app) is connected to `MACHINE_IP:2222` before starting CNCdeck.
 
@@ -20,11 +22,11 @@ This runbook defines the step-by-step online commissioning sequence for CNCdeck 
    - `soft_endstop.x_min`, `soft_endstop.y_min`, `soft_endstop.z_min` (confirm `-302 / -212 / -121` and note whether positive max limits are configured)
    - `switch.extendout.output_pin` and `auto_ext_out` (for EXT SSR vacuum interaction)
    - `stop_on_cover_open` (previously `false` on `2.2.0c`)
-4. Start CNCdeck in read-only mode with the saved profile and enclosure webcam URL:
+4. Start CNCdeck on the local host in read-only mode with the saved profile, enclosure webcam URL, and daemon audio capture (optional `--audio-input avfoundation::0` or leave blank to pick the USB webcam mic from the UI dropdown):
    ```sh
-   ./bin/cncdeck serve --profile .cncdeck/air.json --camera-url http://<cam-host>/snapshot.jpg
+   ./bin/cncdeck serve --listen 0.0.0.0:8080 --profile .cncdeck/air.json --camera-url http://127.0.0.1:8081/snapshot.jpg --audio-input avfoundation::0
    ```
-5. Verify in the Web UI: live status, TLO report agreement, enclosure camera snapshot, and `GET /camcraft/export` matching the real machine profile limits.
+5. Verify in the Web UI (from a LAN browser or tablet at `http://HOST_LAN_IP:8080`): live status, TLO report agreement, enclosure camera snapshot, and `GET /camcraft/export` matching the real machine profile limits.
 
 **Pass Criteria**: Coordinates identical before/after, zero motion commands sent, fresh private config backup (`0600`) saved, `.cncdeck/air.json` fingerprint verified.
 
@@ -45,9 +47,9 @@ This runbook defines the step-by-step online commissioning sequence for CNCdeck 
 3. **Visual Checkpoints** (`#machine` → *Visual Checkpoints*):
    - Capture a manual checkpoint from the enclosure webcam and confirm the thumbnail persists and renders cleanly.
 4. **Acoustic Chatter Baseline** (`#machine` → *Acoustic Chatter FFT Monitor*):
-   - Click **Start Microphone** with the shop mic near the enclosure and verify ambient noise floor reads `Stable` (Chatter Index `< 20`).
+   - Select the attached USB webcam mic from the audio input dropdown (or use the `--audio-input` default), click **Start Capture**, and verify the daemon-streamed FFT ambient noise floor reads `Stable` (Chatter Index `< 20`) from a remote browser on the LAN.
 
-**Pass Criteria**: All 4 physical inputs pass open/closed/open checks, EXT SSR switches cleanly on `M851`/`M852`, enclosure webcam checkpoint saves, microphone noise floor verified.
+**Pass Criteria**: All 4 physical inputs pass open/closed/open checks, EXT SSR switches cleanly on `M851`/`M852`, enclosure webcam checkpoint saves, daemon acoustic capture & ambient noise floor verified over LAN.
 
 ---
 

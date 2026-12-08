@@ -810,21 +810,13 @@ def scenario_simulate_cockpit(pw) -> None:
 def scenario_machine_chatter_vision(pw) -> None:
     with tempfile.TemporaryDirectory(prefix="cncdeck-chatter-wav-") as wav_dir:
         wav_path = write_chatter_wav(Path(wav_dir) / "chatter_1840hz.wav")
-        browser = launch_browser(
-            pw,
-            extra_args=[
-                "--use-fake-device-for-media-stream",
-                "--use-fake-ui-for-media-stream",
-                f"--use-file-for-fake-audio-capture={wav_path}",
-            ],
-        )
+        browser = launch_browser(pw)
         try:
-            with fake_camera_server() as cam_url, run_daemon(camera_url=cam_url) as (base, proc, _tmp):
-                context = browser.new_context(
-                    viewport={"width": 1440, "height": 1100},
-                    permissions=["microphone"],
-                )
-                page = context.new_page()
+            with fake_camera_server() as cam_url, run_daemon(
+                camera_url=cam_url,
+                extra_args=["--audio-input", f"file:{wav_path}"],
+            ) as (base, proc, _tmp):
+                page = browser.new_page(viewport={"width": 1440, "height": 1100})
                 page_errors, bad_responses = attach_error_collectors(page)
 
                 page.goto(base)
@@ -872,15 +864,20 @@ def scenario_machine_chatter_vision(pw) -> None:
                     "() => { const i = document.querySelector('#vision-filmstrip img'); return i && i.complete && i.naturalWidth > 0; }"
                 )
 
-                # 6. Acoustic Chatter FFT Monitor: zero debug controls, live mic with 1840 Hz chatter WAV
+                # 6. Acoustic Chatter FFT Monitor: zero debug controls, daemon-streamed FFT from 1840 Hz chatter WAV
                 chatter_panel = page.locator("#machine-chatter-panel")
                 chatter_panel.evaluate("el => { el.open = true; el.scrollIntoView({block:'center'}); }")
                 assert page.locator("#chatter-btn-demo").count() == 0, "#chatter-btn-demo must not exist"
                 assert page.locator("#chatter-inject-spike").count() == 0, "#chatter-inject-spike must not exist"
+                expect(page.locator("#chatter-device")).to_be_visible()
+                expect(page.locator("#chatter-btn-mic")).to_have_text("Start Capture")
 
-                page.locator("#chatter-auto-nudge").check()
                 page.locator("#chatter-btn-mic").click()
-                expect(page.locator("#chatter-status-text")).to_contain_text("microphone active", ignore_case=True, timeout=8000)
+                expect(page.locator("#chatter-btn-mic")).to_have_text("Stop Capture", timeout=8000)
+                expect(page.locator("#chatter-status-text")).to_have_text(
+                    re.compile(r"capture active|FFT", re.I),
+                    timeout=8000,
+                )
 
                 # Wait for live FFT frames and verify Chatter Index rises above standby (> 0)
                 page.wait_for_function(
@@ -910,8 +907,25 @@ def scenario_machine_chatter_vision(pw) -> None:
                 )
                 assert non_bg_pixels > 500, f"Chatter canvas appears blank (only {non_bg_pixels} lit pixels)"
 
-                # Stop mic cleanly
-                page.locator("#chatter-btn-mic").click()
+                # Toggle auto-nudge (updates daemon audio config via PUT /machining/audio/config)
+                with page.expect_response(
+                    lambda r: r.url.endswith("/machining/audio/config") and r.request.method == "PUT"
+                ) as cfg_resp_info:
+                    page.locator("#chatter-auto-nudge").check()
+                assert cfg_resp_info.value.status == 200, (
+                    f"Expected 200 on PUT /machining/audio/config, got {cfg_resp_info.value.status}"
+                )
+
+                # Stop daemon capture cleanly
+                with page.expect_response(
+                    lambda r: r.url.endswith("/machining/audio/stop") and r.request.method == "POST"
+                ) as stop_resp_info:
+                    page.locator("#chatter-btn-mic").click()
+                assert stop_resp_info.value.status == 200, (
+                    f"Expected 200 on POST /machining/audio/stop, got {stop_resp_info.value.status}"
+                )
+                expect(page.locator("#chatter-btn-mic")).to_have_text("Start Capture", timeout=8000)
+                expect(page.locator("#chatter-index-badge")).to_have_text("Standby", timeout=8000)
 
                 # 7. Stationary Configuration, Files, and Firmware workflows (migrated from web_smoke.py)
                 page.locator('nav a[href="#configuration"]').click()
@@ -989,7 +1003,7 @@ def scenario_machine_chatter_vision(pw) -> None:
 
                 proc.terminate()
                 expect(page.locator("#state-badge")).to_have_text("Disconnected", timeout=15000)
-                context.close()
+                page.close()
         finally:
             browser.close()
 

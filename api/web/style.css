@@ -871,6 +871,14 @@ details.machine-chatter { margin-top: 0; }
   gap: 12px;
   flex-wrap: wrap;
 }
+.chatter-device-select {
+  width: auto;
+  min-width: 150px;
+  max-width: min(260px, 100%);
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 12px;
+}
 .chatter-params {
   display: flex;
   align-items: center;

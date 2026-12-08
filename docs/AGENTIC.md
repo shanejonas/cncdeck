@@ -439,6 +439,22 @@ cncdeck vision list --job JOB_ID --limit 10
 cncdeck vision capture --stage pre_start --job JOB_ID --notes "vise tightened" --out pre-start.jpg
 ```
 
+### Daemon Acoustic Chatter FFT Monitor (`--audio-input`)
+
+CNCdeck captures enclosure audio directly inside `cncdeck serve` (via `ffmpeg` `avfoundation:` on macOS, `alsa:` or `pulse:` on Linux, or a looping WAV `file:<path>` for offline testing), runs a pure-Go 2048-point Hann-windowed FFT (`16 kHz`, `0–4000 Hz`, 256 display bins), excludes live tooth-passing harmonics (`1×–4× f_t` tracked from live spindle RPM and active tool flute count), streams frames over SSE to any LAN browser over plain HTTP, and can automatically step feed override down `-10%` via `M220` when chatter persists (`>= 1.5 s`, `8 s` cooldown) even with zero browser tabs open:
+
+- **CLI flags (`cncdeck serve`):**
+  - `--audio-input` — default capture input (e.g. `avfoundation::0`, `alsa:plughw:1,0`, `pulse:default`, or `file:sample.wav`)
+  - `--audio-autostart` — start daemon audio capture automatically when the server starts
+- **HTTP & SSE endpoints:**
+  - `GET /machining/audio/status` — capture state, active input, live Chatter Index, peak frequency, tooth frequency, auto-nudge count, and detected devices
+  - `GET /machining/audio/devices` — list local capture devices (`avfoundation` on macOS, `alsa` on Linux, plus any configured WAV input)
+  - `POST /machining/audio/start` — start capture (`{"input", "rpm", "flutes", "auto_nudge", "chatter_threshold"}`); caller-supplied `file:` paths over HTTP are rejected unless pre-configured on the CLI
+  - `POST /machining/audio/stop` — stop capture
+  - `PUT /machining/audio/config` — update RPM fallback, flute count, threshold, or `auto_nudge`
+  - `GET /machining/audio/stream` — SSE stream (`audio_status` + real-time `audio_fft` frames)
+- **MCP tools:** `get_audio_chatter_status`, `configure_audio_chatter`
+
 ### OpenAPI 3.1 Schema (`GET /openapi.json`)
 
 Every running `cncdeck serve` daemon serves an OpenAPI 3.1 JSON specification at `GET /openapi.json` describing all HTTP endpoints, request payloads, and response schemas for client generation and automated tool discovery.

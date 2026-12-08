@@ -98,6 +98,12 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 		"/machining/jobs/{id}/restart-plan": {"post"},
 		"/machining/restart/plan":           {"post"},
 		"/machining/restart/prepare":        {"post"},
+		"/machining/audio/status":           {"get"},
+		"/machining/audio/devices":          {"get"},
+		"/machining/audio/start":            {"post"},
+		"/machining/audio/stop":             {"post"},
+		"/machining/audio/config":           {"put"},
+		"/machining/audio/stream":           {"get"},
 
 		// Vacuum & Telemetry
 		"/vacuum":                       {"get"},

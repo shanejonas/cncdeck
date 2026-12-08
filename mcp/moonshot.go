@@ -476,6 +476,135 @@ func (s *Server) registerMoonshotTools() {
 			return toolJSON(list)
 		},
 	)
+
+	// -------------------------------------------------------------------------
+	// Daemon-Side Acoustic Chatter FFT Monitor
+	// -------------------------------------------------------------------------
+	s.addTool(
+		"get_audio_chatter_status",
+		"Return the daemon acoustic chatter FFT monitor status, active input source, spindle tooth-passing frequency, live chatter index, peak chatter frequency, auto-nudge count, and detected audio input devices.",
+		objSchema(map[string]any{}),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct{}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(s.ctrl.AudioStatus(ctx))
+		},
+	)
+
+	s.addTool(
+		"configure_audio_chatter",
+		"Configure the daemon acoustic chatter FFT monitor (RPM fallback, flute count, auto-nudge M220 feed override, chatter threshold) and optionally start or stop non-file audio capture.",
+		objSchema(map[string]any{
+			"action": map[string]any{
+				"type":        "string",
+				"enum":        []string{"configure", "start", "stop"},
+				"description": "Action to perform: configure (default), start, or stop.",
+			},
+			"input": map[string]any{
+				"type":        "string",
+				"description": "Optional non-file audio input device ID (for example avfoundation::0, alsa:default, or pulse:default). File inputs must be configured on the daemon command line.",
+			},
+			"rpm": map[string]any{
+				"type":        "number",
+				"description": "Optional fallback spindle RPM (500–60000) used when live spindle telemetry is idle.",
+			},
+			"flutes": map[string]any{
+				"type":        "integer",
+				"description": "Optional fallback cutter flute count (1–12) used when the active tool has no flute count in the tool library.",
+			},
+			"auto_nudge": map[string]any{
+				"type":        "boolean",
+				"description": "When true, steps feed override down by 10% via M220 (down to 50%) when sustained chatter exceeds the threshold.",
+			},
+			"chatter_threshold": map[string]any{
+				"type":        "number",
+				"description": "Optional chatter index threshold (10–100, default 62).",
+			},
+		}),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				Action           string   `json:"action"`
+				Input            string   `json:"input"`
+				RPM              *float64 `json:"rpm"`
+				Flutes           *int     `json:"flutes"`
+				AutoNudge        *bool    `json:"auto_nudge"`
+				ChatterThreshold *float64 `json:"chatter_threshold"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+
+			action := strings.ToLower(strings.TrimSpace(args.Action))
+			if action == "" {
+				action = "configure"
+			}
+			if action != "configure" && action != "start" && action != "stop" {
+				return toolErrMsg("action must be configure, start, or stop")
+			}
+
+			cur := s.ctrl.AudioStatus(ctx)
+			cfg := carvera.AudioConfig{
+				Input:            strings.TrimSpace(args.Input),
+				RPM:              cur.RPM,
+				Flutes:           cur.Flutes,
+				AutoNudge:        cur.AutoNudge,
+				ChatterThreshold: cur.ChatterThreshold,
+			}
+			if args.RPM != nil {
+				cfg.RPM = *args.RPM
+			}
+			if args.Flutes != nil {
+				cfg.Flutes = *args.Flutes
+			}
+			if args.AutoNudge != nil {
+				cfg.AutoNudge = *args.AutoNudge
+			}
+			if args.ChatterThreshold != nil {
+				cfg.ChatterThreshold = *args.ChatterThreshold
+			}
+
+			switch action {
+			case "stop":
+				s.ctrl.StopAudio()
+				if args.RPM != nil || args.Flutes != nil || args.AutoNudge != nil || args.ChatterThreshold != nil || cfg.Input != "" {
+					if _, err := s.ctrl.UpdateAudioConfig(cfg); err != nil {
+						return toolErrMsg(err.Error())
+					}
+				}
+				return toolJSON(s.ctrl.AudioStatus(ctx))
+			case "start":
+				if args.AutoNudge != nil {
+					if _, err := s.ctrl.UpdateAudioConfig(carvera.AudioConfig{
+						RPM:              cfg.RPM,
+						Flutes:           cfg.Flutes,
+						AutoNudge:        *args.AutoNudge,
+						ChatterThreshold: cfg.ChatterThreshold,
+					}); err != nil {
+						return toolErrMsg(err.Error())
+					}
+				}
+				st, err := s.ctrl.StartAudio(ctx, cfg, false)
+				if err != nil {
+					return toolErrMsg(err.Error())
+				}
+				return toolJSON(st)
+			default:
+				st, err := s.ctrl.UpdateAudioConfig(cfg)
+				if err != nil {
+					return toolErrMsg(err.Error())
+				}
+				return toolJSON(st)
+			}
+		},
+	)
 }
 
 func (s *Server) buildMoonshotSimOptions(
