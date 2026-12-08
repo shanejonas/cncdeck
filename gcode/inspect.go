@@ -438,6 +438,8 @@ func (p *inspector) block(line int, ws []word) {
 	noMotion := false
 	motionExplicit := false
 	hasM6 := false
+	hasSpindleStart := false
+	auxCode := ""
 	groups := map[string]bool{}
 	unknown := func(s string) {
 		p.issue(line, "unsupported", s+" is not interpreted; subsequent geometry is incomplete", true)
@@ -507,18 +509,29 @@ func (p *inspector) block(line int, ws []word) {
 		}
 		if w.letter == 'M' {
 			m := code('M', w.value)
-			p.action(line, m, nil)
 			switch m {
 			case "M3", "M4":
+				p.action(line, m, nil)
 				p.spindleStopped = false
+				hasSpindleStart = true
 			case "M5":
+				p.action(line, m, nil)
 				p.spindleStopped = true
-			case "M7", "M8", "M9", "M0", "M1":
+			case "M7", "M8", "M9", "M0", "M1", "M802", "M852":
+				p.action(line, m, nil)
+			case "M801", "M851":
+				if auxCode != "" {
+					unknown("multiple auxiliary output M-codes")
+				}
+				auxCode = m
 			case "M2", "M30":
+				p.action(line, m, nil)
 				p.ended = true
 			case "M6":
+				p.action(line, m, nil)
 				hasM6 = true
 			default:
+				p.action(line, m, nil)
 				unknown(m)
 			}
 		}
@@ -566,7 +579,24 @@ func (p *inspector) block(line int, ws []word) {
 			}
 		}
 	}
-	if v, ok := values['S']; ok && !noMotion {
+	if auxCode != "" {
+		if hasSpindleStart {
+			unknown(auxCode + " combined with spindle M-code")
+		}
+		if noMotion {
+			unknown(auxCode + " combined with dwell")
+		}
+		if v, ok := values['S']; ok {
+			if v < 0 || v > 100 {
+				unknown(auxCode + " power outside 0–100")
+			} else {
+				p.action(line, auxCode, ptr(v))
+			}
+		} else {
+			p.action(line, auxCode, nil)
+		}
+	}
+	if v, ok := values['S']; ok && !noMotion && auxCode == "" {
 		if v < 0 {
 			unknown("negative spindle speed")
 		} else {

@@ -1543,6 +1543,8 @@ func (s *Server) registerTools() {
 			return toolJSON(v)
 		},
 	)
+
+	s.registerPillarTools()
 }
 
 func (s *Server) simAxisLimits(axis string) (float64, float64) {

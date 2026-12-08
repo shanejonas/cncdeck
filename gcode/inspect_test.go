@@ -273,3 +273,133 @@ func TestAllowMultiToolAndToolSegments(t *testing.T) {
 		t.Fatalf("expected full start/end on second move of T2, got %+v", r.Moves[3])
 	}
 }
+
+func TestInspectEXTAndVacuumMCodes(t *testing.T) {
+	s := setup()
+	s.IncludeMoves = true
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"M851 S100",
+		"M801 S75",
+		"M3 S12000",
+		"G0 X10 Y10 Z5",
+		"S80 M851",
+		"G1 X20 Y10 Z-1 F300",
+		"M801",
+		"M851",
+		"M5",
+		"M802",
+		"M852",
+		"M30",
+	}, "\n")
+
+	r, err := Inspect([]byte(prog), s)
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if !r.GeometryComplete || len(r.Issues) != 0 {
+		t.Fatalf("expected complete geometry with no issues, got complete=%v issues=%+v", r.GeometryComplete, r.Issues)
+	}
+	if r.SpindleRPM == nil || r.SpindleRPM.Min != 12000 || r.SpindleRPM.Max != 12000 {
+		t.Fatalf("EXT/vacuum S values corrupted SpindleRPM: %+v", r.SpindleRPM)
+	}
+	if len(r.Moves) != 2 {
+		t.Fatalf("got %d moves, want 2", len(r.Moves))
+	}
+	for i, mv := range r.Moves {
+		if mv.SpindleRPM == nil || *mv.SpindleRPM != 12000 {
+			t.Fatalf("move %d SpindleRPM = %v, want 12000", i, mv.SpindleRPM)
+		}
+	}
+
+	type wantAction struct {
+		line int
+		code string
+		val  *float64
+	}
+	want := []wantAction{
+		{2, "M851", ptr(100)},
+		{3, "M801", ptr(75)},
+		{4, "M3", nil},
+		{4, "S", ptr(12000)},
+		{6, "M851", ptr(80)},
+		{8, "M801", nil},
+		{9, "M851", nil},
+		{10, "M5", nil},
+		{11, "M802", nil},
+		{12, "M852", nil},
+		{13, "M30", nil},
+	}
+	if len(r.Actions) != len(want) {
+		t.Fatalf("got %d actions %+v, want %d", len(r.Actions), r.Actions, len(want))
+	}
+	for i, w := range want {
+		got := r.Actions[i]
+		if got.Line != w.line || got.Code != w.code {
+			t.Fatalf("action[%d] = %+v, want line=%d code=%s", i, got, w.line, w.code)
+		}
+		if (got.Value == nil) != (w.val == nil) || (got.Value != nil && *got.Value != *w.val) {
+			t.Fatalf("action[%d] value = %v, want %v", i, got.Value, w.val)
+		}
+	}
+
+	// Program with only M851 S100 and no spindle command leaves SpindleRPM nil.
+	rNoSpindle, err := Inspect([]byte("G21 G90 G54\nM851 S100\nG0 X5 Y5\nM852\nM30\n"), setup())
+	if err != nil || !rNoSpindle.GeometryComplete {
+		t.Fatalf("unexpected result: %+v err=%v", rNoSpindle, err)
+	}
+	if rNoSpindle.SpindleRPM != nil {
+		t.Fatalf("expected nil SpindleRPM without spindle commands, got %+v", rNoSpindle.SpindleRPM)
+	}
+
+	// Invalid power ranges or ambiguous combinations fail geometry completeness.
+	for _, bad := range []string{
+		"M851 S101",
+		"M851 S-1",
+		"M801 S150",
+		"M3 M851 S100",
+		"M851 M801 S50",
+		"G4 P1 M851 S100",
+	} {
+		rb, err := Inspect([]byte(bad), setup())
+		if err != nil || rb.GeometryComplete || len(rb.Issues) == 0 {
+			t.Fatalf("expected unsupported issue for %q, got complete=%v issues=%+v err=%v", bad, rb.GeometryComplete, rb.Issues, err)
+		}
+	}
+}
+
+func TestMultiToolWithEXTAndVacuumMCodes(t *testing.T) {
+	prog := strings.Join([]string{
+		"G21 G90 G54",
+		"M6 T1",
+		"M851 S100",
+		"M3 S12000",
+		"G1 X10 Y0 Z-1 F300",
+		"M5",
+		"M852",
+		"M6 T2",
+		"M801 S80",
+		"M3 S16000",
+		"G1 X20 Y0 Z-2 F400",
+		"M5",
+		"M802",
+		"M30",
+	}, "\n")
+
+	out, plan, err := PrepareMultiToolProgram([]byte(prog), 1)
+	if err != nil {
+		t.Fatalf("PrepareMultiToolProgram failed: %v", err)
+	}
+	if plan.InitialTool != 1 || plan.ToolChanges != 1 || len(plan.Tools) != 2 {
+		t.Fatalf("unexpected plan: %+v", plan)
+	}
+	if !strings.Contains(string(out), "M851 S100") || !strings.Contains(string(out), "M852") ||
+		!strings.Contains(string(out), "M801 S80") || !strings.Contains(string(out), "M802") {
+		t.Fatalf("prepared program dropped EXT/vacuum M-codes:\n%s", string(out))
+	}
+
+	// Sharing M6 with M851 on one line remains rejected.
+	if _, _, err := PrepareMultiToolProgram([]byte("M6 T1 M851 S100\nM30\n"), 0); err == nil {
+		t.Fatal("expected error for M6 T1 M851 S100 on the same line")
+	}
+}

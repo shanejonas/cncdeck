@@ -74,6 +74,7 @@ type Server struct {
 	homed           bool
 	position        [3]float64
 	wcsOffsets      [6][3]float64
+	wcsRotations    [6]float64
 	activeWCS       int
 	feedOverride    int
 	spindleOverride int
@@ -735,6 +736,8 @@ func (p *peer) handleG10(cmd string) {
 	pCode := -1
 	var axisSet [3]bool
 	var axisVal [3]float64
+	rotSet := false
+	rotVal := 0.0
 	for _, field := range fields[1:] {
 		if len(field) < 2 {
 			p.text("error: invalid G10\n")
@@ -758,16 +761,17 @@ func (p *peer) handleG10(cmd string) {
 		case 'Z':
 			axisSet[2], axisVal[2] = true, val
 		case 'R':
-			if val != 0 {
-				p.text("error: unsupported WCS rotation\n")
+			if math.Abs(val) > 360 {
+				p.text("error: invalid WCS rotation\n")
 				return
 			}
+			rotSet, rotVal = true, val
 		default:
 			p.text("error: invalid G10\n")
 			return
 		}
 	}
-	if (lCode != 2 && lCode != 20) || pCode < 0 || pCode > 6 || (!axisSet[0] && !axisSet[1] && !axisSet[2]) {
+	if (lCode != 2 && lCode != 20) || pCode < 0 || pCode > 6 || (!axisSet[0] && !axisSet[1] && !axisSet[2] && !rotSet) {
 		p.text("error: invalid G10\n")
 		return
 	}
@@ -793,6 +797,9 @@ func (p *peer) handleG10(cmd string) {
 				p.s.wcsOffsets[idx][i] = p.s.position[i] - axisVal[i]
 			}
 		}
+	}
+	if rotSet {
+		p.s.wcsRotations[idx] = rotVal
 	}
 	p.s.mu.Unlock()
 	p.text("ok\n")

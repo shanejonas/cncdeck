@@ -1,0 +1,904 @@
+package workspace
+
+import (
+	"cncdeck/gcode"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+)
+
+const (
+	defaultDexelResolutionMM = 0.5
+	minDexelResolutionMM     = 0.15
+	maxDexelResolutionMM     = 2.0
+	maxDexelCells            = 120000
+	maxMoveCutStats          = 5000
+	maxPhysicsWarnings       = 2000
+	maxDexelSnapshots        = 100
+	rapidStockMarginMM       = 0.05
+	defaultCADToleranceMM    = 0.05
+	assumedRapidFeedMMMin    = 2000.0
+	throughCutEpsilonMM      = 1e-6
+)
+
+// CutTool describes cutter geometry used for material removal and engagement physics.
+type CutTool struct {
+	Number         int     `json:"number"`
+	Kind           string  `json:"kind"` // "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill"
+	DiameterMM     float64 `json:"diameter_mm"`
+	FluteLengthMM  float64 `json:"flute_length_mm,omitempty"`
+	StickoutMM     float64 `json:"stickout_mm,omitempty"`
+	Flutes         int     `json:"flutes,omitempty"`
+	CornerRadiusMM float64 `json:"corner_radius_mm,omitempty"`
+	TipAngleDeg    float64 `json:"tip_angle_deg,omitempty"` // default 90° for chamfer/vbit, 118° for drill
+}
+
+// MaterialLimits defines conservative Carvera Air (200 W spindle) cutting limits for a material.
+type MaterialLimits struct {
+	Name            string  `json:"name"`
+	MaxDepthMM      float64 `json:"max_depth_mm"`
+	MaxChipLoadMM   float64 `json:"max_chip_load_mm"`
+	MaxMRRMM3PerSec float64 `json:"max_mrr_mm3_per_sec"`
+	MaxPlungeMMMin  float64 `json:"max_plunge_mm_min"`
+}
+
+var carveraAirMaterialLimits = map[string]MaterialLimits{
+	"aluminum_6061": {
+		Name:            "aluminum_6061",
+		MaxDepthMM:      1.5,
+		MaxChipLoadMM:   0.05,
+		MaxMRRMM3PerSec: 40.0,
+		MaxPlungeMMMin:  150.0,
+	},
+	"aluminum_7075": {
+		Name:            "aluminum_7075",
+		MaxDepthMM:      1.2,
+		MaxChipLoadMM:   0.045,
+		MaxMRRMM3PerSec: 32.0,
+		MaxPlungeMMMin:  120.0,
+	},
+	"brass": {
+		Name:            "brass",
+		MaxDepthMM:      1.2,
+		MaxChipLoadMM:   0.04,
+		MaxMRRMM3PerSec: 30.0,
+		MaxPlungeMMMin:  120.0,
+	},
+	"delrin": {
+		Name:            "delrin",
+		MaxDepthMM:      4.0,
+		MaxChipLoadMM:   0.12,
+		MaxMRRMM3PerSec: 160.0,
+		MaxPlungeMMMin:  400.0,
+	},
+	"acrylic": {
+		Name:            "acrylic",
+		MaxDepthMM:      3.0,
+		MaxChipLoadMM:   0.10,
+		MaxMRRMM3PerSec: 120.0,
+		MaxPlungeMMMin:  300.0,
+	},
+	"fr4": {
+		Name:            "fr4",
+		MaxDepthMM:      1.5,
+		MaxChipLoadMM:   0.04,
+		MaxMRRMM3PerSec: 35.0,
+		MaxPlungeMMMin:  150.0,
+	},
+	"hardwood": {
+		Name:            "hardwood",
+		MaxDepthMM:      5.0,
+		MaxChipLoadMM:   0.15,
+		MaxMRRMM3PerSec: 200.0,
+		MaxPlungeMMMin:  450.0,
+	},
+}
+
+// CutSimOptions configures 2.5D dexel material removal simulation.
+type CutSimOptions struct {
+	ResolutionMM float64         `json:"resolution_mm,omitempty"`
+	Material     string          `json:"material,omitempty"`
+	DefaultTool  CutTool         `json:"default_tool,omitempty"`
+	Tools        map[int]CutTool `json:"tools,omitempty"`
+	MaxSnapshots int             `json:"max_snapshots,omitempty"`
+	TargetPart   *Mesh           `json:"target_part,omitempty"`
+	TargetPose   *Pose           `json:"target_pose,omitempty"`
+	ToleranceMM  float64         `json:"tolerance_mm,omitempty"`
+}
+
+// DexelGrid stores a 2.5D height field over the stock footprint in stock-local coordinates.
+// Heights are indexed row-major as iy*NX + ix, covering [-StockSize[0]/2, +StockSize[0]/2]
+// along X and [-StockSize[1]/2, +StockSize[1]/2] along Y, from floor 0 to StockSize[2].
+type DexelGrid struct {
+	NX        int       `json:"nx"`
+	NY        int       `json:"ny"`
+	StockSize Vec3      `json:"stock_size_mm"`
+	StockPose Pose      `json:"stock_pose"`
+	DX        float64   `json:"dx_mm"`
+	DY        float64   `json:"dy_mm"`
+	Heights   []float32 `json:"heights_mm"`
+}
+
+// CellCenterLocal returns the stock-local XY center of cell (ix, iy).
+func (g DexelGrid) CellCenterLocal(ix, iy int) (float64, float64) {
+	cx := -g.StockSize[0]/2 + (float64(ix)+0.5)*g.DX
+	cy := -g.StockSize[1]/2 + (float64(iy)+0.5)*g.DY
+	return cx, cy
+}
+
+// CellCenterPlate returns the plate-frame coordinates for cell (ix, iy) at stock-local height z.
+func (g DexelGrid) CellCenterPlate(ix, iy int, z float64) Vec3 {
+	cx, cy := g.CellCenterLocal(ix, iy)
+	return g.StockPose.Apply(Vec3{cx, cy, z})
+}
+
+// MoveCutStat summarizes material removal and cutting engagement for one cutting move.
+type MoveCutStat struct {
+	Line             int     `json:"line"`
+	Motion           string  `json:"motion"`
+	Tool             int     `json:"tool,omitempty"`
+	FeedMMMin        float64 `json:"feed_mm_min,omitempty"`
+	SpindleRPM       float64 `json:"spindle_rpm,omitempty"`
+	PathLengthMM     float64 `json:"path_length_mm"`
+	DurationSec      float64 `json:"duration_sec"`
+	RemovedVolumeMM3 float64 `json:"removed_volume_mm3"`
+	MaxDepthMM       float64 `json:"max_depth_mm"`
+	EstimatedWidthMM float64 `json:"estimated_width_mm"`
+	MRRMM3PerSec     float64 `json:"mrr_mm3_per_sec"`
+	ChipLoadMM       float64 `json:"chip_load_mm,omitempty"`
+}
+
+// PhysicsWarning reports a rapid interference, through-cut, or Carvera Air engagement limit exceedance.
+type PhysicsWarning struct {
+	Line        int     `json:"line"`
+	Code        string  `json:"code"`
+	Severity    string  `json:"severity"` // "error" or "warning"
+	Message     string  `json:"message"`
+	Metric      float64 `json:"metric"`
+	Limit       float64 `json:"limit"`
+	Coordinates Vec3    `json:"coordinates_plate_mm"`
+}
+
+// DexelSnapshot captures an intermediate height grid for playback scrubbing.
+type DexelSnapshot struct {
+	MoveIndex        int       `json:"move_index"`
+	Line             int       `json:"line"`
+	ElapsedSeconds   float64   `json:"elapsed_seconds"`
+	RemovedVolumeMM3 float64   `json:"removed_volume_mm3"`
+	Heights          []float32 `json:"heights_mm"`
+}
+
+// CutSimResult holds the final dexel height field, cutting metrics, physics warnings, and optional CAD diff.
+type CutSimResult struct {
+	SHA256             string           `json:"sha256"`
+	Material           string           `json:"material"`
+	ResolutionMM       float64          `json:"resolution_mm"`
+	InitialVolumeMM3   float64          `json:"initial_volume_mm3"`
+	RemovedVolumeMM3   float64          `json:"removed_volume_mm3"`
+	RemovedPercent     float64          `json:"removed_percent"`
+	PeakMRRMM3PerSec   float64          `json:"peak_mrr_mm3_per_sec"`
+	PeakDepthMM        float64          `json:"peak_depth_mm"`
+	PeakChipLoadMM     float64          `json:"peak_chip_load_mm"`
+	EstimatedSeconds   float64          `json:"estimated_seconds"`
+	Grid               DexelGrid        `json:"grid"`
+	MoveStats          []MoveCutStat    `json:"move_stats"`
+	MoveStatsTruncated bool             `json:"move_stats_truncated,omitempty"`
+	Warnings           []PhysicsWarning `json:"warnings"`
+	WarningsTruncated  bool             `json:"warnings_truncated,omitempty"`
+	Snapshots          []DexelSnapshot  `json:"snapshots,omitempty"`
+	CADDiff            *CADDiffResult   `json:"cad_diff,omitempty"`
+}
+
+func defaultFallbackTool() CutTool {
+	return CutTool{
+		Number:        1,
+		Kind:          "endmill",
+		DiameterMM:    3.175,
+		FluteLengthMM: 12.0,
+		StickoutMM:    20.0,
+		Flutes:        2,
+	}
+}
+
+func normalizeCutTool(t CutTool, allowZeroDefault bool) (CutTool, error) {
+	if allowZeroDefault && t == (CutTool{}) {
+		return defaultFallbackTool(), nil
+	}
+	if t.Kind == "" {
+		t.Kind = "endmill"
+	} else {
+		t.Kind = strings.ToLower(strings.TrimSpace(t.Kind))
+	}
+	switch t.Kind {
+	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill":
+	default:
+		return CutTool{}, fmt.Errorf("unsupported tool kind %q", t.Kind)
+	}
+	if t.DiameterMM == 0 && allowZeroDefault {
+		t.DiameterMM = 3.175
+	}
+	if !finite(t.DiameterMM) || t.DiameterMM <= 0 || t.DiameterMM > 500 {
+		return CutTool{}, errors.New("tool diameter must be positive and at most 500 mm")
+	}
+	if !finite(t.FluteLengthMM) || t.FluteLengthMM < 0 || t.FluteLengthMM > 500 {
+		return CutTool{}, errors.New("tool flute length must be non-negative and at most 500 mm")
+	}
+	if !finite(t.StickoutMM) || t.StickoutMM < 0 || t.StickoutMM > 500 {
+		return CutTool{}, errors.New("tool stickout must be non-negative and at most 500 mm")
+	}
+	if t.Flutes < 0 || t.Flutes > 32 {
+		return CutTool{}, errors.New("tool flutes must be between 0 and 32")
+	}
+	if !finite(t.CornerRadiusMM) || t.CornerRadiusMM < 0 || t.CornerRadiusMM > t.DiameterMM/2+1e-9 {
+		return CutTool{}, errors.New("tool corner radius must be between 0 and diameter/2")
+	}
+	if t.TipAngleDeg == 0 {
+		switch t.Kind {
+		case "chamfer", "vbit":
+			t.TipAngleDeg = 90.0
+		case "drill":
+			t.TipAngleDeg = 118.0
+		}
+	} else if !finite(t.TipAngleDeg) || t.TipAngleDeg <= 0 || t.TipAngleDeg >= 180 {
+		return CutTool{}, errors.New("tool tip angle must be strictly between 0 and 180 degrees")
+	}
+	return t, nil
+}
+
+func resolveMaterial(name string) (MaterialLimits, error) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		key = "aluminum_6061"
+	}
+	lim, ok := carveraAirMaterialLimits[key]
+	if !ok {
+		return MaterialLimits{}, fmt.Errorf("unsupported material %q (supported: aluminum_6061, aluminum_7075, brass, delrin, acrylic, fr4, hardwood)", name)
+	}
+	return lim, nil
+}
+
+// toolBottomZ computes the cutter bottom Z height at radial distance d from the tool centerline.
+func toolBottomZ(kind string, radialDist, tipZ float64, tool CutTool) float64 {
+	r := tool.DiameterMM * 0.5
+	switch kind {
+	case "ballnose":
+		rem := r*r - radialDist*radialDist
+		if rem < 0 {
+			rem = 0
+		}
+		return tipZ + r - math.Sqrt(rem)
+	case "chamfer", "vbit", "drill":
+		tipAngle := tool.TipAngleDeg
+		if tipAngle <= 0 {
+			if kind == "drill" {
+				tipAngle = 118.0
+			} else {
+				tipAngle = 90.0
+			}
+		}
+		halfRad := (tipAngle * 0.5) * math.Pi / 180.0
+		return tipZ + radialDist/math.Tan(halfRad)
+	default: // "endmill", "facemill"
+		if tool.CornerRadiusMM > 0 {
+			rc := math.Min(tool.CornerRadiusMM, r)
+			flatR := r - rc
+			if radialDist > flatR {
+				dr := radialDist - flatR
+				rem := rc*rc - dr*dr
+				if rem < 0 {
+					rem = 0
+				}
+				return tipZ + rc - math.Sqrt(rem)
+			}
+		}
+		return tipZ
+	}
+}
+
+func buildDexelGrid(stock Stock, requestedResMM float64) (DexelGrid, float64, error) {
+	if stock.Removed {
+		return DexelGrid{}, 0, errors.New("cannot simulate material removal when stock is removed")
+	}
+	if !validVec(stock.Size, true) || !validPose(stock.Pose) {
+		return DexelGrid{}, 0, errors.New("invalid stock dimensions or pose")
+	}
+	res := requestedResMM
+	if res == 0 {
+		res = defaultDexelResolutionMM
+	}
+	if !finite(res) || res < minDexelResolutionMM || res > maxDexelResolutionMM {
+		return DexelGrid{}, 0, fmt.Errorf("resolution_mm must be between %.2f and %.2f mm", minDexelResolutionMM, maxDexelResolutionMM)
+	}
+
+	sx, sy, sz := stock.Size[0], stock.Size[1], stock.Size[2]
+	nx := int(math.Ceil(sx / res))
+	ny := int(math.Ceil(sy / res))
+	if nx < 1 {
+		nx = 1
+	}
+	if ny < 1 {
+		ny = 1
+	}
+	if nx*ny > maxDexelCells {
+		res = math.Sqrt((sx * sy) / float64(maxDexelCells))
+		nx = int(math.Ceil(sx / res))
+		ny = int(math.Ceil(sy / res))
+		for nx*ny > maxDexelCells {
+			res *= 1.02
+			nx = int(math.Ceil(sx / res))
+			ny = int(math.Ceil(sy / res))
+		}
+	}
+	if nx < 1 {
+		nx = 1
+	}
+	if ny < 1 {
+		ny = 1
+	}
+	dx := sx / float64(nx)
+	dy := sy / float64(ny)
+	heights := make([]float32, nx*ny)
+	initH := float32(sz)
+	for i := range heights {
+		heights[i] = initH
+	}
+	return DexelGrid{
+		NX:        nx,
+		NY:        ny,
+		StockSize: stock.Size,
+		StockPose: stock.Pose,
+		DX:        dx,
+		DY:        dy,
+		Heights:   heights,
+	}, res, nil
+}
+
+// SimulateCut runs a pure-Go 2.5D dexel material removal simulation over setup.Stock,
+// evaluates per-move cutting engagement against Carvera Air material limits, and
+// optionally compares the finished dexel surface against a target CAD mesh.
+func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult, error) {
+	if !validPose(setup.WorkOrigin) {
+		return CutSimResult{}, errors.New("invalid work origin pose")
+	}
+	matLimits, err := resolveMaterial(opts.Material)
+	if err != nil {
+		return CutSimResult{}, err
+	}
+	defaultTool, err := normalizeCutTool(opts.DefaultTool, true)
+	if err != nil {
+		return CutSimResult{}, fmt.Errorf("default tool: %w", err)
+	}
+	tools := make(map[int]CutTool, len(opts.Tools))
+	for num, t := range opts.Tools {
+		if num < 0 {
+			return CutSimResult{}, errors.New("tool number must be non-negative")
+		}
+		normTool, err := normalizeCutTool(t, false)
+		if err != nil {
+			return CutSimResult{}, fmt.Errorf("tool T%d: %w", num, err)
+		}
+		if normTool.Number == 0 {
+			normTool.Number = num
+		}
+		tools[num] = normTool
+	}
+	if opts.MaxSnapshots < 0 {
+		return CutSimResult{}, errors.New("max_snapshots must be non-negative")
+	}
+	maxSnapshots := opts.MaxSnapshots
+	if maxSnapshots > maxDexelSnapshots {
+		maxSnapshots = maxDexelSnapshots
+	}
+	tolMM := opts.ToleranceMM
+	if tolMM == 0 {
+		tolMM = defaultCADToleranceMM
+	}
+	if !finite(tolMM) || tolMM < 0 {
+		return CutSimResult{}, errors.New("tolerance_mm must be finite and non-negative")
+	}
+	if opts.TargetPose != nil && !validPose(*opts.TargetPose) {
+		return CutSimResult{}, errors.New("invalid target_pose")
+	}
+
+	grid, actualRes, err := buildDexelGrid(setup.Stock, opts.ResolutionMM)
+	if err != nil {
+		return CutSimResult{}, err
+	}
+
+	zero := 0.0
+	report, err := gcode.Inspect(program, gcode.Setup{
+		IncludeMoves:   true,
+		AllowMultiTool: true,
+		TLO:            &zero,
+		G92:            []float64{0, 0, 0},
+		WorkOffsets:    map[string][]float64{"G54": {0, 0, 0}},
+	})
+	if err != nil {
+		return CutSimResult{}, err
+	}
+
+	nx, ny := grid.NX, grid.NY
+	dx, dy := grid.DX, grid.DY
+	sx, sy, sz := grid.StockSize[0], grid.StockSize[1], grid.StockSize[2]
+	halfSX, halfSY := sx*0.5, sy*0.5
+	invDX, invDY := 1.0/dx, 1.0/dy
+	cellArea := dx * dy
+	maxStep := math.Min(dx, dy) * 0.5
+	heights := grid.Heights
+
+	// Per-move cell depth tracking without per-move heap allocations.
+	moveStamp := make([]uint32, nx*ny)
+	cellBefore := make([]float32, nx*ny)
+	var moveSeq uint32
+
+	// Count total simulated cutting moves up front for even snapshot spacing.
+	totalCutMoves := 0
+	if maxSnapshots > 0 {
+		for _, m := range report.Moves {
+			if isSimulatableMove(m) && m.Motion != "G0" {
+				totalCutMoves++
+			}
+		}
+	}
+	snapshotInterval := 0
+	if maxSnapshots > 0 && totalCutMoves > 0 {
+		snapshotInterval = int(math.Ceil(float64(totalCutMoves) / float64(maxSnapshots)))
+		if snapshotInterval < 1 {
+			snapshotInterval = 1
+		}
+	}
+
+	res := CutSimResult{
+		SHA256:           report.SHA256,
+		Material:         matLimits.Name,
+		ResolutionMM:     actualRes,
+		InitialVolumeMM3: sx * sy * sz,
+		EstimatedSeconds: report.EstimatedSeconds,
+		MoveStats:        []MoveCutStat{},
+		Warnings:         []PhysicsWarning{},
+	}
+
+	addWarning := func(w PhysicsWarning) {
+		if len(res.Warnings) < maxPhysicsWarnings {
+			res.Warnings = append(res.Warnings, w)
+		} else {
+			res.WarningsTruncated = true
+		}
+	}
+
+	var totalRemovedVol float64
+	var elapsedSec float64
+	cutMoveCount := 0
+	lastSnapshotCutMove := -1
+
+	for moveIdx, m := range report.Moves {
+		if !isSimulatableMove(m) {
+			continue
+		}
+
+		startG54 := Vec3{*m.Start[0], *m.Start[1], *m.Start[2]}
+		endG54 := Vec3{*m.End[0], *m.End[1], *m.End[2]}
+
+		var stockPts []Vec3
+		var pathLen, xyLen float64
+		if m.Arc != nil {
+			g54Pts := sampleArcG54(startG54, endG54, m.Arc)
+			stockPts = make([]Vec3, len(g54Pts))
+			for i, pt := range g54Pts {
+				stockPts[i] = setup.Stock.Pose.Inverse(setup.WorkOrigin.Apply(pt))
+			}
+			dz := endG54[2] - startG54[2]
+			xyLen = m.Arc.Radius * m.Arc.Sweep
+			pathLen = math.Hypot(xyLen, dz)
+		} else {
+			a := setup.Stock.Pose.Inverse(setup.WorkOrigin.Apply(startG54))
+			b := setup.Stock.Pose.Inverse(setup.WorkOrigin.Apply(endG54))
+			stockPts = []Vec3{a, b}
+			d := sub(b, a)
+			xyLen = math.Hypot(d[0], d[1])
+			pathLen = norm(d)
+		}
+
+		tool := defaultTool
+		toolNum := tool.Number
+		if m.Tool != nil {
+			toolNum = *m.Tool
+			if mapped, ok := tools[*m.Tool]; ok {
+				tool = mapped
+			}
+		}
+
+		var moveDurSec float64
+		if pathLen > 0 {
+			if m.Motion == "G0" {
+				moveDurSec = (pathLen / assumedRapidFeedMMMin) * 60.0
+			} else if m.Feed != nil && *m.Feed > 0 {
+				moveDurSec = (pathLen / *m.Feed) * 60.0
+			}
+		}
+		elapsedSec += moveDurSec
+
+		radius := tool.DiameterMM * 0.5
+		r2 := radius * radius
+		isFlat := (tool.Kind == "endmill" || tool.Kind == "facemill") && tool.CornerRadiusMM == 0
+
+		if m.Motion == "G0" {
+			var worstInterference float64
+			var worstStockPt Vec3
+			hitRapid := false
+
+			for s := 0; s < len(stockPts)-1; s++ {
+				a, b := stockPts[s], stockPts[s+1]
+				// Tool tip above stock top throughout segment cannot hit uncut stock.
+				if a[2] >= sz && b[2] >= sz {
+					continue
+				}
+				segXY := math.Hypot(b[0]-a[0], b[1]-a[1])
+				steps := 1
+				if segXY > 0 {
+					steps = int(math.Ceil(segXY / maxStep))
+					if steps < 1 {
+						steps = 1
+					}
+				}
+				for k := 0; k <= steps; k++ {
+					t := float64(k) / float64(steps)
+					px := a[0] + (b[0]-a[0])*t
+					py := a[1] + (b[1]-a[1])*t
+					pz := a[2] + (b[2]-a[2])*t
+					if pz >= sz {
+						continue
+					}
+					ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY, nx, ny)
+					if ixMin > ixMax || iyMin > iyMax {
+						continue
+					}
+					for iy := iyMin; iy <= iyMax; iy++ {
+						cy := -halfSY + (float64(iy)+0.5)*dy
+						dyc := cy - py
+						dy2 := dyc * dyc
+						rowOff := iy * nx
+						for ix := ixMin; ix <= ixMax; ix++ {
+							cx := -halfSX + (float64(ix)+0.5)*dx
+							dxc := cx - px
+							d2 := dxc*dxc + dy2
+							if d2 > r2 {
+								continue
+							}
+							toolZ := pz
+							if !isFlat {
+								toolZ = toolBottomZ(tool.Kind, math.Sqrt(d2), pz, tool)
+							}
+							h := float64(heights[rowOff+ix])
+							if h > toolZ+rapidStockMarginMM {
+								interference := h - toolZ
+								if !hitRapid || interference > worstInterference {
+									hitRapid = true
+									worstInterference = interference
+									worstStockPt = Vec3{cx, cy, toolZ}
+								}
+							}
+						}
+					}
+				}
+			}
+			if hitRapid {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "rapid_into_uncut_stock",
+					Severity:    "error",
+					Message:     fmt.Sprintf("Line %d (G0): rapid move enters uncut stock by %.3f mm", m.Line, worstInterference),
+					Metric:      worstInterference,
+					Limit:       rapidStockMarginMM,
+					Coordinates: setup.Stock.Pose.Apply(worstStockPt),
+				})
+			}
+			continue
+		}
+
+		// Cutting move: G1, G2, or G3.
+		moveSeq++
+		var moveRemovedVol float64
+		var maxDepth float64
+		var maxDepthPt Vec3
+		var throughCutDepth float64
+		var throughCutPt Vec3
+		hitThroughCut := false
+
+		for s := 0; s < len(stockPts)-1; s++ {
+			a, b := stockPts[s], stockPts[s+1]
+			if a[2] >= sz && b[2] >= sz {
+				continue
+			}
+			segXY := math.Hypot(b[0]-a[0], b[1]-a[1])
+			steps := 1
+			if segXY > 0 {
+				steps = int(math.Ceil(segXY / maxStep))
+				if steps < 1 {
+					steps = 1
+				}
+			}
+			for k := 0; k <= steps; k++ {
+				t := float64(k) / float64(steps)
+				px := a[0] + (b[0]-a[0])*t
+				py := a[1] + (b[1]-a[1])*t
+				pz := a[2] + (b[2]-a[2])*t
+				if pz >= sz {
+					continue
+				}
+				ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY, nx, ny)
+				if ixMin > ixMax || iyMin > iyMax {
+					continue
+				}
+				for iy := iyMin; iy <= iyMax; iy++ {
+					cy := -halfSY + (float64(iy)+0.5)*dy
+					dyc := cy - py
+					dy2 := dyc * dyc
+					rowOff := iy * nx
+					for ix := ixMin; ix <= ixMax; ix++ {
+						cx := -halfSX + (float64(ix)+0.5)*dx
+						dxc := cx - px
+						d2 := dxc*dxc + dy2
+						if d2 > r2 {
+							continue
+						}
+						toolZ := pz
+						if !isFlat {
+							toolZ = toolBottomZ(tool.Kind, math.Sqrt(d2), pz, tool)
+						}
+						if toolZ < -throughCutEpsilonMM {
+							pen := -toolZ
+							if !hitThroughCut || pen > throughCutDepth {
+								hitThroughCut = true
+								throughCutDepth = pen
+								throughCutPt = Vec3{cx, cy, toolZ}
+							}
+						}
+						clampedZ := toolZ
+						if clampedZ < 0 {
+							clampedZ = 0
+						}
+						idx := rowOff + ix
+						oldZ := float64(heights[idx])
+						if clampedZ < oldZ {
+							if moveStamp[idx] != moveSeq {
+								moveStamp[idx] = moveSeq
+								cellBefore[idx] = heights[idx]
+							}
+							heights[idx] = float32(clampedZ)
+							moveRemovedVol += (oldZ - clampedZ) * cellArea
+							cellDepth := float64(cellBefore[idx]) - clampedZ
+							if cellDepth > maxDepth {
+								maxDepth = cellDepth
+								maxDepthPt = Vec3{cx, cy, clampedZ}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		totalRemovedVol += moveRemovedVol
+
+		var estWidth float64
+		if moveRemovedVol > 0 && maxDepth > 1e-9 {
+			if xyLen > 1e-6 {
+				estWidth = moveRemovedVol / (xyLen * maxDepth)
+				if estWidth > tool.DiameterMM {
+					estWidth = tool.DiameterMM
+				}
+			} else {
+				estWidth = tool.DiameterMM
+			}
+		}
+
+		var mrr float64
+		if moveDurSec > 0 && moveRemovedVol > 0 {
+			mrr = moveRemovedVol / moveDurSec
+		}
+
+		var feedVal float64
+		if m.Feed != nil {
+			feedVal = *m.Feed
+		}
+		var rpmVal float64
+		if m.SpindleRPM != nil {
+			rpmVal = *m.SpindleRPM
+		}
+		var chipLoad float64
+		if moveRemovedVol > 0 && feedVal > 0 && rpmVal > 0 && tool.Flutes > 0 {
+			chipLoad = feedVal / (rpmVal * float64(tool.Flutes))
+		}
+
+		if mrr > res.PeakMRRMM3PerSec {
+			res.PeakMRRMM3PerSec = mrr
+		}
+		if maxDepth > res.PeakDepthMM {
+			res.PeakDepthMM = maxDepth
+		}
+		if chipLoad > res.PeakChipLoadMM {
+			res.PeakChipLoadMM = chipLoad
+		}
+
+		stat := MoveCutStat{
+			Line:             m.Line,
+			Motion:           m.Motion,
+			Tool:             toolNum,
+			FeedMMMin:        feedVal,
+			SpindleRPM:       rpmVal,
+			PathLengthMM:     pathLen,
+			DurationSec:      moveDurSec,
+			RemovedVolumeMM3: moveRemovedVol,
+			MaxDepthMM:       maxDepth,
+			EstimatedWidthMM: estWidth,
+			MRRMM3PerSec:     mrr,
+			ChipLoadMM:       chipLoad,
+		}
+		if len(res.MoveStats) < maxMoveCutStats {
+			res.MoveStats = append(res.MoveStats, stat)
+		} else {
+			res.MoveStatsTruncated = true
+		}
+
+		// Emit structured physics warnings for this move.
+		if hitThroughCut {
+			addWarning(PhysicsWarning{
+				Line:        m.Line,
+				Code:        "through_cut_into_parallels",
+				Severity:    "error",
+				Message:     fmt.Sprintf("Line %d (%s): cutter extends %.3f mm below stock bottom into parallels or fixture", m.Line, m.Motion, throughCutDepth),
+				Metric:      throughCutDepth,
+				Limit:       0,
+				Coordinates: setup.Stock.Pose.Apply(throughCutPt),
+			})
+		}
+		if moveRemovedVol > 0 {
+			warnPlatePt := setup.Stock.Pose.Apply(maxDepthPt)
+			if maxDepth > matLimits.MaxDepthMM {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "excessive_depth_of_cut",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): axial depth %.2f mm exceeds Carvera Air %s limit %.2f mm", m.Line, m.Motion, maxDepth, matLimits.Name, matLimits.MaxDepthMM),
+					Metric:      maxDepth,
+					Limit:       matLimits.MaxDepthMM,
+					Coordinates: warnPlatePt,
+				})
+			}
+			if tool.FluteLengthMM > 0 && maxDepth > tool.FluteLengthMM {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "depth_exceeds_flute_length",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): axial depth %.2f mm exceeds tool flute length %.2f mm", m.Line, m.Motion, maxDepth, tool.FluteLengthMM),
+					Metric:      maxDepth,
+					Limit:       tool.FluteLengthMM,
+					Coordinates: warnPlatePt,
+				})
+			}
+			if mrr > matLimits.MaxMRRMM3PerSec {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "excessive_mrr",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): MRR %.1f mm³/s exceeds Carvera Air %s limit %.1f mm³/s", m.Line, m.Motion, mrr, matLimits.Name, matLimits.MaxMRRMM3PerSec),
+					Metric:      mrr,
+					Limit:       matLimits.MaxMRRMM3PerSec,
+					Coordinates: warnPlatePt,
+				})
+			}
+			if chipLoad > matLimits.MaxChipLoadMM {
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "excessive_chip_load",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): chip load %.4f mm/tooth exceeds Carvera Air %s limit %.4f mm/tooth", m.Line, m.Motion, chipLoad, matLimits.Name, matLimits.MaxChipLoadMM),
+					Metric:      chipLoad,
+					Limit:       matLimits.MaxChipLoadMM,
+					Coordinates: warnPlatePt,
+				})
+			}
+			dz := stockPts[len(stockPts)-1][2] - stockPts[0][2]
+			if dz < -1e-6 && feedVal > 0 && pathLen > 1e-9 {
+				plungeRate := feedVal * (-dz / pathLen)
+				if plungeRate > matLimits.MaxPlungeMMMin {
+					addWarning(PhysicsWarning{
+						Line:        m.Line,
+						Code:        "excessive_plunge_rate",
+						Severity:    "warning",
+						Message:     fmt.Sprintf("Line %d (%s): plunge rate %.1f mm/min exceeds Carvera Air %s limit %.1f mm/min", m.Line, m.Motion, plungeRate, matLimits.Name, matLimits.MaxPlungeMMMin),
+						Metric:      plungeRate,
+						Limit:       matLimits.MaxPlungeMMMin,
+						Coordinates: warnPlatePt,
+					})
+				}
+			}
+		}
+
+		cutMoveCount++
+		if snapshotInterval > 0 && (cutMoveCount%snapshotInterval == 0 || cutMoveCount == totalCutMoves) && len(res.Snapshots) < maxSnapshots {
+			snapHeights := make([]float32, len(heights))
+			copy(snapHeights, heights)
+			res.Snapshots = append(res.Snapshots, DexelSnapshot{
+				MoveIndex:        moveIdx,
+				Line:             m.Line,
+				ElapsedSeconds:   elapsedSec,
+				RemovedVolumeMM3: totalRemovedVol,
+				Heights:          snapHeights,
+			})
+			lastSnapshotCutMove = cutMoveCount
+		}
+	}
+
+	// Ensure final state is captured if snapshots were requested and the last cut move didn't align on the interval.
+	if maxSnapshots > 0 && totalCutMoves > 0 && lastSnapshotCutMove != totalCutMoves && len(res.Snapshots) < maxSnapshots {
+		snapHeights := make([]float32, len(heights))
+		copy(snapHeights, heights)
+		res.Snapshots = append(res.Snapshots, DexelSnapshot{
+			MoveIndex:        len(report.Moves) - 1,
+			Line:             report.Lines,
+			ElapsedSeconds:   elapsedSec,
+			RemovedVolumeMM3: totalRemovedVol,
+			Heights:          snapHeights,
+		})
+	}
+
+	res.RemovedVolumeMM3 = totalRemovedVol
+	if res.InitialVolumeMM3 > 0 {
+		res.RemovedPercent = (totalRemovedVol / res.InitialVolumeMM3) * 100.0
+	}
+	res.Grid = grid
+
+	if opts.TargetPart != nil {
+		targetPose := setup.Stock.Pose
+		if opts.TargetPose != nil {
+			targetPose = *opts.TargetPose
+		}
+		diff, err := DiffCutAgainstCAD(grid, *opts.TargetPart, targetPose, tolMM)
+		if err != nil {
+			return CutSimResult{}, fmt.Errorf("cad diff: %w", err)
+		}
+		res.CADDiff = &diff
+	}
+
+	return res, nil
+}
+
+func isSimulatableMove(m gcode.Move) bool {
+	if m.MachineCoordinates || m.CoordinateSystem != "G54" {
+		return false
+	}
+	if m.Motion != "G0" && m.Motion != "G1" && m.Motion != "G2" && m.Motion != "G3" {
+		return false
+	}
+	if (m.Motion == "G2" || m.Motion == "G3") && m.Arc == nil {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if m.Start[i] == nil || m.End[i] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY float64, nx, ny int) (int, int, int, int) {
+	ixMin := int(math.Floor((px - radius + halfSX) * invDX))
+	ixMax := int(math.Floor((px + radius + halfSX) * invDX))
+	iyMin := int(math.Floor((py - radius + halfSY) * invDY))
+	iyMax := int(math.Floor((py + radius + halfSY) * invDY))
+	if ixMin < 0 {
+		ixMin = 0
+	}
+	if iyMin < 0 {
+		iyMin = 0
+	}
+	if ixMax >= nx {
+		ixMax = nx - 1
+	}
+	if iyMax >= ny {
+		iyMax = ny - 1
+	}
+	return ixMin, ixMax, iyMin, iyMax
+}

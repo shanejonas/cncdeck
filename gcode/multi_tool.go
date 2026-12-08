@@ -65,6 +65,10 @@ func PrepareMultiToolProgram(data []byte, loadedTool int) ([]byte, ProgramToolPl
 			case w.letter == 'M' && w.value == 5:
 				spindleRunning = false
 				other = true
+			case w.letter == 'M' && (w.value == 801 || w.value == 802 || w.value == 851 || w.value == 852):
+				// EXT output (M851/M852) and internal vacuum (M801/M802) are valid
+				// alongside cutting code, but must not share a line with M6.
+				other = true
 			case w.letter == 'M' && w.value == 6:
 				change++
 			case w.letter == 'T' && w.value >= 1 && w.value <= 99 && math.Trunc(w.value) == w.value && tool == 0:

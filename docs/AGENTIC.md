@@ -278,3 +278,81 @@ cncdeck machining job start --review REVIEW_ID --confirm --key run-1 JOB_ID
 ```
 
 Every command supports `--url` and `--json`.
+
+## Pillars 1–5: Vacuum, Telemetry, Cut Simulation, Metrology, Workholding, and Restart
+
+CNCdeck extends live machining and offline verification with five capability areas, exposed through the HTTP API and the `cncdeck` CLI.
+
+### 1. EXT SSR Vacuum Automation (`cncdeck vacuum`)
+
+CNCdeck manages the Carvera Air EXT solid-state relay output (`M851 S100` / `M851 S0`) alongside the firmware's `auto_ext_out` setting from `config.txt`:
+
+- **Endpoints:** `GET /vacuum`, `PUT /vacuum/policy`, `POST /vacuum/ext` (`{"enabled": true|false}`).
+- **Policy fields:** `auto_ext` (default `false`), `cooldown_seconds` (`0–120`, default `10`), `pause_during_tool_change` (default `true`), and `power_percent` (`1–100`, default `100`).
+- When firmware `auto_ext_out` is `true`, CNCdeck skips automatic EXT toggling during jobs so it does not conflict with firmware control.
+
+```sh
+cncdeck vacuum status
+cncdeck vacuum on
+cncdeck vacuum off
+cncdeck vacuum policy --auto-ext=true --cooldown 15 --pause-on-tool-change=true
+```
+
+### 2. Live Telemetry, Spindle Watchdog, and Flight Recordings (`cncdeck telemetry`)
+
+CNCdeck records up to 1,800 recent machine status samples in an in-memory ring buffer, runs a spindle stall and overtemperature watchdog, and saves up to 1,800 evenly decimated samples per completed job as a persistent flight recording in SQLite:
+
+- **Endpoints:** `GET /telemetry?limit=N`, `PUT /telemetry/watchdog`, `GET /telemetry/recordings`, `GET /telemetry/recordings/{jobId}`.
+- **Watchdog thresholds:** `rpm_droop_percent` (`10–80%`, default `25`), `min_target_rpm` (`1000–24000`, default `3000`), `consecutive_samples` (`2–20`, default `3`), `max_spindle_temp_c` (`40–100 °C`, default `65`), and `action` (`alert`, `feed_drop_50`, or `hold`).
+
+```sh
+cncdeck telemetry recent --limit 50
+cncdeck telemetry watchdog --enabled=true --droop 25 --max-temp 65 --action feed_drop_50
+cncdeck telemetry recordings
+cncdeck telemetry recording JOB_ID
+```
+
+### 3. 3D Dexel Material Removal Simulation and CAD Diff (`cncdeck simulate-cut`)
+
+Workspace cut simulation sweeps each move's active cutter profile over a 2.5D dexel height grid (0.15–2.0 mm cell resolution, up to 120,000 cells, up to 100 playback snapshots, and up to 2,000 physics warnings) and checks engagement against conservative Carvera Air (200 W spindle) presets (`aluminum_6061`, `aluminum_7075`, `brass`, `delrin`, `acrylic`, `fr4`, `hardwood`):
+
+- **Endpoint:** `POST /workspace/simulate-cut` (`{"program", "material", "resolution_mm", "use_tool_library", "max_snapshots", "target_model_id", "tolerance_mm"}`).
+- When `target_model_id` is supplied, CNCdeck rasterizes the upper Z envelope of the target CAD mesh onto the dexel grid and reports in-tolerance, gouge, and uncut cell counts and worst-case deviations in millimeters.
+
+```sh
+cncdeck simulate-cut part.nc --material aluminum_6061 --resolution 0.5
+cncdeck simulate-cut part.nc --material delrin --target-model MODEL_ID --tolerance 0.05 --snapshots 10
+```
+
+### 4. Metrology: Probe Calibration, Stock Angle, FAI, and Z Auto-Leveling (`cncdeck metrology`)
+
+All physical probing endpoints check active machine state and require explicit confirmation (`--confirm` / `"confirmed": true`):
+
+- **3D Probe Calibration:** Measures effective ball diameter and X/Y runout offsets against a precision ring bore or gauge block (`GET /metrology/probe-calibration`, `POST /metrology/probe-calibration/run`).
+- **Stock Angle Measurement:** Probes two points along a stock edge (`front_y`, `back_y`, `left_x`, `right_x`) to compute skew angle and optionally apply WCS rotation (`POST /metrology/stock-angle`).
+- **First-Article Inspection (FAI):** Runs up to 64 feature checks (`bore_diameter`, `boss_width`, `web_width`, `pocket_width`, `surface_z`), records pass/fail verdicts and suggested radial compensation, and stores reports in SQLite (`GET /metrology/fai`, `GET /metrology/fai/{id}`, `POST /metrology/fai/run`).
+- **Surface Maps and Z Auto-Level Warping:** Reviews and probes a `2x2` to `25x25` Z surface grid (`GET /metrology/surface-maps`, `GET /metrology/surface-maps/{id}`, `POST /metrology/surface-maps/review`, `POST /metrology/surface-maps/run`), then subdivides moves (0.25–20.0 mm max segment length) and warps cutting Z depths by bilinear interpolation (`POST /metrology/surface-maps/{id}/warp`).
+
+```sh
+cncdeck metrology calibration
+cncdeck metrology calibrate ring-spec.json --confirm
+cncdeck metrology stock-angle front-edge.json --confirm
+cncdeck metrology fai list
+cncdeck metrology fai show REPORT_ID
+cncdeck metrology fai run fai-plan.json --confirm
+cncdeck metrology surface-map list
+cncdeck metrology surface-map show MAP_ID
+cncdeck metrology surface-map review grid-spec.json
+cncdeck metrology surface-map run REVIEW_ID --confirm
+cncdeck metrology surface-map warp MAP_ID pcb.nc --max-segment 1.5 --out pcb-warped.nc
+```
+
+### 5. Flexible Workholding, Mesh BVH Clearance, and Restart-From-Line (`cncdeck restart-plan`)
+
+- **Flexible Workholding & Triangle-Mesh BVH Clearance:** Beyond vises, workspace setups support up to 32 non-vise workholding items (`toe_clamp`, `step_clamp`, `spoilboard`, `tape_bed`, `locating_pin`, `soft_jaw`, `custom_vise`, `custom_mesh`) with standard Carvera Air / SMW presets at `GET /workspace/workholding/presets`. Exact swept tool-and-holder clearance against triangle meshes uses a BVH (up to 8 triangles per leaf) via `POST /workspace/workholding/mesh-clearance`.
+- **Restart-From-Line:** Reconstructs modal state (units, distance mode, plane, WCS, motion mode, tool, spindle state/RPM, feed rate, EXT state, and XYZ position) through `line - 1` and generates a self-contained restart G-code program with safe retract, modal restore, XY rapid, controlled Z plunge, and the remaining lines (`POST /machining/jobs/{id}/restart-plan` or `POST /machining/restart/plan`).
+
+```sh
+cncdeck restart-plan --line 420 --clearance-z 10 --plunge-feed 120 --job JOB_ID --out resume.nc
+cncdeck restart-plan --line 420 --clearance-z 10 --plunge-feed 120 part.nc --out resume.nc
+```

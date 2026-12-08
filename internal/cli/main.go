@@ -62,6 +62,16 @@ func (a *cli) run(args []string) (err error) {
 		return a.setupSheetsCommand(args[1:])
 	case "machining":
 		return a.machiningCommand(args[1:])
+	case "vacuum":
+		return a.vacuumCommand(args[1:])
+	case "telemetry":
+		return a.telemetryCommand(args[1:])
+	case "simulate-cut":
+		return a.simulateCutCommand(args[1:])
+	case "metrology":
+		return a.metrologyCommand(args[1:])
+	case "restart-plan":
+		return a.restartPlanCommand(args[1:])
 	case "inputs", "config", "profile", "firmware":
 		if len(args) < 2 || args[1] == "--help" || args[1] == "-h" {
 			return a.help(args[0])

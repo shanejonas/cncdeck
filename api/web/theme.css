@@ -21,3 +21,5 @@ label{color:#d2cec8!important}input,select,textarea{background:#101012!important
 .setup-op-card.status-in_progress{border-left-color:#edc46a!important}
 .setup-op-card.status-completed{border-left-color:#ff8a36!important}
 nav a .nav-badge{background:#ff8a36!important;color:#211006!important}
+.vac-live-box,.vac-policy-form,.tele-chart-card,.tele-alerts-list li,.metro-fai-report,.pendant-axis-card,.pendant-step-pill span,.ws-cutsim-kpi,.ws-playback-bar,.ws-wh-item,.ws-cutsim-warn-list li{background:#111113!important;border-color:#363639!important}
+.vac-on-badge{background:#342012!important;border-color:#ff8a36!important;color:#ffad70!important}

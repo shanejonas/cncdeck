@@ -276,6 +276,14 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 	startDeadline := time.Now().Add(c.cfg.Timeout)
 	startedAt := time.Now()
 	seenRunning := false
+	vacuumStarted := false
+	c.BeginFlightRecording(job.ID, job.Name)
+	defer func() {
+		_, _ = c.FinishFlightRecording(job.ID)
+		if vacuumStarted {
+			c.VacuumOnJobEnd(c.ctx)
+		}
+	}()
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -311,12 +319,22 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 		case "Run":
 			seenRunning = true
 			if current.State != "running" && current.State != "cancel_requested" {
+				wasToolWait := current.State == "tool_change_wait"
 				_ = c.transition(job.ID, "running", "Run observed", nil)
+				if !vacuumStarted {
+					vacuumStarted = true
+					c.VacuumOnJobStart(c.ctx)
+				} else if wasToolWait {
+					c.VacuumOnJobResume(c.ctx)
+				}
 			}
 		case "Tool":
 			seenRunning = true
 			if current.State != "tool_change_wait" {
 				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
+				if vacuumStarted {
+					c.VacuumOnToolWait(c.ctx)
+				}
 			}
 		case "Pause", "Hold", "Wait":
 			if current.State != "paused" && current.State != "cancel_requested" {

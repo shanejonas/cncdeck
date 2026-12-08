@@ -456,12 +456,31 @@ func (c *Controller) executeProposal(ctx context.Context, prop Proposal) (string
 				return "", fmt.Errorf("invalid manual_jog payload: %w", err)
 			}
 		}
+		if c.cfg.Capability == Simulation {
+			_, _ = c.ArmMotion(ctx)
+			minLim, maxLim := -350.0, 350.0
+			feed := 300.0
+			if req.Axis == "Z" {
+				feed = 120.0
+			}
+			rec, err := c.Move(ctx, MoveSpec{
+				Axis:            req.Axis,
+				Distance:        req.Distance,
+				Feed:            feed,
+				Units:           "mm",
+				CoordinateFrame: "machine",
+				Minimum:         &minLim,
+				Maximum:         &maxLim,
+			}, key)
+			return rec.ID, err
+		}
 		req.Confirmed = true
 		rec, err := c.Manual(ctx, "jog", req, key)
 		return rec.ID, err
 
 	case "manual_home":
 		if c.cfg.Capability == Simulation {
+			_, _ = c.ArmMotion(ctx)
 			rec, err := c.Home(ctx, key)
 			return rec.ID, err
 		}
@@ -472,12 +491,16 @@ func (c *Controller) executeProposal(ctx context.Context, prop Proposal) (string
 		rec, err := c.Manual(ctx, "clear-alarm", ManualRequest{Confirmed: true}, key)
 		return rec.ID, err
 
-	case "manual_ext":
+	case "manual_ext", "set_ext_vacuum":
 		var req ManualRequest
 		if len(prop.Payload) > 0 {
 			if err := json.Unmarshal(prop.Payload, &req); err != nil {
 				return "", fmt.Errorf("invalid manual_ext payload: %w", err)
 			}
+		}
+		if req.Enabled != nil {
+			_, err := c.SetEXTLive(ctx, *req.Enabled)
+			return "", err
 		}
 		req.Confirmed = true
 		rec, err := c.Manual(ctx, "ext", req, key)

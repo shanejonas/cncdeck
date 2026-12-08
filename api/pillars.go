@@ -1,0 +1,478 @@
+package api
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"cncdeck/carvera"
+	"cncdeck/gcode"
+	"cncdeck/workspace"
+)
+
+const (
+	defaultTelemetryLimit = 300
+	maxTelemetryLimit     = 1800
+	maxProgramJSONBytes   = 48 << 20
+)
+
+type cutSimRequest struct {
+	Program        string                    `json:"program"`
+	Material       string                    `json:"material"`
+	ResolutionMM   float64                   `json:"resolution_mm"`
+	UseToolLibrary *bool                     `json:"use_tool_library"`
+	DefaultTool    *workspace.CutTool        `json:"default_tool"`
+	Tools          map[int]workspace.CutTool `json:"tools"`
+	MaxSnapshots   int                       `json:"max_snapshots"`
+	TargetModelID  string                    `json:"target_model_id"`
+	TargetMesh     *workspace.Mesh           `json:"target_mesh"`
+	TargetPose     *workspace.Pose           `json:"target_pose"`
+	ToleranceMM    float64                   `json:"tolerance_mm"`
+}
+
+func (s Server) pillarRoutes(mux *http.ServeMux) {
+	// -------------------------------------------------------------------------
+	// Pillar 1: Vacuum & Telemetry
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("GET /vacuum", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.VacuumStatus(r.Context())
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /vacuum/policy", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.VacuumPolicy
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SetVacuumPolicy(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /vacuum/ext", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if q.Enabled == nil {
+			respond(w, nil, errors.New("enabled is required"))
+			return
+		}
+		v, err := s.Machine.SetEXTLive(r.Context(), *q.Enabled)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /telemetry", func(w http.ResponseWriter, r *http.Request) {
+		limit := defaultTelemetryLimit
+		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+			n, err := strconv.Atoi(rawLimit)
+			if err != nil || n <= 0 {
+				respond(w, nil, errors.New("limit must be a positive integer"))
+				return
+			}
+			if n > maxTelemetryLimit {
+				n = maxTelemetryLimit
+			}
+			limit = n
+		}
+		policy, err := s.Machine.WatchdogPolicy()
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		respond(w, map[string]any{
+			"samples":  s.Machine.RecentTelemetry(limit),
+			"alerts":   s.Machine.RecentWatchdogAlerts(),
+			"watchdog": policy,
+		}, nil)
+	})
+	mux.HandleFunc("PUT /telemetry/watchdog", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.WatchdogPolicy
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SetWatchdogPolicy(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /telemetry/recordings", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListFlightRecordings()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetFlightRecording(r.PathValue("jobId"))
+		respond(w, v, err)
+	})
+
+	// -------------------------------------------------------------------------
+	// Pillar 2: 3D Dexel Cut Simulation & CAD-vs-Cut Diff
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("POST /workspace/simulate-cut", func(w http.ResponseWriter, r *http.Request) {
+		var q cutSimRequest
+		if err := decodeMax(w, r, &q, maxProgramJSONBytes); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		setup, err := s.Machine.Workspace()
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		opts := workspace.CutSimOptions{
+			ResolutionMM: q.ResolutionMM,
+			Material:     q.Material,
+			MaxSnapshots: q.MaxSnapshots,
+			TargetPose:   q.TargetPose,
+			ToleranceMM:  q.ToleranceMM,
+		}
+		if q.DefaultTool != nil {
+			opts.DefaultTool = *q.DefaultTool
+		}
+
+		tools := make(map[int]workspace.CutTool)
+		if q.UseToolLibrary == nil || *q.UseToolLibrary {
+			libTools, err := s.Machine.ListTools()
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			for _, td := range libTools {
+				if ct, ok := cutToolFromDefinition(td); ok {
+					tools[td.Number] = ct
+				}
+			}
+		}
+		for num, ct := range q.Tools {
+			tools[num] = ct
+		}
+		if len(tools) > 0 {
+			opts.Tools = tools
+		}
+
+		if q.TargetMesh != nil {
+			opts.TargetPart = q.TargetMesh
+		} else if strings.TrimSpace(q.TargetModelID) != "" {
+			meshData, err := s.Machine.WorkspaceModels().Mesh(strings.TrimSpace(q.TargetModelID))
+			if err != nil {
+				respond(w, nil, fmt.Errorf("target model %s: %w", q.TargetModelID, err))
+				return
+			}
+			opts.TargetPart = mergeMeshData(meshData)
+		}
+
+		res, err := workspace.SimulateCut(setup, []byte(q.Program), opts)
+		respond(w, res, err)
+	})
+
+	// -------------------------------------------------------------------------
+	// Pillar 3: Metrology, Calibration, FAI & Auto-Leveling
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("GET /metrology/probe-calibration", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetProbeCalibration()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/probe-calibration/run", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Spec      carvera.ProbeCalibrationSpec `json:"spec"`
+			Confirmed bool                         `json:"confirmed"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.CalibrateProbe(r.Context(), q.Spec, q.Confirmed)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/stock-angle", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Spec      carvera.StockAngleSpec `json:"spec"`
+			Confirmed bool                   `json:"confirmed"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.ProbeStockAngle(r.Context(), q.Spec, q.Confirmed)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /metrology/fai", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListFAIReports()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /metrology/fai/{id}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetFAIReport(r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/fai/run", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Plan      carvera.FAIPlan `json:"plan"`
+			Confirmed bool            `json:"confirmed"`
+		}
+		if err := decodeMax(w, r, &q, 1<<20); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.RunFAIPlan(r.Context(), q.Plan, q.Confirmed)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /metrology/surface-maps", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListSurfaceMaps()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /metrology/surface-maps/{id}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetSurfaceMap(r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/surface-maps/review", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.SurfaceMapSpec
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.ReviewSurfaceMap(r.Context(), q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/surface-maps/run", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			ReviewID  string `json:"review_id"`
+			Confirmed bool   `json:"confirmed"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.RunSurfaceMap(r.Context(), q.ReviewID, q.Confirmed)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/surface-maps/{id}/warp", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Program      string  `json:"program"`
+			MaxSegmentMM float64 `json:"max_segment_mm"`
+		}
+		if err := decodeMax(w, r, &q, maxProgramJSONBytes); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		warped, report, err := s.Machine.WarpProgramWithSurfaceMap(r.PathValue("id"), []byte(q.Program), q.MaxSegmentMM)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		respond(w, map[string]any{
+			"program": string(warped),
+			"report":  report,
+		}, nil)
+	})
+
+	// -------------------------------------------------------------------------
+	// Pillar 4: Workholding Presets & BVH Mesh Clearance
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("GET /workspace/workholding/presets", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, workspace.WorkholdingPresets(), nil)
+	})
+	mux.HandleFunc("POST /workspace/workholding/mesh-clearance", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Program string                  `json:"program"`
+			Tool    *workspace.ToolEnvelope `json:"tool"`
+		}
+		if err := decodeMax(w, r, &q, maxProgramJSONBytes); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if q.Tool != nil {
+			if err := validateToolEnvelopeInput(*q.Tool); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		setup, err := s.Machine.Workspace()
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		zero := 0.0
+		report, err := gcode.Inspect([]byte(q.Program), gcode.Setup{
+			IncludeMoves:   true,
+			AllowMultiTool: true,
+			TLO:            &zero,
+			G92:            []float64{0, 0, 0},
+			WorkOffsets:    map[string][]float64{"G54": {0, 0, 0}},
+		})
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+
+		cache := s.Machine.WorkspaceModels()
+		obstacles := make([]workspace.MeshObstacle, 0, len(setup.Fixtures))
+		for _, f := range setup.Fixtures {
+			if f.ModelID == "" {
+				continue
+			}
+			meshData, err := cache.Mesh(f.ModelID)
+			if err != nil {
+				respond(w, nil, fmt.Errorf("fixture %q model %s: %w", f.ID, f.ModelID, err))
+				return
+			}
+			md := meshData
+			obstacles = append(obstacles, workspace.MeshObstacle{
+				ID:   f.ID,
+				Name: f.Name,
+				Pose: f.Pose,
+				Data: &md,
+				BVH:  workspace.BuildBVHFromMeshData(md, f.Pose),
+			})
+		}
+
+		clearance := workspace.CheckMeshClearance(report.Moves, setup.WorkOrigin, obstacles, q.Tool)
+		respond(w, clearance, nil)
+	})
+
+	// -------------------------------------------------------------------------
+	// Pillar 5: Safe Mid-Job Restart-from-Line
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("POST /machining/jobs/{id}/restart-plan", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			TargetLine      int     `json:"target_line"`
+			ClearanceZMM    float64 `json:"clearance_z_mm"`
+			PlungeFeedMMMin float64 `json:"plunge_feed_mm_min"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		job, err := s.Machine.Record(r.PathValue("id"))
+		if err == nil && job.Kind != "job" {
+			err = sql.ErrNoRows
+		}
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if strings.TrimSpace(job.File) == "" {
+			respond(w, nil, errors.New("job record does not reference a controller file"))
+			return
+		}
+		data, err := s.Machine.Download(r.Context(), job.File)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		plan, err := gcode.BuildRestartProgram(data, q.TargetLine, q.ClearanceZMM, q.PlungeFeedMMMin)
+		respond(w, plan, err)
+	})
+	mux.HandleFunc("POST /machining/restart/plan", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Program         string  `json:"program"`
+			TargetLine      int     `json:"target_line"`
+			ClearanceZMM    float64 `json:"clearance_z_mm"`
+			PlungeFeedMMMin float64 `json:"plunge_feed_mm_min"`
+		}
+		if err := decodeMax(w, r, &q, maxProgramJSONBytes); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		plan, err := gcode.BuildRestartProgram([]byte(q.Program), q.TargetLine, q.ClearanceZMM, q.PlungeFeedMMMin)
+		respond(w, plan, err)
+	})
+	mux.HandleFunc("POST /machining/restart/prepare", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Name            string  `json:"name"`
+			Program         string  `json:"program"`
+			TargetLine      int     `json:"target_line"`
+			ClearanceZMM    float64 `json:"clearance_z_mm"`
+			PlungeFeedMMMin float64 `json:"plunge_feed_mm_min"`
+		}
+		if err := decodeMax(w, r, &q, maxProgramJSONBytes); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		plan, err := gcode.BuildRestartProgram([]byte(q.Program), q.TargetLine, q.ClearanceZMM, q.PlungeFeedMMMin)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		name := strings.TrimSpace(q.Name)
+		if name == "" {
+			name = fmt.Sprintf("restart-line-%d.nc", q.TargetLine)
+		}
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		if key == "" {
+			key = randomKey("restart")
+		}
+		op, err := s.Machine.Prepare(r.Context(), name, []byte(plan.Program), key)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Location", "/operations/"+op.ID)
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"plan":      plan,
+			"operation": op,
+		})
+	})
+}
+
+func cutToolFromDefinition(td carvera.ToolDefinition) (workspace.CutTool, bool) {
+	kind := strings.ToLower(strings.TrimSpace(td.Kind))
+	switch kind {
+	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill":
+	case "engraver":
+		kind = "vbit"
+	default:
+		// Skip non-cutting probe entries (probe_3d, probe_z).
+		return workspace.CutTool{}, false
+	}
+	return workspace.CutTool{
+		Number:         td.Number,
+		Kind:           kind,
+		DiameterMM:     td.DiameterMM,
+		FluteLengthMM:  td.FluteLengthMM,
+		StickoutMM:     td.StickoutMM,
+		Flutes:         td.Flutes,
+		CornerRadiusMM: td.CornerRadiusMM,
+	}, true
+}
+
+func mergeMeshData(data workspace.MeshData) *workspace.Mesh {
+	if len(data.Meshes) == 0 {
+		return nil
+	}
+	if len(data.Meshes) == 1 {
+		m := data.Meshes[0]
+		return &m
+	}
+	merged := workspace.Mesh{Name: data.Meshes[0].Name}
+	for _, m := range data.Meshes {
+		base := uint32(len(merged.Positions) / 3)
+		merged.Positions = append(merged.Positions, m.Positions...)
+		for _, idx := range m.Indices {
+			merged.Indices = append(merged.Indices, idx+base)
+		}
+	}
+	return &merged
+}
+
+func validateToolEnvelopeInput(t workspace.ToolEnvelope) error {
+	for _, v := range []float64{t.Diameter, t.Stickout, t.HolderDiameter, t.HolderLength} {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 500 {
+			return errors.New("tool envelope dimensions must be positive and at most 500 mm")
+		}
+	}
+	return nil
+}
+
+func randomKey(prefix string) string {
+	var b [12]byte
+	_, _ = rand.Read(b[:])
+	return prefix + "-" + hex.EncodeToString(b[:])
+}

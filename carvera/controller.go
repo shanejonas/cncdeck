@@ -641,7 +641,13 @@ func (c *Controller) Refresh(ctx context.Context) (Status, error) {
 			}
 		}
 	})
-	return c.Status(), err
+	status := c.Status()
+	if err == nil && status.Report != nil && !status.Stale {
+		if sample, ok := SampleFromStatus(status, nil); ok {
+			c.RecordTelemetrySample(sample)
+		}
+	}
+	return status, err
 }
 func (c *Controller) Identity(ctx context.Context) (map[string]string, error) {
 	out := map[string]string{}

@@ -36,6 +36,7 @@ func (s Server) Handler() http.Handler {
 	s.workspaceRoutes(mux)
 	s.machiningRoutes(mux)
 	s.agenticRoutes(mux)
+	s.pillarRoutes(mux)
 	mux.HandleFunc("GET /firmware/updates", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Machine.CheckFirmware(r.Context(), firmware.Source(r.URL.Query().Get("source")))
 		respond(w, v, e)
@@ -246,7 +247,11 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrToolNotFound),
 			errors.Is(err, carvera.ErrProposalNotFound),
 			errors.Is(err, carvera.ErrSetupSheetNotFound),
-			errors.Is(err, carvera.ErrSetupOperationNotFound):
+			errors.Is(err, carvera.ErrSetupOperationNotFound),
+			errors.Is(err, carvera.ErrFlightRecordingNotFound),
+			errors.Is(err, carvera.ErrProbeCalibrationNotFound),
+			errors.Is(err, carvera.ErrFAIReportNotFound),
+			errors.Is(err, carvera.ErrSurfaceMapNotFound):
 			code = http.StatusNotFound
 		case errors.Is(err, carvera.ErrDisconnected):
 			code = http.StatusServiceUnavailable

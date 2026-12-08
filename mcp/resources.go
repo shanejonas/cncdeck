@@ -70,6 +70,30 @@ func resourceDefinitions() []resourceDefinition {
 			Description: "Prepared, active, and historical machining job records.",
 			MimeType:    "application/json",
 		},
+		{
+			URI:         "cncdeck://vacuum",
+			Name:        "Vacuum Status",
+			Description: "Live Carvera EXT dust-collector output state, firmware auto-EXT configuration, CNCdeck vacuum policy, and post-job cooldown status.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "cncdeck://telemetry",
+			Name:        "Telemetry & Watchdog",
+			Description: "Recent machine telemetry samples, watchdog alerts, and active spindle stall/overtemperature watchdog policy.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "cncdeck://fai-reports",
+			Name:        "First-Article Inspection Reports",
+			Description: "Persisted first-article inspection (FAI) reports with feature measurements, tolerance verdicts, and suggested radial compensations.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "cncdeck://surface-maps",
+			Name:        "Surface Maps",
+			Description: "Persisted Z auto-leveling surface probe grids in work coordinates.",
+			MimeType:    "application/json",
+		},
 	}
 }
 
@@ -106,6 +130,22 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest) *rpcRe
 		data, err = s.ctrl.ListSetupSheets()
 	case "cncdeck://jobs":
 		data, err = s.ctrl.Jobs()
+	case "cncdeck://vacuum":
+		data, err = s.ctrl.VacuumStatus(ctx)
+	case "cncdeck://telemetry":
+		var policy any
+		policy, err = s.ctrl.WatchdogPolicy()
+		if err == nil {
+			data = map[string]any{
+				"samples":  s.ctrl.RecentTelemetry(defaultMCPTelemetryLimit),
+				"alerts":   s.ctrl.RecentWatchdogAlerts(),
+				"watchdog": policy,
+			}
+		}
+	case "cncdeck://fai-reports":
+		data, err = s.ctrl.ListFAIReports()
+	case "cncdeck://surface-maps":
+		data, err = s.ctrl.ListSurfaceMaps()
 	default:
 		return &rpcResponse{
 			JSONRPC: "2.0",

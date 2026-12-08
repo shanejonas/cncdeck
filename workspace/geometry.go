@@ -23,6 +23,9 @@ func Obstacles(s Setup) []Box {
 			out = append(out, Box{Name: v.ID + " jaw/base", Pose: v.Pose, Min: Vec3{-v.Width / 2, y - v.BaseDepth/2, 0}, Max: Vec3{v.Width / 2, y + v.BaseDepth/2, v.SupportHeight + v.JawHeight}})
 		}
 	}
+	for _, f := range s.Fixtures {
+		out = append(out, FixtureBox(f))
+	}
 	return out
 }
 func StockBox(s Stock) Box {

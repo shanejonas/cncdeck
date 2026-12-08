@@ -71,3 +71,52 @@
 
 #ws-stock-search{margin:0 0 14px}
 #ws-stock-search input{max-width:10rem}
+
+/* 3D Cut Simulation, CAD-vs-Cut Heatmap & Flexible Workholding */
+.ws-cutsim-mount{display:grid;gap:16px;margin-top:18px}
+.ws-cutsim-head{display:flex;justify-content:space-between;align-items:flex-start;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+.ws-cutsim-head h2{margin:0 0 4px;font-size:15px}
+.ws-cutsim-head p{margin:0}
+.ws-cutsim-head .actions{margin:0}
+.ws-cutsim-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 12px;margin-bottom:12px}
+.ws-cutsim-controls label{font-size:10px;text-transform:uppercase;letter-spacing:.6px;margin-bottom:5px}
+.ws-cutsim-controls input,.ws-cutsim-controls select{min-height:36px;padding:6px 9px;font-size:12px}
+.ws-cutsim-code-details{margin:10px 0 14px;border-top:1px solid var(--line);padding-top:10px}
+.ws-cutsim-code-details textarea{min-height:130px;margin-top:8px;font-size:11px}
+.ws-cutsim-kpis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin:14px 0}
+.ws-cutsim-kpi{background:#111113;border:1px solid var(--line);border-radius:8px;padding:10px 11px;display:grid;gap:3px;min-width:0}
+.ws-cutsim-kpi-label{font:10px var(--mono);color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.ws-cutsim-kpi-val{font:700 17px var(--mono);color:#f3f0eb;letter-spacing:-.4px;overflow-wrap:anywhere}
+.ws-cutsim-kpi small{font:10px var(--mono);color:var(--muted)}
+.ws-cutsim-kpi.tone-good{border-color:#265b3d;background:#111b15}
+.ws-cutsim-kpi.tone-good .ws-cutsim-kpi-val{color:#34d399}
+.ws-cutsim-kpi.tone-warn{border-color:#65532d;background:#1d1911}
+.ws-cutsim-kpi.tone-warn .ws-cutsim-kpi-val{color:#edc46a}
+.ws-cutsim-kpi.tone-bad{border-color:#68332e;background:#241413}
+.ws-cutsim-kpi.tone-bad .ws-cutsim-kpi-val{color:#ff8480}
+.ws-cutsim-toolbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:12px 0}
+.ws-cutsim-modes{display:flex;gap:6px;flex-wrap:wrap}
+.ws-cutsim-modes button[aria-pressed=true]{background:#302014!important;color:#ffa35f!important;border-color:#ff8a36!important}
+.ws-heatmap-legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap;font:11px var(--mono);color:var(--muted)}
+.ws-hm-swatch{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.ws-hm-ok{background:#22c55e}
+.ws-hm-gouge{background:#ef4444}
+.ws-hm-uncut{background:#3b82f6}
+.ws-cutsim-cad-summary{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
+.ws-playback-bar{display:flex;align-items:center;gap:12px;padding:12px 14px;background:#111113;border:1px solid var(--line);border-radius:8px;margin:12px 0}
+.ws-playback-bar button{min-width:92px;min-height:36px;padding:6px 12px}
+.ws-playback-bar input[type=range]{flex:1;min-width:120px}
+.ws-playback-status{font-size:11px;color:#e6dfd6;white-space:nowrap}
+.ws-cutsim-warn-details{margin-top:10px}
+.ws-cutsim-warn-list{list-style:none;margin:10px 0 0;padding:0;display:grid;gap:6px}
+.ws-cutsim-warn-list li{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;background:#111113;border:1px solid var(--line);border-radius:6px;font-size:12px}
+.ws-wh-add-grid{display:grid;grid-template-columns:1.5fr 1.2fr repeat(3,minmax(70px,.65fr)) auto;gap:10px;align-items:end;margin-bottom:10px}
+.ws-wh-add-grid label{font-size:10px;text-transform:uppercase;letter-spacing:.5px;margin-bottom:5px}
+.ws-wh-add-grid input,.ws-wh-add-grid select{min-height:36px;padding:6px 8px;font-size:12px}
+.ws-wh-add-btn button{min-height:36px;white-space:nowrap}
+.ws-wh-items{display:grid;gap:8px;margin-top:10px}
+.ws-wh-item{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 12px;background:#111113;border:1px solid var(--line);border-radius:8px}
+.ws-wh-item strong{font-size:12px;margin-right:8px}
+.ws-wh-item small{display:block;color:var(--muted);margin-top:4px;font-size:11px}
+@media(max-width:1100px){.ws-cutsim-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}.ws-wh-add-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.ws-cutsim-controls{grid-template-columns:repeat(2,minmax(0,1fr))}.ws-cutsim-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ws-playback-bar{flex-wrap:wrap}.ws-wh-add-grid{grid-template-columns:1fr}}

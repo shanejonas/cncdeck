@@ -125,14 +125,39 @@ function programRow(job, highlight, unavailable) {
   const metadata=[...(job.required_tools??[]).map(n=>'T'+n),fileSize(job.result?.bytes)].filter(Boolean);
   const review=job.state==='ready'? `<button class="${highlight?'':'secondary'}" data-action="review-job" data-id="${id}" ${unavailable?'disabled':''}>Review start</button>`:
     `<span class="job-state">${esc(labels[job.state]??job.state)}</span>`;
+  const restart=job.file&&job.state==='ready'? `<button class="secondary" data-action="open-restart-job" data-id="${id}">Restart from line…</button>`:'';
   const download=job.file&&job.state==='ready'? `<button class="quiet job-download" data-action="download-file" data-path="${esc(job.file)}" data-name="${filename}" ${unavailable?'disabled':''} aria-label="Download ${filename}">Download</button>`:'';
-  return `<tr><td><strong>${filename}</strong>${metadata.length?`<span class="job-subline">${esc(metadata.join(' · '))}</span>`:''}</td><td><div class="job-row-actions">${review}${download}</div></td></tr>`;
+  return `<tr><td><strong>${filename}</strong>${metadata.length?`<span class="job-subline">${esc(metadata.join(' · '))}</span>`:''}</td><td><div class="job-row-actions">${review}${restart}${download}</div></td></tr>`;
 }
 
 export function jobHistory(jobs, date) {
   if(!jobs.length)return '';
+  const canRestart = job => !!job.file && ['halted','canceled','failed','ready','completed'].includes(job.state);
   return `<section class="panel job-history"><h2>Job history</h2><table aria-label="Job history"><tbody>${jobs.map(job=>
-    `<tr><td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(date(job.updated_at))}</span>${job.error?`<span class="job-error">${esc(job.error)}</span>`:''}</td><td><span class="job-state">${esc(labels[job.state]??job.state)}</span></td></tr>`).join('')}</tbody></table></section>`;
+    `<tr><td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(date(job.updated_at))}</span>${job.error?`<span class="job-error">${esc(job.error)}</span>`:''}</td><td><div class="job-row-actions"><span class="job-state">${esc(labels[job.state]??job.state)}</span>${canRestart(job)?`<button class="quiet" data-action="open-restart-job" data-id="${esc(job.id)}">Restart from line…</button>`:''}</div></td></tr>`).join('')}</tbody></table></section>`;
+}
+
+export function restartPlanSummary(plan, fmt) {
+  if (!plan) return '';
+  const m = plan.modal || {};
+  const resume = Array.isArray(plan.resume_xyz_mm) ? plan.resume_xyz_mm.map(v => fmt(v, 3)).join(', ') + ' mm' : '—';
+  const rows = [
+    ['Target line', `${plan.target_line} of ${plan.total_lines} (${plan.remaining_lines} lines remaining)`],
+    ['WCS / Plane / Units', `${m.coordinate_system || 'G54'} · ${m.plane || 'G17'} · ${m.units || 'mm'} (${m.distance_mode || 'G90'})`],
+    ['Active tool', m.tool ? `T${m.tool}` : 'Unchanged'],
+    ['Spindle', `${m.spindle_state || 'M5'}${m.spindle_rpm ? ' · ' + Math.round(m.spindle_rpm) + ' RPM' : ''}`],
+    ['EXT Vacuum', m.ext_on ? `On (${Math.round(m.ext_power || 100)}%)` : 'Off'],
+    ['Feed rate', m.feed_mm_min ? `${fmt(m.feed_mm_min, 1)} mm/min` : '—'],
+    ['Resume XYZ', resume],
+    ['Safe clearance / plunge', `Z ${fmt(plan.clearance_z_mm, 2)} mm · F${fmt(plan.safe_plunge_feed_mm_min, 0)} mm/min`],
+  ];
+  const warnings = Array.isArray(plan.warnings) && plan.warnings.length
+    ? `<div class="result failed"><strong>Restart warnings</strong><ul class="bullet-list">${plan.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
+    : '';
+  const leadIn = Array.isArray(plan.lead_in_commands) && plan.lead_in_commands.length
+    ? `<div class="section-space"><h3>Reconstructed lead-in sequence</h3><pre class="mono">${esc(plan.lead_in_commands.join('\n'))}</pre></div>`
+    : '';
+  return `<dl class="job-review-summary">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${warnings}${leadIn}`;
 }
 
 export function machiningJobs(jobs, setup, status, file, fmt, date) {
@@ -150,7 +175,7 @@ export function machiningJobs(jobs, setup, status, file, fmt, date) {
     active || transferring || ['running','tool_change_wait'].includes(setup?.cutter?.state);
   return `<div class="jobs-console">
     ${active?activeJobCard(active):''}
-    ${!active||programs.length?`<section class="panel jobs-programs"><h2>Programs</h2>
+    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs</h2><button type="button" class="quiet" data-action="open-restart-program">Restart G-code from line…</button></div>
       ${active?'':uploadForm(file,unavailable,newest||!g54Ready)}
       ${programs.length?`<table aria-label="Programs"><tbody>${programs.map(job=>programRow(job,job===newest&&reviewReady&&!file,unavailable)).join('')}</tbody></table>`:''}
     </section>`:''}

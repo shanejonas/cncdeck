@@ -1,0 +1,778 @@
+package carvera
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	watchdogPolicySettingKey     = "watchdog_policy"
+	telemetryRecordKind          = "telemetry"
+	telemetryRecordIDPrefix      = "telemetry:"
+	telemetryRingCapacity        = 1800
+	telemetryMaxAlerts           = 256
+	flightRecordingMaxSamples    = 1800
+	flightRecordingRawSoftCap    = 36000
+	flightRecordingRawCompactLen = 18000
+)
+
+// ErrFlightRecordingNotFound is returned when no saved flight recording exists for a job ID.
+var ErrFlightRecordingNotFound = errors.New("flight recording not found")
+
+// TelemetrySample captures one machine status observation for live streaming,
+// watchdog evaluation, and per-job flight recording.
+type TelemetrySample struct {
+	At                 time.Time  `json:"at"`
+	State              string     `json:"state"`
+	Machine            [3]float64 `json:"machine_mm"`
+	Work               [3]float64 `json:"work_mm"`
+	FeedMMMin          float64    `json:"feed_mm_min"`
+	FeedOverridePct    float64    `json:"feed_override_pct"`
+	SpindleRPM         float64    `json:"spindle_rpm"`
+	TargetRPM          float64    `json:"target_rpm"`
+	SpindleOverridePct float64    `json:"spindle_override_pct"`
+	SpindleTempC       *float64   `json:"spindle_temp_c,omitempty"`
+	EXTOn              *bool      `json:"ext_on,omitempty"`
+	ProgressPct        float64    `json:"progress_pct"`
+	ActiveTool         int        `json:"active_tool"`
+}
+
+// WatchdogPolicy defines the thresholds and response action for sustained
+// spindle RPM droop and spindle overtemperature anomalies.
+type WatchdogPolicy struct {
+	Enabled            bool      `json:"enabled"`
+	RPMDroopPercent    float64   `json:"rpm_droop_percent"`
+	MinTargetRPM       float64   `json:"min_target_rpm"`
+	ConsecutiveSamples int       `json:"consecutive_samples"`
+	MaxSpindleTempC    float64   `json:"max_spindle_temp_c"`
+	Action             string    `json:"action"` // "alert", "feed_drop_50", or "hold"
+	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+}
+
+// WatchdogAlert records a sustained anomaly detected by the telemetry watchdog.
+type WatchdogAlert struct {
+	ID          string          `json:"id"`
+	At          time.Time       `json:"at"`
+	Code        string          `json:"code"` // "rpm_droop" or "spindle_overtemp"
+	Severity    string          `json:"severity"`
+	Message     string          `json:"message"`
+	ActionTaken string          `json:"action_taken"`
+	Sample      TelemetrySample `json:"sample"`
+}
+
+// FlightRecording stores summary metrics, watchdog alerts, and up to 1,800
+// evenly decimated telemetry samples for a completed job.
+type FlightRecording struct {
+	JobID           string            `json:"job_id"`
+	JobName         string            `json:"job_name"`
+	StartedAt       time.Time         `json:"started_at"`
+	EndedAt         time.Time         `json:"ended_at"`
+	SampleCount     int               `json:"sample_count"`
+	PeakRPM         float64           `json:"peak_rpm"`
+	PeakTempC       float64           `json:"peak_temp_c"`
+	MinRPMUnderLoad float64           `json:"min_rpm_under_load"`
+	Alerts          []WatchdogAlert   `json:"alerts"`
+	Samples         []TelemetrySample `json:"samples"`
+}
+
+// DefaultWatchdogPolicy returns the default spindle stall and temperature
+// watchdog configuration.
+func DefaultWatchdogPolicy() WatchdogPolicy {
+	return WatchdogPolicy{
+		Enabled:            true,
+		RPMDroopPercent:    25,
+		MinTargetRPM:       3000,
+		ConsecutiveSamples: 3,
+		MaxSpindleTempC:    65,
+		Action:             "alert",
+	}
+}
+
+// SampleFromStatus converts a controller Status snapshot and optional EXT
+// output reading into a TelemetrySample. It extracts SpindleTempC when
+// Report.Spindle contains at least 5 values (Carvera 2.2.0c format
+// S:rpm,target,override,_,temp1,temp2,...).
+func SampleFromStatus(s Status, extOn *bool) (TelemetrySample, bool) {
+	if s.Report == nil {
+		return TelemetrySample{}, false
+	}
+	r := s.Report
+	at := time.Now().UTC()
+	if s.LastObservedAt != nil && !s.LastObservedAt.IsZero() {
+		at = s.LastObservedAt.UTC()
+	}
+	sample := TelemetrySample{
+		At:    at,
+		State: r.State,
+		EXTOn: cloneBoolPtr(extOn),
+	}
+	if len(r.Machine) >= 3 {
+		sample.Machine = [3]float64{r.Machine[0], r.Machine[1], r.Machine[2]}
+	}
+	if len(r.Work) >= 3 {
+		sample.Work = [3]float64{r.Work[0], r.Work[1], r.Work[2]}
+	}
+	if len(r.Feed) >= 1 && finite(r.Feed[0]) {
+		sample.FeedMMMin = r.Feed[0]
+	}
+	if len(r.Feed) >= 3 && finite(r.Feed[2]) {
+		sample.FeedOverridePct = r.Feed[2]
+	}
+	if len(r.Spindle) >= 1 && finite(r.Spindle[0]) {
+		sample.SpindleRPM = r.Spindle[0]
+	}
+	if len(r.Spindle) >= 2 && finite(r.Spindle[1]) {
+		sample.TargetRPM = r.Spindle[1]
+	}
+	if len(r.Spindle) >= 3 && finite(r.Spindle[2]) {
+		sample.SpindleOverridePct = r.Spindle[2]
+	}
+	if len(r.Spindle) >= 5 && finite(r.Spindle[4]) {
+		temp := r.Spindle[4]
+		sample.SpindleTempC = &temp
+	}
+	if len(r.Progress) >= 2 && finite(r.Progress[1]) {
+		sample.ProgressPct = r.Progress[1]
+	}
+	if len(r.Tool) >= 1 && finite(r.Tool[0]) {
+		sample.ActiveTool = int(math.Round(r.Tool[0]))
+	}
+	return sample, true
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
+}
+
+func cloneTelemetrySample(s TelemetrySample) TelemetrySample {
+	s.SpindleTempC = cloneFloatPtr(s.SpindleTempC)
+	s.EXTOn = cloneBoolPtr(s.EXTOn)
+	return s
+}
+
+func cloneWatchdogAlert(a WatchdogAlert) WatchdogAlert {
+	a.Sample = cloneTelemetrySample(a.Sample)
+	return a
+}
+
+type activeFlightRecording struct {
+	jobID           string
+	jobName         string
+	startedAt       time.Time
+	sampleCount     int
+	peakRPM         float64
+	peakTempC       float64
+	minRPMUnderLoad float64
+	hasLoadSample   bool
+	alerts          []WatchdogAlert
+	samples         []TelemetrySample
+}
+
+// TelemetryHub holds the in-memory 1,800-sample ring buffer, active job flight
+// recording, and watchdog streak state for one Controller.
+type TelemetryHub struct {
+	mu           sync.Mutex
+	ring         [telemetryRingCapacity]TelemetrySample
+	ringStart    int
+	ringCount    int
+	alerts       []WatchdogAlert
+	policyLoaded bool
+	policy       WatchdogPolicy
+	droopStreak  int
+	droopLatched bool
+	tempStreak   int
+	tempLatched  bool
+	active       *activeFlightRecording
+}
+
+var telemetryHubs sync.Map // map[*Controller]*TelemetryHub
+
+func telemetryHubFor(c *Controller) *TelemetryHub {
+	if existing, ok := telemetryHubs.Load(c); ok {
+		return existing.(*TelemetryHub)
+	}
+	fresh := &TelemetryHub{
+		alerts: []WatchdogAlert{},
+		policy: DefaultWatchdogPolicy(),
+	}
+	actual, loaded := telemetryHubs.LoadOrStore(c, fresh)
+	hub := actual.(*TelemetryHub)
+	if !loaded && c != nil && c.ctx != nil && c.ctx.Err() == nil {
+		go func() {
+			<-c.ctx.Done()
+			telemetryHubs.Delete(c)
+		}()
+	}
+	return hub
+}
+
+func normalizeWatchdogPolicy(p WatchdogPolicy) WatchdogPolicy {
+	if !finite(p.RPMDroopPercent) || p.RPMDroopPercent < 10 || p.RPMDroopPercent > 80 {
+		p.RPMDroopPercent = 25
+	}
+	if !finite(p.MinTargetRPM) || p.MinTargetRPM < 1000 || p.MinTargetRPM > 24000 {
+		p.MinTargetRPM = 3000
+	}
+	if p.ConsecutiveSamples < 2 || p.ConsecutiveSamples > 20 {
+		p.ConsecutiveSamples = 3
+	}
+	if !finite(p.MaxSpindleTempC) || p.MaxSpindleTempC < 40 || p.MaxSpindleTempC > 100 {
+		p.MaxSpindleTempC = 65
+	}
+	switch p.Action {
+	case "alert", "feed_drop_50", "hold":
+	default:
+		p.Action = "alert"
+	}
+	return p
+}
+
+// WatchdogPolicy returns the persisted WatchdogPolicy, falling back to
+// DefaultWatchdogPolicy when none has been saved for this target.
+func (c *Controller) WatchdogPolicy() (WatchdogPolicy, error) {
+	c.mu.Lock()
+	var p WatchdogPolicy
+	var err error
+	if c.store == nil || c.store.db == nil {
+		p = DefaultWatchdogPolicy()
+	} else {
+		err = c.store.setting(watchdogPolicySettingKey, &p)
+		if errors.Is(err, sql.ErrNoRows) {
+			p = DefaultWatchdogPolicy()
+			err = nil
+		}
+	}
+	c.mu.Unlock()
+	if err != nil {
+		return WatchdogPolicy{}, err
+	}
+	p = normalizeWatchdogPolicy(p)
+
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	hub.policy = p
+	hub.policyLoaded = true
+	hub.mu.Unlock()
+	return p, nil
+}
+
+// SetWatchdogPolicy validates and persists the watchdog policy for this target
+// and publishes a "watchdog_policy" event.
+func (c *Controller) SetWatchdogPolicy(p WatchdogPolicy) (WatchdogPolicy, error) {
+	if p.RPMDroopPercent == 0 {
+		p.RPMDroopPercent = 25
+	}
+	if !finite(p.RPMDroopPercent) || p.RPMDroopPercent < 10 || p.RPMDroopPercent > 80 {
+		return WatchdogPolicy{}, errors.New("rpm_droop_percent must be 10–80")
+	}
+	if p.MinTargetRPM == 0 {
+		p.MinTargetRPM = 3000
+	}
+	if !finite(p.MinTargetRPM) || p.MinTargetRPM < 1000 || p.MinTargetRPM > 24000 {
+		return WatchdogPolicy{}, errors.New("min_target_rpm must be 1000–24000")
+	}
+	if p.ConsecutiveSamples == 0 {
+		p.ConsecutiveSamples = 3
+	}
+	if p.ConsecutiveSamples < 2 || p.ConsecutiveSamples > 20 {
+		return WatchdogPolicy{}, errors.New("consecutive_samples must be 2–20")
+	}
+	if p.MaxSpindleTempC == 0 {
+		p.MaxSpindleTempC = 65
+	}
+	if !finite(p.MaxSpindleTempC) || p.MaxSpindleTempC < 40 || p.MaxSpindleTempC > 100 {
+		return WatchdogPolicy{}, errors.New("max_spindle_temp_c must be 40–100")
+	}
+	if p.Action == "" {
+		p.Action = "alert"
+	}
+	switch p.Action {
+	case "alert", "feed_drop_50", "hold":
+	default:
+		return WatchdogPolicy{}, errors.New("action must be alert, feed_drop_50, or hold")
+	}
+	p.UpdatedAt = time.Now().UTC()
+
+	c.mu.Lock()
+	err := c.store.setSetting(watchdogPolicySettingKey, p)
+	c.mu.Unlock()
+	if err != nil {
+		return WatchdogPolicy{}, err
+	}
+
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	hub.policy = p
+	hub.policyLoaded = true
+	if !p.Enabled {
+		hub.droopStreak = 0
+		hub.droopLatched = false
+		hub.tempStreak = 0
+		hub.tempLatched = false
+	}
+	hub.mu.Unlock()
+
+	if c.Events != nil {
+		c.Events.Publish("watchdog_policy", p)
+	}
+	return p, nil
+}
+
+func (c *Controller) effectiveWatchdogPolicy(hub *TelemetryHub) WatchdogPolicy {
+	hub.mu.Lock()
+	loaded := hub.policyLoaded
+	policy := hub.policy
+	hub.mu.Unlock()
+	if loaded {
+		return policy
+	}
+	if p, err := c.WatchdogPolicy(); err == nil {
+		return p
+	}
+	return DefaultWatchdogPolicy()
+}
+
+type pendingFault struct {
+	code     string
+	severity string
+	message  string
+}
+
+// RecordTelemetrySample stores sample in the 1,800-sample ring buffer, appends
+// it to any active job flight recording, publishes a "telemetry" event, and
+// evaluates the WatchdogPolicy. Sustained RPM droop or spindle overtemperature
+// publishes a "watchdog_alert" event and runs the configured action
+// ("alert", "feed_drop_50", or "hold").
+func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
+	if sample.At.IsZero() {
+		sample.At = time.Now().UTC()
+	}
+	sample = cloneTelemetrySample(sample)
+	hub := telemetryHubFor(c)
+	policy := c.effectiveWatchdogPolicy(hub)
+
+	var faults []pendingFault
+
+	hub.mu.Lock()
+	// Append to 1,800-sample ring buffer.
+	if hub.ringCount < telemetryRingCapacity {
+		idx := (hub.ringStart + hub.ringCount) % telemetryRingCapacity
+		hub.ring[idx] = cloneTelemetrySample(sample)
+		hub.ringCount++
+	} else {
+		hub.ring[hub.ringStart] = cloneTelemetrySample(sample)
+		hub.ringStart = (hub.ringStart + 1) % telemetryRingCapacity
+	}
+
+	// Append to active job flight recording if running.
+	if hub.active != nil {
+		rec := hub.active
+		rec.sampleCount++
+		if sample.SpindleRPM > rec.peakRPM {
+			rec.peakRPM = sample.SpindleRPM
+		}
+		if sample.SpindleTempC != nil && finite(*sample.SpindleTempC) && *sample.SpindleTempC > rec.peakTempC {
+			rec.peakTempC = *sample.SpindleTempC
+		}
+		if sample.State == "Run" && sample.TargetRPM > 0 {
+			if !rec.hasLoadSample || sample.SpindleRPM < rec.minRPMUnderLoad {
+				rec.minRPMUnderLoad = sample.SpindleRPM
+				rec.hasLoadSample = true
+			}
+		}
+		rec.samples = append(rec.samples, cloneTelemetrySample(sample))
+		if len(rec.samples) >= flightRecordingRawSoftCap {
+			rec.samples = decimateSamples(rec.samples, flightRecordingRawCompactLen)
+		}
+	}
+
+	// Evaluate watchdog policy.
+	if policy.Enabled {
+		severity := "warning"
+		if policy.Action == "feed_drop_50" || policy.Action == "hold" {
+			severity = "critical"
+		}
+
+		// 1. Spindle RPM droop check (active only while State == "Run").
+		effectiveTarget := sample.TargetRPM
+		if sample.SpindleOverridePct > 0 {
+			effectiveTarget = sample.TargetRPM * (sample.SpindleOverridePct / 100.0)
+		}
+		if sample.State == "Run" && effectiveTarget >= policy.MinTargetRPM {
+			droopPct := ((effectiveTarget - sample.SpindleRPM) / effectiveTarget) * 100.0
+			if droopPct >= policy.RPMDroopPercent {
+				hub.droopStreak++
+				if hub.droopStreak >= policy.ConsecutiveSamples && !hub.droopLatched {
+					hub.droopLatched = true
+					faults = append(faults, pendingFault{
+						code:     "rpm_droop",
+						severity: severity,
+						message: fmt.Sprintf(
+							"spindle RPM dropped %.1f%% below target (actual %.0f RPM vs target %.0f RPM for %d consecutive samples)",
+							droopPct, sample.SpindleRPM, effectiveTarget, hub.droopStreak,
+						),
+					})
+				}
+			} else {
+				hub.droopStreak = 0
+				hub.droopLatched = false
+			}
+		} else {
+			hub.droopStreak = 0
+			hub.droopLatched = false
+		}
+
+		// 2. Spindle overtemperature check (applies in any state when temp is reported).
+		if sample.SpindleTempC != nil && finite(*sample.SpindleTempC) && *sample.SpindleTempC >= policy.MaxSpindleTempC {
+			hub.tempStreak++
+			if hub.tempStreak >= policy.ConsecutiveSamples && !hub.tempLatched {
+				hub.tempLatched = true
+				faults = append(faults, pendingFault{
+					code:     "spindle_overtemp",
+					severity: "critical",
+					message: fmt.Sprintf(
+						"spindle temperature %.1f C reached limit %.1f C for %d consecutive samples",
+						*sample.SpindleTempC, policy.MaxSpindleTempC, hub.tempStreak,
+					),
+				})
+			}
+		} else {
+			hub.tempStreak = 0
+			hub.tempLatched = false
+		}
+	} else {
+		hub.droopStreak = 0
+		hub.droopLatched = false
+		hub.tempStreak = 0
+		hub.tempLatched = false
+	}
+	hub.mu.Unlock()
+
+	if c.Events != nil {
+		c.Events.Publish("telemetry", sample)
+	}
+
+	if len(faults) == 0 {
+		return
+	}
+
+	actionTaken := c.executeWatchdogAction(policy.Action)
+	now := time.Now().UTC()
+	alerts := make([]WatchdogAlert, 0, len(faults))
+	for _, f := range faults {
+		alerts = append(alerts, WatchdogAlert{
+			ID:          newID(),
+			At:          now,
+			Code:        f.code,
+			Severity:    f.severity,
+			Message:     f.message,
+			ActionTaken: actionTaken,
+			Sample:      cloneTelemetrySample(sample),
+		})
+	}
+
+	hub.mu.Lock()
+	for _, a := range alerts {
+		hub.alerts = append(hub.alerts, cloneWatchdogAlert(a))
+		if len(hub.alerts) > telemetryMaxAlerts {
+			hub.alerts = hub.alerts[len(hub.alerts)-telemetryMaxAlerts:]
+		}
+		if hub.active != nil {
+			hub.active.alerts = append(hub.active.alerts, cloneWatchdogAlert(a))
+		}
+	}
+	hub.mu.Unlock()
+
+	if c.Events != nil {
+		for _, a := range alerts {
+			c.Events.Publish("watchdog_alert", a)
+		}
+	}
+}
+
+func (c *Controller) executeWatchdogAction(action string) string {
+	switch action {
+	case "", "alert":
+		return "alert"
+	case "feed_drop_50":
+		if c.session == nil {
+			return "feed_drop_50_failed: no active session"
+		}
+		parent := c.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		timeout := c.cfg.Timeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		actCtx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		if _, err := c.SetFeedOverride(actCtx, 50); err != nil {
+			return "feed_drop_50_failed: " + err.Error()
+		}
+		return "feed_drop_50"
+	case "hold":
+		if c.session == nil {
+			return "hold_failed: no active session"
+		}
+		parent := c.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		timeout := c.cfg.Timeout
+		if timeout <= 0 {
+			timeout = 5 * time.Second
+		}
+		actCtx, cancel := context.WithTimeout(parent, timeout)
+		defer cancel()
+		if _, err := c.Control(actCtx, "hold"); err != nil {
+			return "hold_failed: " + err.Error()
+		}
+		return "hold"
+	default:
+		return "alert"
+	}
+}
+
+// RecentTelemetry returns up to limit most recent telemetry samples in
+// chronological order (oldest to newest). When limit <= 0 or exceeds the number
+// of stored samples, all stored samples (up to 1,800) are returned.
+func (c *Controller) RecentTelemetry(limit int) []TelemetrySample {
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.ringCount == 0 {
+		return []TelemetrySample{}
+	}
+	n := hub.ringCount
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	skip := hub.ringCount - n
+	out := make([]TelemetrySample, n)
+	for i := 0; i < n; i++ {
+		idx := (hub.ringStart + skip + i) % telemetryRingCapacity
+		out[i] = cloneTelemetrySample(hub.ring[idx])
+	}
+	return out
+}
+
+// RecentWatchdogAlerts returns up to 256 recent watchdog alerts in
+// chronological order.
+func (c *Controller) RecentWatchdogAlerts() []WatchdogAlert {
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	out := make([]WatchdogAlert, len(hub.alerts))
+	for i, a := range hub.alerts {
+		out[i] = cloneWatchdogAlert(a)
+	}
+	return out
+}
+
+// BeginFlightRecording starts accumulating telemetry samples and watchdog
+// alerts for jobID.
+func (c *Controller) BeginFlightRecording(jobID, jobName string) {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return
+	}
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	hub.active = &activeFlightRecording{
+		jobID:     jobID,
+		jobName:   jobName,
+		startedAt: time.Now().UTC(),
+		alerts:    []WatchdogAlert{},
+		samples:   []TelemetrySample{},
+	}
+	hub.mu.Unlock()
+}
+
+// FinishFlightRecording finalizes the active recording for jobID, decimates
+// samples evenly to at most 1,800 entries, and persists it to SQLite as a
+// Record with Kind "telemetry".
+func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error) {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return FlightRecording{}, errors.New("job_id is required")
+	}
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	active := hub.active
+	if active == nil || active.jobID != jobID {
+		hub.mu.Unlock()
+		return FlightRecording{}, fmt.Errorf("no active flight recording for job %q", jobID)
+	}
+	hub.active = nil
+	hub.mu.Unlock()
+
+	alerts := make([]WatchdogAlert, len(active.alerts))
+	for i, a := range active.alerts {
+		alerts[i] = cloneWatchdogAlert(a)
+	}
+	rec := FlightRecording{
+		JobID:           active.jobID,
+		JobName:         active.jobName,
+		StartedAt:       active.startedAt,
+		EndedAt:         time.Now().UTC(),
+		SampleCount:     active.sampleCount,
+		PeakRPM:         active.peakRPM,
+		PeakTempC:       active.peakTempC,
+		MinRPMUnderLoad: active.minRPMUnderLoad,
+		Alerts:          alerts,
+		Samples:         decimateSamples(active.samples, flightRecordingMaxSamples),
+	}
+
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return FlightRecording{}, err
+	}
+	record := Record{
+		ID:     telemetryRecordIDPrefix + rec.JobID,
+		Kind:   telemetryRecordKind,
+		State:  "completed",
+		JobID:  rec.JobID,
+		Name:   rec.JobName,
+		Result: payload,
+	}
+
+	c.mu.Lock()
+	if c.store == nil || c.store.db == nil {
+		c.mu.Unlock()
+		return FlightRecording{}, errors.New("telemetry store is unavailable")
+	}
+	err = c.store.save(&record)
+	c.mu.Unlock()
+	if err != nil {
+		return FlightRecording{}, err
+	}
+	return rec, nil
+}
+
+// ListFlightRecordings returns all persisted job flight recordings ordered with
+// the most recently started job first.
+func (c *Controller) ListFlightRecordings() ([]FlightRecording, error) {
+	c.mu.Lock()
+	if c.store == nil || c.store.db == nil {
+		c.mu.Unlock()
+		return []FlightRecording{}, nil
+	}
+	rows, err := c.store.list(telemetryRecordKind)
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FlightRecording, 0, len(rows))
+	for _, r := range rows {
+		var rec FlightRecording
+		if err := json.Unmarshal(r.Result, &rec); err != nil {
+			return nil, err
+		}
+		if rec.Alerts == nil {
+			rec.Alerts = []WatchdogAlert{}
+		}
+		if rec.Samples == nil {
+			rec.Samples = []TelemetrySample{}
+		}
+		out = append(out, rec)
+	}
+	slices.SortFunc(out, func(a, b FlightRecording) int {
+		if a.StartedAt.After(b.StartedAt) {
+			return -1
+		}
+		if a.StartedAt.Before(b.StartedAt) {
+			return 1
+		}
+		return strings.Compare(b.JobID, a.JobID)
+	})
+	return out, nil
+}
+
+// GetFlightRecording loads the persisted FlightRecording for jobID from SQLite.
+func (c *Controller) GetFlightRecording(jobID string) (FlightRecording, error) {
+	jobID = strings.TrimSpace(jobID)
+	if jobID == "" {
+		return FlightRecording{}, ErrFlightRecordingNotFound
+	}
+	c.mu.Lock()
+	if c.store == nil || c.store.db == nil {
+		c.mu.Unlock()
+		return FlightRecording{}, ErrFlightRecordingNotFound
+	}
+	r, err := c.store.get(telemetryRecordIDPrefix + jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		rows, listErr := c.store.list(telemetryRecordKind)
+		c.mu.Unlock()
+		if listErr != nil {
+			return FlightRecording{}, listErr
+		}
+		for _, row := range rows {
+			if row.JobID == jobID {
+				return decodeFlightRecording(row)
+			}
+		}
+		return FlightRecording{}, ErrFlightRecordingNotFound
+	}
+	c.mu.Unlock()
+	if err != nil {
+		return FlightRecording{}, err
+	}
+	if r.Kind != telemetryRecordKind {
+		return FlightRecording{}, ErrFlightRecordingNotFound
+	}
+	return decodeFlightRecording(r)
+}
+
+func decodeFlightRecording(r Record) (FlightRecording, error) {
+	var rec FlightRecording
+	if err := json.Unmarshal(r.Result, &rec); err != nil {
+		return FlightRecording{}, err
+	}
+	if rec.Alerts == nil {
+		rec.Alerts = []WatchdogAlert{}
+	}
+	if rec.Samples == nil {
+		rec.Samples = []TelemetrySample{}
+	}
+	return rec, nil
+}
+
+func decimateSamples(samples []TelemetrySample, maxSamples int) []TelemetrySample {
+	if len(samples) == 0 {
+		return []TelemetrySample{}
+	}
+	if maxSamples <= 0 || len(samples) <= maxSamples {
+		out := make([]TelemetrySample, len(samples))
+		for i, s := range samples {
+			out[i] = cloneTelemetrySample(s)
+		}
+		return out
+	}
+	if maxSamples == 1 {
+		return []TelemetrySample{cloneTelemetrySample(samples[len(samples)-1])}
+	}
+	out := make([]TelemetrySample, maxSamples)
+	n := len(samples)
+	for i := 0; i < maxSamples; i++ {
+		idx := int(math.Round(float64(i) * float64(n-1) / float64(maxSamples-1)))
+		if idx >= n {
+			idx = n - 1
+		}
+		out[i] = cloneTelemetrySample(samples[idx])
+	}
+	return out
+}

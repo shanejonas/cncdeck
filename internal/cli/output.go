@@ -812,6 +812,353 @@ func humanOutput(command string, v any) string {
 		if m["error"] != nil && m["error"] != "" {
 			h.row("Error", m["error"])
 		}
+	case "vacuum-status", "vacuum-ext":
+		h.line("Vacuum / EXT output")
+		h.row("EXT on", m["ext_on"])
+		h.row("Firmware auto EXT", m["firmware_auto_ext"])
+		if m["firmware_ext_pin"] != nil && m["firmware_ext_pin"] != "" {
+			h.row("Firmware EXT pin", m["firmware_ext_pin"])
+		}
+		h.row("Cooldown active", m["cooldown_active"])
+		if m["cooldown_ends_at"] != nil && m["cooldown_ends_at"] != "" {
+			h.row("Cooldown ends", m["cooldown_ends_at"])
+		}
+		if p := object(m["policy"]); len(p) > 0 {
+			h.line("\nPolicy")
+			h.row("Auto EXT", p["auto_ext"])
+			h.row("Cooldown (s)", p["cooldown_seconds"])
+			h.row("Pause on tool change", p["pause_during_tool_change"])
+			h.row("Power (%)", p["power_percent"])
+		}
+		if m["note"] != nil && m["note"] != "" {
+			h.line("\nNote: %s", value(m["note"]))
+		}
+	case "vacuum-policy":
+		h.line("Vacuum policy")
+		h.row("Auto EXT", m["auto_ext"])
+		h.row("Cooldown (s)", m["cooldown_seconds"])
+		h.row("Pause on tool change", m["pause_during_tool_change"])
+		h.row("Power (%)", m["power_percent"])
+		if m["updated_at"] != nil && m["updated_at"] != "" {
+			h.row("Updated", m["updated_at"])
+		}
+	case "telemetry-recent":
+		h.line("Telemetry")
+		var samples []any
+		if arr := array(v); arr != nil {
+			samples = arr
+		} else {
+			samples = array(m["samples"])
+			p := object(m["watchdog"])
+			if len(p) == 0 {
+				p = object(m["policy"])
+			}
+			if len(p) > 0 {
+				h.row("Watchdog enabled", p["enabled"])
+				h.row("Watchdog action", p["action"])
+				h.row("Droop threshold (%)", p["rpm_droop_percent"])
+				h.row("Max spindle temp (C)", p["max_spindle_temp_c"])
+			}
+		}
+		var rows [][]string
+		for _, item := range samples {
+			s := object(item)
+			temp := "—"
+			if s["spindle_temp_c"] != nil {
+				temp = value(s["spindle_temp_c"])
+			}
+			rows = append(rows, []string{
+				value(s["at"]),
+				value(s["state"]),
+				value(s["spindle_rpm"]),
+				value(s["target_rpm"]),
+				value(s["feed_mm_min"]),
+				temp,
+				"T" + value(s["active_tool"]),
+				value(s["progress_pct"]) + "%",
+			})
+		}
+		if len(rows) == 0 {
+			h.line("  No telemetry samples.")
+		} else {
+			h.line("")
+			h.table([]string{"AT", "STATE", "RPM", "TARGET", "FEED", "TEMP (C)", "TOOL", "PROGRESS"}, rows)
+		}
+		if alerts := array(m["alerts"]); len(alerts) > 0 {
+			var arows [][]string
+			for _, item := range alerts {
+				al := object(item)
+				arows = append(arows, []string{value(al["at"]), value(al["code"]), value(al["severity"]), value(al["action_taken"]), value(al["message"])})
+			}
+			h.line("\nWatchdog alerts")
+			h.table([]string{"AT", "CODE", "SEVERITY", "ACTION", "MESSAGE"}, arows)
+		}
+	case "telemetry-watchdog":
+		h.line("Telemetry watchdog policy")
+		h.row("Enabled", m["enabled"])
+		h.row("RPM droop (%)", m["rpm_droop_percent"])
+		h.row("Min target RPM", m["min_target_rpm"])
+		h.row("Consecutive samples", m["consecutive_samples"])
+		h.row("Max spindle temp (C)", m["max_spindle_temp_c"])
+		h.row("Action", m["action"])
+		if m["updated_at"] != nil && m["updated_at"] != "" {
+			h.row("Updated", m["updated_at"])
+		}
+	case "telemetry-recordings":
+		h.line("Flight recordings")
+		var rows [][]string
+		for _, item := range array(v) {
+			rec := object(item)
+			rows = append(rows, []string{
+				value(rec["job_id"]),
+				value(rec["job_name"]),
+				value(rec["sample_count"]),
+				value(rec["peak_rpm"]),
+				value(rec["peak_temp_c"]),
+				strconv.Itoa(len(array(rec["alerts"]))),
+				value(rec["started_at"]),
+			})
+		}
+		if len(rows) == 0 {
+			h.line("  No flight recordings.")
+		} else {
+			h.table([]string{"JOB ID", "JOB NAME", "SAMPLES", "PEAK RPM", "PEAK TEMP (C)", "ALERTS", "STARTED"}, rows)
+		}
+	case "telemetry-recording":
+		h.line("Flight recording · %s", value(m["job_id"]))
+		h.row("Job name", m["job_name"])
+		h.row("Started", m["started_at"])
+		h.row("Ended", m["ended_at"])
+		h.row("Sample count", m["sample_count"])
+		h.row("Peak RPM", m["peak_rpm"])
+		h.row("Min RPM under load", m["min_rpm_under_load"])
+		h.row("Peak temp (C)", m["peak_temp_c"])
+		h.row("Alerts", strconv.Itoa(len(array(m["alerts"]))))
+		if alerts := array(m["alerts"]); len(alerts) > 0 {
+			var arows [][]string
+			for _, item := range alerts {
+				al := object(item)
+				arows = append(arows, []string{value(al["at"]), value(al["code"]), value(al["severity"]), value(al["action_taken"]), value(al["message"])})
+			}
+			h.line("\nWatchdog alerts")
+			h.table([]string{"AT", "CODE", "SEVERITY", "ACTION", "MESSAGE"}, arows)
+		}
+	case "simulate-cut":
+		h.line("Cut simulation · %s", value(m["material"]))
+		h.row("SHA-256", m["sha256"])
+		h.row("Resolution (mm)", m["resolution_mm"])
+		if g := object(m["grid"]); len(g) > 0 {
+			h.row("Grid cells", value(g["nx"])+" x "+value(g["ny"]))
+		}
+		h.row("Initial volume (mm³)", m["initial_volume_mm3"])
+		h.row("Removed volume (mm³)", m["removed_volume_mm3"])
+		h.row("Removed (%)", m["removed_percent"])
+		h.row("Peak MRR (mm³/s)", m["peak_mrr_mm3_per_sec"])
+		h.row("Peak depth (mm)", m["peak_depth_mm"])
+		h.row("Peak chip load (mm)", m["peak_chip_load_mm"])
+		h.row("Estimated seconds", m["estimated_seconds"])
+		if snaps := array(m["snapshots"]); len(snaps) > 0 {
+			h.row("Snapshots", strconv.Itoa(len(snaps)))
+		}
+		if cad := object(m["cad_diff"]); len(cad) > 0 {
+			h.line("\nCAD comparison")
+			h.row("Tolerance (mm)", cad["tolerance_mm"])
+			h.row("Evaluated cells", cad["evaluated_cells"])
+			h.row("In tolerance (%)", cad["in_tolerance_percent"])
+			h.row("Gouge cells", cad["gouge_cells"])
+			h.row("Max gouge (mm)", cad["max_gouge_mm"])
+			h.row("Uncut cells", cad["uncut_cells"])
+			h.row("Max uncut (mm)", cad["max_uncut_mm"])
+		}
+		if warnings := array(m["warnings"]); len(warnings) == 0 {
+			h.line("\nNo physics warnings.")
+		} else {
+			h.line("\nPhysics warnings")
+			for _, item := range warnings {
+				w := object(item)
+				h.line("  Line %s · [%s] %s: %s", value(w["line"]), value(w["severity"]), value(w["code"]), value(w["message"]))
+			}
+			if m["warnings_truncated"] == true {
+				h.line("  Additional warnings were omitted after the 2,000-warning limit.")
+			}
+		}
+	case "metrology-calibration", "metrology-calibrate":
+		h.line("Probe calibration")
+		h.row("Reference", m["reference_kind"])
+		h.row("Calibrated ball (mm)", m["calibrated_ball_diameter_mm"])
+		h.row("Effective ball X (mm)", m["effective_ball_x_mm"])
+		h.row("Effective ball Y (mm)", m["effective_ball_y_mm"])
+		h.row("X runout offset (mm)", m["x_runout_offset_mm"])
+		h.row("Y runout offset (mm)", m["y_runout_offset_mm"])
+		h.row("Measured span X (mm)", m["measured_span_x_mm"])
+		h.row("Measured span Y (mm)", m["measured_span_y_mm"])
+		h.row("Calibrated at", m["calibrated_at"])
+		h.notes("Notes", m["notes"])
+	case "metrology-stock-angle":
+		h.line("Stock angle measurement · %s", value(m["wcs"]))
+		h.row("Edge", m["edge"])
+		h.row("Angle (deg)", m["angle_degrees"])
+		h.row("Point 1 machine (mm)", m["point1_machine_mm"])
+		h.row("Point 2 machine (mm)", m["point2_machine_mm"])
+		h.row("Rotation applied", m["applied"])
+		if m["rotation_command"] != nil && m["rotation_command"] != "" {
+			h.row("Rotation command", m["rotation_command"])
+		}
+		if m["note"] != nil && m["note"] != "" {
+			h.row("Note", m["note"])
+		}
+		h.row("Measured at", m["measured_at"])
+	case "metrology-fai-list":
+		h.line("First-article inspection reports")
+		var rows [][]string
+		for _, item := range array(v) {
+			r := object(item)
+			rows = append(rows, []string{
+				value(r["id"]),
+				value(r["name"]),
+				value(r["part_number"]),
+				value(r["passed"]),
+				value(r["pass_count"]),
+				value(r["fail_count"]),
+				value(r["completed_at"]),
+			})
+		}
+		if len(rows) == 0 {
+			h.line("  No FAI reports.")
+		} else {
+			h.table([]string{"ID", "NAME", "PART", "PASSED", "PASS", "FAIL", "COMPLETED"}, rows)
+		}
+	case "metrology-fai-show", "metrology-fai-run":
+		verdict := "FAILED"
+		if m["passed"] == true {
+			verdict = "PASSED"
+		}
+		h.line("FAI report %s · %s", value(m["name"]), verdict)
+		h.row("ID", m["id"])
+		if m["part_number"] != nil && m["part_number"] != "" {
+			h.row("Part number", m["part_number"])
+		}
+		if m["setup_sheet_id"] != nil && m["setup_sheet_id"] != "" {
+			h.row("Setup sheet", m["setup_sheet_id"])
+		}
+		if m["job_id"] != nil && m["job_id"] != "" {
+			h.row("Job ID", m["job_id"])
+		}
+		h.row("Pass / Fail", value(m["pass_count"])+" / "+value(m["fail_count"]))
+		h.row("Completed", m["completed_at"])
+		var rows [][]string
+		for _, item := range array(m["features"]) {
+			ft := object(item)
+			rows = append(rows, []string{
+				value(ft["id"]),
+				value(ft["name"]),
+				value(ft["kind"]),
+				value(ft["nominal_mm"]),
+				value(ft["measured_mm"]),
+				value(ft["deviation_mm"]),
+				value(ft["pass"]),
+				value(ft["suggested_radial_comp_mm"]),
+			})
+		}
+		if len(rows) > 0 {
+			h.line("\nFeatures")
+			h.table([]string{"ID", "NAME", "KIND", "NOMINAL", "MEASURED", "DEV (mm)", "PASS", "RADIAL COMP"}, rows)
+		}
+	case "metrology-surface-map-list":
+		h.line("Surface maps")
+		var rows [][]string
+		for _, item := range array(v) {
+			g := object(item)
+			rows = append(rows, []string{
+				value(g["id"]),
+				value(g["wcs"]),
+				value(g["nx"]) + "x" + value(g["ny"]),
+				value(g["width_x_mm"]) + "x" + value(g["height_y_mm"]),
+				value(g["min_z_mm"]),
+				value(g["max_z_mm"]),
+				value(g["range_z_mm"]),
+				value(g["created_at"]),
+			})
+		}
+		if len(rows) == 0 {
+			h.line("  No surface maps.")
+		} else {
+			h.table([]string{"ID", "WCS", "GRID", "SIZE (mm)", "MIN Z", "MAX Z", "RANGE Z", "CREATED"}, rows)
+		}
+	case "metrology-surface-map-show":
+		h.line("Surface map %s", value(m["id"]))
+		h.row("WCS", m["wcs"])
+		h.row("Origin XY (mm)", value(m["origin_x_mm"])+", "+value(m["origin_y_mm"]))
+		h.row("Size XY (mm)", value(m["width_x_mm"])+" x "+value(m["height_y_mm"]))
+		h.row("Grid", value(m["nx"])+" x "+value(m["ny"]))
+		h.row("Reference Z (mm)", m["reference_z_mm"])
+		h.row("Min Z (mm)", m["min_z_mm"])
+		h.row("Max Z (mm)", m["max_z_mm"])
+		h.row("Range Z (mm)", m["range_z_mm"])
+		h.row("Created", m["created_at"])
+	case "metrology-surface-map-review":
+		spec := object(m["spec"])
+		h.line("Surface map review · %s", value(spec["wcs"]))
+		h.row("Review ID", m["id"])
+		h.row("Grid", value(spec["nx"])+" x "+value(spec["ny"]))
+		h.row("Total points", m["total_points"])
+		h.row("Estimated seconds", m["estimated_duration_sec"])
+		h.row("Active tool", m["active_tool"])
+		h.row("TLO (mm)", m["tlo_mm"])
+		h.row("Expires", m["expires_at"])
+	case "metrology-surface-map-run":
+		if m["result"] != nil {
+			h.line("Surface map run · %s", value(m["state"]))
+			h.row("Record ID", m["id"])
+			g := object(m["result"])
+			if len(g) > 0 {
+				h.row("Surface map ID", g["id"])
+				h.row("WCS", g["wcs"])
+				h.row("Grid", value(g["nx"])+" x "+value(g["ny"]))
+				h.row("Min / Max Z (mm)", value(g["min_z_mm"])+" / "+value(g["max_z_mm"]))
+				h.row("Range Z (mm)", g["range_z_mm"])
+			}
+			if m["error"] != nil && m["error"] != "" {
+				h.row("Error", m["error"])
+			}
+		} else {
+			h.line("Surface map %s", value(m["id"]))
+			h.row("WCS", m["wcs"])
+			h.row("Grid", value(m["nx"])+" x "+value(m["ny"]))
+			h.row("Range Z (mm)", m["range_z_mm"])
+		}
+	case "metrology-surface-map-warp":
+		rep := object(m["report"])
+		h.line("Surface map G-code warp")
+		h.row("Original lines", rep["original_lines"])
+		h.row("Output lines", rep["output_lines"])
+		h.row("Subdivided moves", rep["subdivided_moves"])
+		h.row("Warped points", rep["warped_points"])
+		h.row("Min Z offset (mm)", rep["min_offset_mm"])
+		h.row("Max Z offset (mm)", rep["max_offset_mm"])
+		h.notes("Notes", rep["notes"])
+	case "restart-plan":
+		h.line("Restart plan · line %s of %s", value(m["target_line"]), value(m["total_lines"]))
+		h.row("Source SHA-256", m["source_sha256"])
+		h.row("Program SHA-256", m["program_sha256"])
+		h.row("Clearance Z (mm)", m["clearance_z_mm"])
+		h.row("Plunge feed (mm/min)", m["safe_plunge_feed_mm_min"])
+		h.row("Resume XYZ (mm)", m["resume_xyz_mm"])
+		h.row("Remaining lines", m["remaining_lines"])
+		if modal := object(m["modal"]); len(modal) > 0 {
+			h.line("\nReconstructed modal state")
+			h.row("Units", modal["units"])
+			h.row("Distance mode", modal["distance_mode"])
+			h.row("Plane", modal["plane"])
+			h.row("Coordinate system", modal["coordinate_system"])
+			h.row("Motion", modal["motion"])
+			h.row("Tool", "T"+value(modal["tool"]))
+			h.row("Spindle", value(modal["spindle_state"])+" @ "+value(modal["spindle_rpm"])+" RPM")
+			h.row("Feed (mm/min)", modal["feed_mm_min"])
+			h.row("EXT on", modal["ext_on"])
+		}
+		h.notes("Lead-in commands", m["lead_in_commands"])
+		h.notes("Warnings", m["warnings"])
 	default:
 		h.line("%s", label(strings.ReplaceAll(command, "-", " ")))
 		h.generic(v, "  ")
@@ -885,6 +1232,11 @@ Usage: cncdeck [--json] COMMAND [options]
   approvals           list | show | approve | reject agent action proposals
   setup-sheets        list | show | save | delete | op
   machining           setup | jog | home | clear-alarm | ext | tool | stock | probe | override | mdi | job
+  vacuum              status | on | off | policy for EXT SSR dust collector
+  telemetry           recent | watchdog | recordings | recording JOB_ID
+  simulate-cut FILE   Run 3D dexel material removal simulation and CAD diff
+  metrology           calibration | calibrate | stock-angle | fai | surface-map
+  restart-plan        Build a modal-restored G-code restart plan from a line
   config              backup | list | show | diff
   profile             save | show
   inputs              verify | begin | sample | show
@@ -931,6 +1283,9 @@ HTTP API responses keep their structured format regardless of CLI output mode.
 			"tool-library": "list          List all tool definitions in the library\nshow NUMBER   Show one tool definition (0, 1–99, or 999990)\nset NUMBER    Create or update a tool (--name --kind --diameter --stickout ...)\ndelete NUMBER Delete a cutter from the library (1–99)\n",
 			"setup-sheets": "list              List multi-operation setup sheets\nshow ID           Show one setup sheet and its operations\nsave FILE.json    Create or update a setup sheet from JSON\ndelete ID         Delete a setup sheet\nop SHEET OP       Update an operation (--status STATUS [--job ID] [--notes TEXT])\n",
 			"machining":    "setup                               Show latest stock, G54, and tool-change setup state\njog --axis X|Y|Z --distance MM --confirm [--key KEY]  Run a machine-coordinate jog\nhome --confirm [--key KEY]          Run the firmware homing cycle\nclear-alarm --confirm [--key KEY]   Unlock the controller after E-stop release\next --on|--off --confirm [--key KEY] Toggle the Carvera EXT output\ntool prepare TOOL --confirm         Start native tool change or length calibration\ntool calibrate TOOL --confirm       Measure active tool length offset\ntool confirm                        Confirm manual tool installation and continue\nstock review --revision N [--y-buffer MM]  Review stock probing plan\nstock probe --review ID --confirm   Run reviewed stock probing sequence\nstock set-origin --measurement ID --confirm  Write and verify G54 origin\nstock replace --revision N          Invalidate stock measurements for new stock\nprobe review FILE.json              Review a general probing routine spec\nprobe run --review ID --confirm     Run a reviewed general probing routine\noverride --feed PCT | --spindle PCT Set live feed (10–200%) or spindle (50–150%) override\nmdi --confirm [--allow-spindle] CMD Execute a single validated G-code line\njob review JOB_ID                   Review a prepared job against live setup\njob start --review ID --confirm [--key KEY] JOB_ID  Start a reviewed job\n",
+			"vacuum":       "status                              Show EXT relay state, firmware auto_ext_out, policy, and cooldown\non [--key KEY]                      Turn EXT SSR output on\noff [--key KEY]                     Turn EXT SSR output off\npolicy [--auto-ext=bool] [--cooldown SEC] [--pause-on-tool-change=bool] [--power PCT]  Update EXT vacuum policy\n",
+			"telemetry":    "recent [--limit N]                  Show recent telemetry samples, watchdog policy, and alerts\nwatchdog [--enabled=bool] [--droop PCT] [--min-target-rpm RPM] [--samples N] [--max-temp C] [--action alert|feed_drop_50|hold]  Configure spindle watchdog\nrecordings                          List saved per-job flight recordings\nrecording JOB_ID                    Show flight recording summary and alerts for one job\n",
+			"metrology":    "calibration                         Show saved 3D probe ball calibration and runout offsets\ncalibrate FILE.json --confirm       Run 3D probe calibration against a ring bore or gauge block\nstock-angle FILE.json --confirm     Probe two points along a stock edge and measure skew angle\nfai list                            List saved first-article inspection (FAI) reports\nfai show ID                         Show one FAI report and feature deviations\nfai run FILE.json --confirm         Run a multi-feature FAI plan\nsurface-map list                    List saved Z auto-level surface maps\nsurface-map show ID                 Show one Z surface map\nsurface-map review FILE.json        Review a Z surface grid probing plan\nsurface-map run REVIEW_ID --confirm Run a reviewed Z surface grid probing plan\nsurface-map warp MAP_ID FILE.nc [--max-segment 2.0] [--out OUT.nc]  Warp G-code Z depths onto a surface map\n",
 		}
 		text = "Usage: cncdeck " + group + " SUBCOMMAND [options]\n\n" + groups[group] + "\nUse a subcommand with --help for options. Add --json for scripts.\n"
 	}

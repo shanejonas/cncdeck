@@ -38,6 +38,7 @@ type Setup struct {
 	UpdatedAt        time.Time      `json:"updated_at"`
 	Plate            Plate          `json:"plate"`
 	Vises            []Vise         `json:"vises"`
+	Fixtures         []FixtureItem  `json:"fixtures,omitempty"`
 	Stock            Stock          `json:"stock"`
 	WorkOrigin       Pose           `json:"work_origin"`
 	MachineFromPlate *Pose          `json:"machine_from_plate"`
@@ -180,6 +181,9 @@ func (s Setup) validate(checkMounts bool) error {
 		}
 	}
 	if err := validateJaws(s, checkMounts); err != nil {
+		return err
+	}
+	if err := validateFixtures(s.Fixtures); err != nil {
 		return err
 	}
 	return nil

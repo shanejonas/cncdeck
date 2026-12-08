@@ -1,9 +1,12 @@
 import {isProbeTool,machineControls,machineToolControls,toolName} from './machining.js';
-import {clearanceIssuesList,jobHistory,jobName,jobReviewSummary,machiningJobs,updateJobProgress} from './jobs.js';
+import {clearanceIssuesList,jobHistory,jobName,jobReviewSummary,machiningJobs,restartPlanSummary,updateJobProgress} from './jobs.js';
 import {agenticView,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
 import {blankToolDefinition,toolLibraryPanel} from './tool-library.js';
 import {buildProbeSpec,defaultProbeForm,fetchCameraDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
+import {updateTelemetryCharts,vacuumAndTelemetryView} from './telemetry.js';
+import {metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
+import {createGamepadController,pendantView} from './pendant.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = value => String(value ?? 'Unknown').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = (value, digits = 3) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
@@ -28,16 +31,47 @@ const pages = {
   firmware:['Firmware','Check release versions and download a verified image.'],
   agent:['Agent & approvals','Configure agent autonomy and approve or reject proposed machine actions.'],
   'setup-sheets':['Setup sheets','Track multi-operation parts, workholding, WCS offsets, and op completion.'],
+  metrology:['Metrology & auto-leveling','Calibrate the 3D probe, measure stock skew, run first-article inspection, and warp G-code to Z height maps.'],
+  pendant:['Shop-floor pendant','Touchscreen & gamepad cockpit for jogging, EXT vacuum, overrides, and live agent approvals.'],
 };
-const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false;
+const gamepadController = createGamepadController({
+  onJog(axis, dir) {
+    if (!state.authenticated || state.busy || state.page !== 'pendant') return;
+    runAction(async () => {
+      state.manual = await api('/machining/manual/jog', 'POST', { confirmed: true, axis, distance_mm: state.jogStep * dir });
+    });
+  },
+  onHalt() {
+    if (!state.authenticated) return;
+    api('/control/halt', 'POST').then(async () => {
+      state.status = await api('/status');
+      updateLive();
+    }).catch(showError);
+  },
+  onCycleStep() {
+    const steps = [0.01, 0.1, 1, 5];
+    const next = steps[(steps.indexOf(state.jogStep) + 1) % steps.length];
+    state.jogStep = next;
+    const radio = document.querySelector(`input[name="jog-step"][value="${next}"]`);
+    if (radio) radio.checked = true;
+    const readout = $('#pendant-step-readout');
+    if (readout) readout.textContent = `${next} mm`;
+    return next;
+  },
+});
+function syncGamepad() {
+  if (state.authenticated && state.page === 'pendant') gamepadController.start();
+  else gamepadController.stop();
+}
 
 function rememberFields() {
   for(const field of document.querySelectorAll('#content input[id],#content select[id]')) {
     if(field.type === 'file' || field.type === 'range' || field.type === 'checkbox' || field.type === 'radio') continue;
-    if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#probe-routine-form')) continue;
+    if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#probe-routine-form,#vacuum-policy-form,#watchdog-policy-form,#probe-cal-form,#stock-angle-form,#fai-run-form,#surface-map-review-form,#surface-warp-form')) continue;
     drafts.set(field.id,field.value);
   }
 }
@@ -52,8 +86,8 @@ function restoreFields() {
 function headers() { return {'X-CNCdeck-Client':'web', ...(state.token ? {Authorization:`Bearer ${state.token}`} : {})}; }
 const newRequestKey=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
 async function api(path, method = 'GET', body = undefined, raw = false) {
-  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run') ? 370000 : 145000;
-  const res = await fetch(path, {method, credentials:'omit', redirect:'error', headers:{...headers(), ...(body !== undefined ? {'Content-Type':raw ? 'application/octet-stream' : 'application/json'} : {}), ...(method==='POST' && (path.startsWith('/jobs?') || path.startsWith('/machining/manual/') || /^\/machining\/jobs\/[^/]+\/start$/.test(path)) ? {'Idempotency-Key':newRequestKey()} : {})}, body:body === undefined ? undefined : raw ? body : JSON.stringify(body), signal:AbortSignal.timeout(timeoutMs)});
+  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run' || path === '/metrology/fai/run') ? 370000 : 145000;
+  const res = await fetch(path, {method, credentials:'omit', redirect:'error', headers:{...headers(), ...(body !== undefined ? {'Content-Type':raw ? 'application/octet-stream' : 'application/json'} : {}), ...(method==='POST' && (path.startsWith('/jobs?') || path.startsWith('/machining/manual/') || path === '/machining/restart/prepare' || /^\/machining\/jobs\/[^/]+\/start$/.test(path)) ? {'Idempotency-Key':newRequestKey()} : {})}, body:body === undefined ? undefined : raw ? body : JSON.stringify(body), signal:AbortSignal.timeout(timeoutMs)});
   if (res.status === 401) { showLogin(); throw new Error('The API token was not accepted. Enter the token configured on the daemon.'); }
   const text = await res.text();
   let data; try { data = JSON.parse(text); } catch { data = null; }
@@ -127,12 +161,50 @@ async function readSetupSheets() {
   state.setupSheets = Array.isArray(sheets) ? sheets : [];
   state.jobs = Array.isArray(jobs) ? jobs : [];
 }
+async function readVacuumAndTelemetry(includeRecordings = false) {
+  const tasks = [
+    api('/vacuum').then(v => { state.vacuum = v; }).catch(() => {}),
+    api('/telemetry?limit=180').then(t => { state.telemetry = t; }).catch(() => {}),
+  ];
+  if (includeRecordings) {
+    tasks.push(api('/telemetry/recordings').then(r => { state.recordings = Array.isArray(r) ? r : []; }).catch(() => {}));
+  }
+  await Promise.all(tasks);
+}
+async function readMetrology() {
+  const [cal, fai, maps] = await Promise.all([
+    api('/metrology/probe-calibration').catch(e => e.status === 404 ? null : null),
+    api('/metrology/fai').catch(() => []),
+    api('/metrology/surface-maps').catch(() => []),
+  ]);
+  state.probeCalibration = cal;
+  state.faiReports = Array.isArray(fai) ? fai : [];
+  state.surfaceMaps = Array.isArray(maps) ? maps : [];
+  if (!state.selectedSurfaceMapId && state.surfaceMaps.length) {
+    state.selectedSurfaceMapId = state.surfaceMaps[0].id;
+  }
+}
+async function readPendant() {
+  await Promise.all([
+    readMachine().catch(() => {}),
+    api('/vacuum').then(v => { state.vacuum = v; }).catch(() => {}),
+    api('/approvals?state=pending').then(list => {
+      if (Array.isArray(list)) {
+        const nonPending = state.approvals.filter(p => p.state !== 'pending');
+        state.approvals = [...list, ...nonPending];
+        updateApprovalBadge(list);
+      }
+    }).catch(() => {}),
+    api('/jobs').then(j => { if (Array.isArray(j)) state.jobs = j; }).catch(() => {}),
+  ]);
+}
 function showError(error) { $('#error').textContent = error.message || String(error); $('#error').hidden=false; }
 function notify(message) { $('#notice').textContent=message; $('#notice').hidden=false; }
 function clearMessages() { $('#error').hidden=true; $('#notice').hidden=true; }
 function showLogin() {
   workspaceUI?.dispose();workspaceUI=null;
   stopCameraTimer();
+  gamepadController.stop();
   state.authenticated=false; state.token=''; state.autonomy=null; state.approvals=[]; state.cameraChecked=false; state.cameraStatus=null; eventsAbort?.abort();
   updateApprovalBadge([]); updateAutonomyPill(null);
   $('#login').hidden=false; $('#content').hidden=true; $('#lock').hidden=true;
@@ -207,7 +279,7 @@ function machineView() {
     </details>
     <details><summary>Recent activity</summary><div id="activity">${activity()}</div></details>
   </div>`;
-  return `<div class="machine-console">${motion}${tool}<section class="panel machine-status"><h2>Machine status</h2>${checks}${details}</section>${machineExtrasView(state,{fmt,date,time})}</div>`;
+  return `<div class="machine-console">${motion}${tool}<section class="panel machine-status"><h2>Machine status</h2>${checks}${details}</section>${machineExtrasView(state,{fmt,date,time})}${vacuumAndTelemetryView(state,{time,date})}</div>`;
 }
 
 function inputView() {
@@ -266,7 +338,7 @@ function filesView() {
     ${uploaded}${rows.length?table(['Name','Bytes','Modified'],rows):''}
     <details><summary>Download a previously uploaded file</summary><form id="owned-file-form"><label for="owned-path">Machine path</label><input id="owned-path" name="path" required><div class="actions"><button type="submit">Download</button></div></form></details>`:
     '<p>File transfers require machine storage access.</p>';
-  return `<div class="jobs-console"><section class="panel jobs-programs"><h2>Files</h2>${storage}</section>${jobHistory(state.jobs.toReversed(),date)}</div>`;
+  return `<div class="jobs-console"><section class="panel jobs-programs"><div class="panel-head"><h2>Files</h2><button type="button" class="quiet" data-action="open-restart-program">Restart G-code from line…</button></div>${storage}</section>${jobHistory(state.jobs.toReversed(),date)}</div>`;
 }
 
 function firmwareView() {
@@ -280,6 +352,7 @@ function render() {
   if(!state.authenticated) return;
   if(state.page==='workspace') {
     stopCameraTimer();
+    gamepadController.stop();
     if(!$('#workspace-root')) $('#content').innerHTML='<div id="workspace-root"><p>Loading workspace…</p></div>';
     if(!workspaceUI&&!workspaceLoading){
       workspaceLoading=true;const host=$('#workspace-root');
@@ -298,6 +371,8 @@ function render() {
     firmware:firmwareView,
     agent:()=>agenticView(state,{date}),
     'setup-sheets':()=>setupSheetsView(state,{fmt,date}),
+    metrology:()=>metrologyView(state,{fmt,date}),
+    pendant:()=>pendantView(state,{fmt}),
   };
   $('#content').innerHTML=views[state.page]();
   restoreFields();
@@ -306,15 +381,19 @@ function render() {
   }
   const probingDetail=$('#machine-probing-panel');
   if(probingDetail) probingDetail.open=drafts.get('machine-probing-panel')===true || !!state.probeReview || !!state.probeResult;
+  const wdDetail=$('#watchdog-config-details');
+  if(wdDetail) wdDetail.open=drafts.get('watchdog-config-details')===true;
   for(const b of $('#content').querySelectorAll('button')) { if(state.busy && b.dataset.action!=='halt-machining') b.disabled=true; }
-  $('#refresh').disabled=state.busy; updateLive(); syncCameraTimer();
+  $('#refresh').disabled=state.busy; updateLive(); syncCameraTimer(); syncGamepad();
 }
 async function loadPage() {
   const generation=++pageLoad, page=state.page;
   try {
     if(page==='machine') {
       await readMachine();
-      if(['machining','simulator'].includes(state.status?.capability)) await ensureCameraStatus();
+      if(['machining','simulator'].includes(state.status?.capability)) {
+        await Promise.all([ensureCameraStatus(), readVacuumAndTelemetry(true)]);
+      }
     }
     if(page==='tools') {
       state.tools=await api('/tools');
@@ -326,6 +405,8 @@ async function loadPage() {
     if(page==='firmware') state.firmwareOperations=await api('/firmware/operations');
     if(page==='agent') await readAgentPage();
     if(page==='setup-sheets') await readSetupSheets();
+    if(page==='metrology') await readMetrology();
+    if(page==='pendant') await readPendant();
     if(generation===pageLoad) render();
   } catch(e) { if(generation===pageLoad) showError(e); }
 }
@@ -485,6 +566,98 @@ $('#machine-tool-form').addEventListener('submit',event=>{
     await (state.page==='files'?readJobs():readMachine());
   });
 });
+const restartDialog = $('#job-restart-dialog');
+const restartForm = $('#job-restart-form');
+const restartPrepareBtn = $('#job-restart-prepare');
+const restartDownloadBtn = $('#job-restart-download');
+let restartJobId = '';
+let restartPlan = null;
+function openRestartModal(jobId = '') {
+  restartJobId = jobId;
+  restartPlan = null;
+  const job = jobId ? state.jobs.find(j => j.id === jobId) : null;
+  $('#job-restart-title').textContent = job ? `Restart ${jobName(job)} from line` : 'Restart G-code from line';
+  $('#job-restart-subtitle').textContent = job
+    ? 'Reconstructs active G54/tool/spindle/EXT modal state up to the target line and builds a safe clearance-Z lead-in.'
+    : 'Paste G-code to reconstruct modal state and generate a safe clearance-Z mid-job restart program.';
+  $('#restart-program-wrap').hidden = !!jobId;
+  $('#restart-program-text').required = !jobId;
+  $('#restart-job-name').value = job ? `restart-${jobName(job)}` : '';
+  $('#job-restart-error').hidden = true;
+  $('#job-restart-preview').innerHTML = '';
+  restartPrepareBtn.hidden = true;
+  restartPrepareBtn.disabled = true;
+  restartDownloadBtn.hidden = true;
+  restartDialog.showModal();
+  $('#job-restart-title').focus();
+}
+$('#job-restart-close').addEventListener('click', () => restartDialog.close());
+restartDialog.addEventListener('close', () => { restartPlan = null; restartJobId = ''; });
+restartDownloadBtn.addEventListener('click', () => {
+  if (!restartPlan?.program) return;
+  const name = ($('#restart-job-name').value.trim() || `restart-line-${restartPlan.target_line}.nc`).replace(/[^a-zA-Z0-9_.-]/g, '_');
+  saveFile(name, restartPlan.program, 'text/plain');
+});
+restartForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const errEl = $('#job-restart-error');
+  const prevEl = $('#job-restart-preview');
+  errEl.hidden = true;
+  prevEl.textContent = 'Reconstructing modal state…';
+  restartPlan = null;
+  restartPrepareBtn.hidden = true;
+  restartPrepareBtn.disabled = true;
+  restartDownloadBtn.hidden = true;
+  const target_line = Number($('#restart-target-line').value);
+  const clearance_z_mm = Number($('#restart-clearance-z').value);
+  const plunge_feed_mm_min = Number($('#restart-plunge-feed').value);
+  try {
+    if (restartJobId) {
+      restartPlan = await api(`/machining/jobs/${encodeURIComponent(restartJobId)}/restart-plan`, 'POST', { target_line, clearance_z_mm, plunge_feed_mm_min });
+    } else {
+      const program = $('#restart-program-text').value;
+      if (!program.trim()) throw new Error('Paste a G-code program first.');
+      restartPlan = await api('/machining/restart/plan', 'POST', { program, target_line, clearance_z_mm, plunge_feed_mm_min });
+    }
+    prevEl.innerHTML = restartPlanSummary(restartPlan, fmt);
+    restartDownloadBtn.hidden = false;
+    restartPrepareBtn.hidden = false;
+    restartPrepareBtn.disabled = false;
+  } catch (e) {
+    prevEl.textContent = '';
+    errEl.textContent = e.message || String(e);
+    errEl.hidden = false;
+  }
+});
+restartPrepareBtn.addEventListener('click', () => runAction(async () => {
+  if (!restartPlan) return;
+  const errEl = $('#job-restart-error');
+  errEl.hidden = true;
+  restartPrepareBtn.disabled = true;
+  const rawName = $('#restart-job-name').value.trim() || `restart-line-${restartPlan.target_line}.nc`;
+  const cleanName = rawName.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(-62).replace(/^[^a-zA-Z0-9]/, 'r');
+  try {
+    if (restartJobId) {
+      await api('/jobs?name=' + encodeURIComponent(cleanName), 'POST', new TextEncoder().encode(restartPlan.program), true);
+    } else {
+      await api('/machining/restart/prepare', 'POST', {
+        name: cleanName,
+        program: $('#restart-program-text').value,
+        target_line: Number($('#restart-target-line').value),
+        clearance_z_mm: Number($('#restart-clearance-z').value),
+        plunge_feed_mm_min: Number($('#restart-plunge-feed').value),
+      });
+    }
+    restartDialog.close();
+    await readJobs();
+    notify(`Prepared restart job ${cleanName}.`);
+  } catch (e) {
+    errEl.textContent = e.message || String(e);
+    errEl.hidden = false;
+    restartPrepareBtn.disabled = false;
+  }
+}));
+
 async function copyText(value) {
   try {
     if(navigator.clipboard?.writeText) { await navigator.clipboard.writeText(value); notify('Copied to clipboard.'); return; }
@@ -508,7 +681,7 @@ document.addEventListener('submit',event=>{
     });
     return;
   }
-  if(!['tool-form','input-form','diff-form','upload-form','owned-file-form','firmware-form','job-upload-form','autonomy-form','tool-library-form','setup-sheet-form','mdi-form','probe-routine-form'].includes(form.id)) return;
+  if(!['tool-form','input-form','diff-form','upload-form','owned-file-form','firmware-form','job-upload-form','autonomy-form','tool-library-form','setup-sheet-form','mdi-form','probe-routine-form','vacuum-policy-form','watchdog-policy-form','probe-cal-form','stock-angle-form','fai-run-form','surface-map-review-form','surface-warp-form'].includes(form.id)) return;
   event.preventDefault(); const data=new FormData(form);
   if(form.id==='tool-form') runAction(async()=>{const q={expected_tool:Number(data.get('tool')),tolerance_mm:Number(data.get('tolerance'))};if(data.get('tlo')!=='')q.expected_tlo_mm=Number(data.get('tlo'));if(data.get('probe'))q.probe_type=data.get('probe');state.toolCheck=await api(q.probe_type?'/probes/check':'/tools/check','POST',q);state.tools=state.toolCheck.inspection;});
   if(form.id==='input-form') runAction(async()=>{const name=data.get('input');if(state.input?.state==='sampling' && !await confirmAction('Replace the current check?','The existing check will be left incomplete. You will start the new check from its first physical state.'))return;state.input=await api('/input-checks','POST',{input:name});});
@@ -581,6 +754,100 @@ document.addEventListener('submit',event=>{
     state.probeResult=null;
     state.probeReview=await api('/machining/probe-routines/review','POST',spec);
   });
+  if(form.id==='vacuum-policy-form') runAction(async()=>{
+    const payload={
+      auto_ext:data.get('auto_ext')==='on',
+      cooldown_seconds:Number(data.get('cooldown_seconds')),
+      pause_during_tool_change:data.get('pause_during_tool_change')==='on',
+      power_percent:Number(data.get('power_percent')),
+    };
+    await api('/vacuum/policy','PUT',payload);
+    await readVacuumAndTelemetry(false);
+    notify('EXT vacuum policy saved.');
+  });
+  if(form.id==='watchdog-policy-form') runAction(async()=>{
+    const payload={
+      enabled:data.get('enabled')==='on',
+      rpm_droop_percent:Number(data.get('rpm_droop_percent')),
+      min_target_rpm:Number(data.get('min_target_rpm')),
+      consecutive_samples:Number(data.get('consecutive_samples')),
+      max_spindle_temp_c:Number(data.get('max_spindle_temp_c')),
+      action:String(data.get('action')||'alert'),
+    };
+    await api('/telemetry/watchdog','PUT',payload);
+    await readVacuumAndTelemetry(false);
+    notify('Spindle watchdog policy saved.');
+  });
+  if(form.id==='probe-cal-form') runAction(async()=>{
+    const spec={
+      reference_kind:String(data.get('reference_kind')||'ring'),
+      known_x_mm:Number(data.get('known_x_mm')),
+      known_y_mm:Number(data.get('known_y_mm')),
+      nominal_ball_diameter_mm:Number(data.get('nominal_ball_diameter_mm')),
+      probe_depth_mm:Number(data.get('probe_depth_mm')),
+      search_mm:Number(data.get('search_mm')),
+      clearance_mm:Number(data.get('clearance_mm')),
+      feed_mm_min:Number(data.get('feed_mm_min')),
+    };
+    if(!await confirmAction('Run 3D probe calibration?',`Probe the ${spec.reference_kind} reference (${spec.known_x_mm} × ${spec.known_y_mm} mm)? Verify the 3D probe is seated and clear.`))return;
+    state.probeCalibration=await api('/metrology/probe-calibration/run','POST',{spec,confirmed:true});
+    notify('3D probe calibration saved.');
+  });
+  if(form.id==='stock-angle-form') runAction(async()=>{
+    const spec={
+      wcs:String(data.get('wcs')||'G54'),
+      edge:String(data.get('edge')||'front_y'),
+      span_mm:Number(data.get('span_mm')),
+      search_mm:Number(data.get('search_mm')),
+      feed_mm_min:Number(data.get('feed_mm_min')),
+      apply_rotation:data.get('apply_rotation')==='on',
+    };
+    if(!await confirmAction('Measure stock angle?',`Probe 2 points along ${spec.edge} across ${spec.span_mm} mm?${spec.apply_rotation?' Measured rotation will be written to '+spec.wcs+'.':''}`))return;
+    state.stockAngleResult=await api('/metrology/stock-angle','POST',{spec,confirmed:true});
+    notify(`Measured stock angle: ${state.stockAngleResult.angle_degrees.toFixed(4)}°.`);
+  });
+  if(form.id==='fai-run-form') runAction(async()=>{
+    const rawJson=String(data.get('features_json')||'').trim();
+    state.faiFeaturesDraft=rawJson;
+    let features;
+    try{features=JSON.parse(rawJson);}catch{throw new Error('Features JSON is not valid JSON.');}
+    if(!Array.isArray(features)||!features.length)throw new Error('Features JSON must be a non-empty array.');
+    const plan={
+      name:String(data.get('name')||'First-Article Inspection').trim(),
+      part_number:String(data.get('part_number')||'').trim(),
+      features,
+    };
+    if(!await confirmAction('Run First-Article Inspection?',`Probe ${features.length} feature(s) for "${plan.name}"? Confirm 3D probe clearance.`))return;
+    await api('/metrology/fai/run','POST',{plan,confirmed:true});
+    await readMetrology();
+    notify('First-article inspection completed.');
+  });
+  if(form.id==='surface-map-review-form') runAction(async()=>{
+    const spec={
+      wcs:String(data.get('wcs')||'G54'),
+      origin_x_mm:Number(data.get('origin_x_mm')),
+      origin_y_mm:Number(data.get('origin_y_mm')),
+      width_x_mm:Number(data.get('width_x_mm')),
+      height_y_mm:Number(data.get('height_y_mm')),
+      nx:Number(data.get('nx')),
+      ny:Number(data.get('ny')),
+      clearance_z_mm:Number(data.get('clearance_z_mm')),
+      search_depth_mm:Number(data.get('search_depth_mm')),
+      feed_mm_min:Number(data.get('feed_mm_min')),
+      reference_z_mode:String(data.get('reference_z_mode')||'origin'),
+    };
+    state.surfaceMapReview=await api('/metrology/surface-maps/review','POST',spec);
+  });
+  if(form.id==='surface-warp-form') runAction(async()=>{
+    const mapId=state.selectedSurfaceMapId||state.surfaceMaps[0]?.id;
+    if(!mapId)throw new Error('Select or probe a surface map first.');
+    const program=String(data.get('program')||'');
+    state.surfaceWarpDraft=program;
+    if(!program.trim())throw new Error('Paste a G-code program to warp.');
+    const max_segment_mm=Number(data.get('max_segment_mm'))||2.0;
+    state.surfaceWarpResult=await api(`/metrology/surface-maps/${encodeURIComponent(mapId)}/warp`,'POST',{program,max_segment_mm});
+    notify('G-code warped to Z surface map.');
+  });
 });
 document.addEventListener('click',event=>{
   const b=event.target.closest('[data-action]');if(!b)return;
@@ -607,6 +874,12 @@ document.addEventListener('click',event=>{
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
   if(action==='refresh-camera') {refreshCameraSnapshot();return;}
   if(action==='clear-probe-review') {state.probeReview=null;render();return;}
+  if(action==='clear-surface-review') {state.surfaceMapReview=null;render();return;}
+  if(action==='load-sample-fai') {state.faiFeaturesDraft=SAMPLE_FAI_FEATURES_JSON;const ta=$('#fai-features-json');if(ta)ta.value=SAMPLE_FAI_FEATURES_JSON;return;}
+  if(action==='copy-warped-gcode') {if(state.surfaceWarpResult?.program)copyText(state.surfaceWarpResult.program);return;}
+  if(action==='download-warped-gcode') {if(state.surfaceWarpResult?.program)saveFile('warped-autolevel.nc',state.surfaceWarpResult.program,'text/plain');return;}
+  if(action==='open-restart-job') {openRestartModal(b.dataset.id||'');return;}
+  if(action==='open-restart-program') {openRestartModal('');return;}
   if(action==='new-tool-def') {
     const used=new Set((state.toolLibrary||[]).map(t=>t.number));
     let next=1; while(used.has(next)&&next<99) next++;
@@ -743,6 +1016,27 @@ document.addEventListener('click',event=>{
       await readMachine();
       notify('Probe routine finished.');
     }
+    if(action==='toggle-vacuum-ext'){
+      const enabled=b.dataset.enabled==='true';
+      state.vacuum=await api('/vacuum/ext','POST',{enabled});
+      state.status=await api('/status');
+      notify(`EXT vacuum turned ${enabled?'on':'off'}.`);
+    }
+    if(action==='run-surface-map'){
+      if(!state.surfaceMapReview?.id)throw new Error('Review a surface map before running it.');
+      const reviewId=state.surfaceMapReview.id;
+      await api('/metrology/surface-maps/run','POST',{review_id:reviewId,confirmed:true});
+      state.surfaceMapReview=null;
+      await readMetrology();
+      if(state.surfaceMaps.length)state.selectedSurfaceMapId=state.surfaceMaps[0].id;
+      notify('Z surface map completed.');
+    }
+    if(action==='pendant-hold'){
+      const res=await api('/machining/overrides/feed','POST',{percent:10});
+      state.overrideSliders.feed=res?.reported_percent ?? 10;
+      state.status=await api('/status');
+      notify('Feed override dropped to 10% hold crawl.');
+    }
   });
 });
 document.addEventListener('toggle',event=>{
@@ -753,10 +1047,17 @@ document.addEventListener('toggle',event=>{
   if(detail.id==='machine-probing-panel'){
     drafts.set('machine-probing-panel',detail.open);
   }
+  if(detail.id==='watchdog-config-details'){
+    drafts.set('watchdog-config-details',detail.open);
+  }
 },true);
 document.addEventListener('change',event=>{
   const t=event.target;
-  if(t.name==='jog-step')state.jogStep=Number(t.value);
+  if(t.name==='jog-step'){
+    state.jogStep=Number(t.value);
+    const readout=$('#pendant-step-readout');
+    if(readout)readout.textContent=`${state.jogStep} mm`;
+  }
   if(t.id==='probe-routine'){
     const form=$('#probe-routine-form');
     if(form) state.probeForm={...state.probeForm,...buildProbeSpec(form),routine:t.value};
@@ -767,6 +1068,15 @@ document.addEventListener('change',event=>{
   if(t.id==='probe-run-confirm'){
     const submit=$('#probe-run-submit');
     if(submit) submit.disabled=!t.checked;
+  }
+  if(t.id==='surface-run-confirm'){
+    const submit=$('#surface-run-submit');
+    if(submit) submit.disabled=!t.checked;
+  }
+  if(t.id==='metro-surface-select'){
+    state.selectedSurfaceMapId=t.value;
+    state.surfaceWarpResult=null;
+    render();
   }
   if(t.id==='camera-auto-refresh'){
     state.cameraAutoRefresh=t.checked;
@@ -811,7 +1121,7 @@ async function followEvents(signal) {
               if(!Array.isArray(list))return;
               state.approvals=list;
               updateApprovalBadge(list);
-              if(state.page==='agent'&&!state.busy)render();
+              if((state.page==='agent'||state.page==='pendant')&&!state.busy)render();
             }).catch(()=>{});
           }
           else if(e.kind==='autonomy'){
@@ -854,8 +1164,18 @@ async function poll() {
       }
     }
     if(state.page==='machine' && !state.busy){
+      const oldVac=JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active]);
       await readMachine();
-      if(state.page==='machine'&&!state.busy&&oldMachine!==machineDisplayState())render();
+      if(['machining','simulator'].includes(state.status?.capability)){
+        await readVacuumAndTelemetry(false);
+        updateTelemetryCharts(state);
+      }
+      if(state.page==='machine'&&!state.busy&&(oldMachine!==machineDisplayState()||oldVac!==JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active])))render();
+    }
+    if(state.page==='pendant' && !state.busy){
+      const oldPendant=JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]);
+      await readPendant();
+      if(state.page==='pendant'&&!state.busy&&oldPendant!==JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]))render();
     }
     if(state.page==='files'&&machiningEnabled()&&!state.busy){
       await readJobs();
@@ -864,7 +1184,7 @@ async function poll() {
   }catch(e){state.offline=true;if(state.authenticated)updateLive();}
   setTimeout(poll,2000);
 }
-window.addEventListener('pagehide',()=>{stopCameraTimer();eventsAbort?.abort();});
+window.addEventListener('pagehide',()=>{stopCameraTimer();gamepadController.stop();eventsAbort?.abort();});
 state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'machine';render();
 try {const config=await api('/ui/config');authRequired=config.authentication_required;if(authRequired)showLogin();else await connect();}catch(e){showError(e);}
 poll();
