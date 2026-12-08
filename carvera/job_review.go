@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
-	"strings"
 	"time"
 
 	"cncdeck/gcode"
@@ -17,16 +16,23 @@ import (
 )
 
 type JobReview struct {
-	ID                string         `json:"id,omitempty"`
-	Job               string         `json:"job_id"`
-	Revision          int            `json:"revision"`
-	Expires           time.Time      `json:"expires_at"`
-	Origin            workspace.Vec3 `json:"g54"`
-	Tool              int            `json:"tool"`
-	TLO               float64        `json:"tlo_mm"`
-	Program           gcode.Report   `json:"program"`
-	UncheckedMoves    int            `json:"unchecked_moves"`
-	Problems          []string       `json:"problems"`
+	ID                string                     `json:"id,omitempty"`
+	Job               string                     `json:"job_id"`
+	Revision          int                        `json:"revision"`
+	Expires           time.Time                  `json:"expires_at"`
+	Origin            workspace.Vec3             `json:"g54"`
+	Tool              int                        `json:"tool"`
+	Tools             []int                      `json:"tools,omitempty"`
+	MultiTool         bool                       `json:"multi_tool,omitempty"`
+	TLO               float64                    `json:"tlo_mm"`
+	ToolLibraryUsed   bool                       `json:"tool_library_used,omitempty"`
+	EstimatedSeconds  float64                    `json:"estimated_seconds,omitempty"`
+	Program           gcode.Report               `json:"program"`
+	Clearance         *workspace.MoveClearance   `json:"move_clearance,omitempty"`
+	ClearanceIssues   []workspace.ClearanceIssue `json:"clearance_issues,omitempty"`
+	UncheckedMoves    int                        `json:"unchecked_moves"`
+	Problems          []string                   `json:"problems"`
+	Diagnostics       []DiagnosticItem           `json:"diagnostics,omitempty"`
 	generation, epoch uint64
 	position          workspace.Vec3
 	cover             bool
@@ -72,13 +78,24 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	if fmt.Sprintf("%x", sha256.Sum256(data)) != job.SHA256 {
 		return p, errors.New("program changed after upload")
 	}
-	dataForPlayback, err := gcode.SingleToolProgram(data)
+	dataForPlayback, toolPlan, err := gcode.PrepareMultiToolProgram(data, 0)
 	if err != nil {
 		return p, err
 	}
-	if !bytes.Equal(dataForPlayback, data) {
+	// Prepare strips only the initial M6 when loaded; check that no initial M6 remains before the first cut.
+	if toolPlan.InitialTool > 0 {
+		strippedFirst, _, stripErr := gcode.PrepareMultiToolProgram(data, toolPlan.InitialTool)
+		if stripErr != nil {
+			return p, stripErr
+		}
+		if !bytes.Equal(strippedFirst, data) && !bytes.Equal(dataForPlayback, data) {
+			return p, errors.New("upload the program again with live jobs enabled")
+		}
+	} else if !bytes.Equal(dataForPlayback, data) {
 		return p, errors.New("upload the program again with live jobs enabled")
 	}
+	p.Tools = toolPlan.Tools
+	p.MultiTool = len(toolPlan.Tools) > 1
 	s, err := c.Workspace()
 	if err != nil {
 		return p, err
@@ -136,7 +153,7 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	opts := gcode.Setup{
 		Units: "mm", DistanceMode: "G90", Plane: plane, CoordinateSystem: "G54", WorkOffsets: t.Offsets, G92: t.Offsets["G92"],
 		TLO: t.CoordinateTLO, Rotations: t.Rotations, MachinePosition: slices.Clone(t.Status.Report.Machine[:3]),
-		Limits: map[string]gcode.Limit{}, IncludeMoves: true,
+		Limits: map[string]gcode.Limit{}, IncludeMoves: true, AllowMultiTool: p.MultiTool,
 	}
 	for _, axis := range []string{"X", "Y", "Z"} {
 		l := profile.Axes[axis]
@@ -154,20 +171,36 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	if err != nil {
 		return p, err
 	}
+	p.EstimatedSeconds = p.Program.EstimatedSeconds
 	if !p.Program.GeometryComplete || p.Program.MotionBlocks == 0 || p.Program.DetailsTruncated || p.Program.MovesTruncated {
 		p.Problems = append(p.Problems, "the program needs a complete supported XYZ path")
+		p.Diagnostics = append(p.Diagnostics, NewBlocker("program_incomplete", "the program needs a complete supported XYZ path", "Check the G-code issues list and verify all moves use supported XYZ syntax."))
 	}
 	if !slices.Equal(p.Program.CoordinateSystems, []string{"G54"}) || !slices.Equal(p.Program.Units, []string{"mm"}) {
 		p.Problems = append(p.Problems, "the job must use millimeters and G54")
+		p.Diagnostics = append(p.Diagnostics, NewBlocker("unsupported_units_or_wcs", "the job must use millimeters and G54", "Post-process the program in millimeters (G21) using G54."))
 	}
-	if len(p.Program.Tools) > 0 && !slices.Equal(p.Program.Tools, []int{p.Tool}) {
-		p.Problems = append(p.Problems, "the program requests a different tool")
+	if len(p.Program.Tools) > 0 {
+		initialTool := toolPlan.InitialTool
+		if initialTool == 0 {
+			initialTool = p.Program.Tools[0]
+		}
+		if initialTool != p.Tool {
+			msg := fmt.Sprintf("the program starts with T%d, but T%d is loaded", initialTool, p.Tool)
+			p.Problems = append(p.Problems, msg)
+			p.Diagnostics = append(p.Diagnostics, NewBlocker(DiagToolMismatch, msg, ""))
+		}
 	}
 	for _, i := range p.Program.Issues {
+		if p.MultiTool && i.Code == "tool_change" {
+			continue
+		}
 		if len(p.Problems) == 12 {
 			break
 		}
-		p.Problems = append(p.Problems, fmt.Sprintf("Line %d: %s", i.Line, i.Message))
+		msg := fmt.Sprintf("Line %d: %s", i.Line, i.Message)
+		p.Problems = append(p.Problems, msg)
+		p.Diagnostics = append(p.Diagnostics, DiagnosticItem{Code: i.Code, Severity: SeverityBlocker, Message: msg, Line: i.Line})
 	}
 	if rpm := p.Program.SpindleRPM; rpm != nil && rpm.Max > 24000 {
 		p.Problems = append(p.Problems, "program spindle speed exceeds 24,000 RPM")
@@ -228,12 +261,27 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		}
 		path.Moves[i] = move
 	}
-	clearance := workspace.CheckStraightMoves(s, path)
+	clearanceOpts := workspace.ClearanceOptions{
+		Tool:          c.ToolEnvelopeFor(p.Tool),
+		ToolEnvelopes: c.AllToolEnvelopes(),
+	}
+	p.ToolLibraryUsed = clearanceOpts.Tool != nil || len(clearanceOpts.ToolEnvelopes) > 0
+	clearance := workspace.CheckProgramMoves(s, path, clearanceOpts)
+	p.Clearance = &clearance
+	p.ClearanceIssues = clearance.Issues
 	p.UncheckedMoves = len(clearance.Skipped) + clearance.UnrecordedBlocks
-	for _, move := range clearance.CheckedMoves {
-		if len(move.PossibleOverlaps) > 0 && len(p.Problems) < 12 {
-			p.Problems = append(p.Problems, fmt.Sprintf("Line %d: possible overlap with %s", move.Line, strings.Join(move.PossibleOverlaps, ", ")))
+	for _, issue := range clearance.Issues {
+		if len(p.Problems) < 12 {
+			p.Problems = append(p.Problems, fmt.Sprintf("Line %d: possible overlap with %s (%s)", issue.Line, issue.Obstacle, issue.Part))
 		}
+		p.Diagnostics = append(p.Diagnostics, DiagnosticItem{
+			Code:            issue.Code,
+			Severity:        SeverityBlocker,
+			Message:         issue.Message,
+			Line:            issue.Line,
+			Coordinates:     []float64{issue.StartPlate[0], issue.StartPlate[1], issue.StartPlate[2]},
+			SuggestedAction: SuggestedActionFor(issue.Code),
+		})
 	}
 	return p, nil
 }

@@ -198,7 +198,30 @@ cncdeck serve --profile PATH_TO_AIR_PROFILE --db PATH_TO_EXISTING_DB --live-jobs
 2. In **Locate stock**, use the calibrated XYZ probe to touch the top and the −X, −Y and +Y faces. The two Y contacts give the measured span along machine Y. When the registered fixed jaw backs the +X edge, its face supplies the right edge. Choose **Set G54** to write and read back the origin at the stock's top corner.
 3. In **Files & jobs**, select or drop the program, then choose **Upload program**. Prepare the requested CAM cutter, check the saved G54 in **Setup**, and choose **Review start**. Confirm **Start job** when ready. **Current job** shows progress and offers **Pause**, **Resume**, **Cancel job** and **Halt** as applicable.
 
-The program must be single-tool XYZ in millimeters with G54 at the probed corner. Start with a Z-only move ending at least 3 mm above the stock and include M5 after the last spindle start. CNCdeck replaces a standalone `Tn M6` with `Tn` because the cutter is prepared first. The review uses live G54, TLO and travel limits. It checks straight tool-tip paths against modeled fixtures and flags rapids into stock. Review arcs, tool and holder clearance, and physical setup in CAM and at the mill. See [Workspace](docs/WORKSPACE.md#locate-stock-and-set-g54).
+The program must be XYZ in millimeters with G54 at the probed corner, start with a Z-only move ending at least 3 mm above the stock, and include M5 before every M6 and after the last spindle start. CNCdeck strips only the initial `Tn M6` when that cutter is already loaded and leaves subsequent `M6 Tn` lines for Carvera Air manual tool-change pauses. The review uses live G54, TLO, travel limits, and saved Tool Library cutter/holder envelopes to check straight moves and G2/G3 arcs/helices against modeled fixtures and stock. Always verify physical setup at the mill. See [Workspace](docs/WORKSPACE.md#locate-stock-and-set-g54).
+
+## Agentic control, MCP, and machining CLI
+
+CNCdeck includes a JSON-RPC 2.0 MCP server (`POST /mcp` and `cncdeck mcp` over stdio), a five-level agent autonomy policy (`observe`, `propose`, `supervised_probe`, `supervised_run`, `autonomous_sim`), a human-in-the-loop approval queue, a persistent Tool Library (`tool-library` / `crib`), general probing routines (`z_surface`, `xy_corner`, `bore_center`, `boss_center`, `web_pocket`), live feed/spindle overrides, single-line MDI, multi-operation setup sheets, and shop camera snapshot proxying (`--camera-url`).
+
+```sh
+# Start with an explicit autonomy level and optional Frigate/HTTP camera snapshot URL:
+cncdeck serve --profile PATH/air.json --live-jobs --autonomy propose \
+  --camera-url http://CAMERA_HOST:5000/api/enclosure/latest.jpg
+
+# Bridge an MCP stdio client to the running daemon (or use --simulator standalone):
+cncdeck mcp --url http://127.0.0.1:8080
+cncdeck mcp --simulator --autonomy autonomous_sim
+
+# Review and decide pending agent proposals, manage tools, or drive machining from CLI:
+cncdeck approvals list --state pending
+cncdeck approvals approve --by alice PROPOSAL_ID
+cncdeck tool-library list
+cncdeck setup-sheets list
+cncdeck machining setup
+```
+
+See [Agentic Control, MCP, and Machining CLI](docs/AGENTIC.md) for the autonomy permission matrix, MCP client setup, approval workflow, probing specs, overrides, MDI rules, and full CLI reference.
 
 ## Configuration, tools, inputs and preflight
 
@@ -421,6 +444,15 @@ a longer test filename and rejected deletion using the original name.
 | `POST /machining/stock/review`, `/probe`, `/set-origin`, `/replace` | Review and run stock probing, set G54 or invalidate data for replacement stock |
 | `POST /machining/probe-tool`, `/machining/cutter`, `/machining/cutter/continue` | Start the native Air tool-change or length cycle and confirm installation |
 | `POST /machining/jobs/{id}/review`, `/start` | Review against live setup and start with `Idempotency-Key` and review ID |
+| `POST /machining/probe-routines/review`, `/run` | Review and execute composable probing routines across G54–G59 |
+| `POST /machining/overrides/feed`, `/spindle` | Set live feed (10–200%) or spindle (50–150%) override with status readback |
+| `POST /machining/mdi` | Execute a single validated G-code line with audit logging |
+| `GET /tool-library`, `GET/PUT/DELETE /tool-library/{number}` | Manage persistent cutter and probe definitions |
+| `GET/PUT /autonomy`, `POST /autonomy/evaluate` | Inspect, update, or evaluate the agent autonomy policy |
+| `GET/POST /approvals`, `GET /approvals/{id}`, `/approve`, `/reject` | Inspect and decide human-in-the-loop agent proposals |
+| `GET/POST /setup-sheets`, `GET/PUT/DELETE /setup-sheets/{id}`, `/operations/{opId}` | Manage multi-operation machining setup sheets |
+| `GET /camera/status`, `GET /camera/snapshot` | Shop camera configuration status and proxied JPEG/PNG/WebP snapshot |
+| `POST /mcp` | Streamable HTTP JSON-RPC 2.0 MCP endpoint |
 | `POST /jobs/{id}/pause`, `/resume`, `/cancel` | Job controls |
 | `POST /control/hold`, `/resume`, `/halt` | Realtime controls |
 | `POST /commands` | JSON `{"command":"..."}` |

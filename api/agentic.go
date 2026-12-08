@@ -1,0 +1,296 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"cncdeck/carvera"
+	"cncdeck/mcp"
+)
+
+func (s Server) agenticRoutes(mux *http.ServeMux) {
+	// Tool Library
+	mux.HandleFunc("GET /tool-library", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListTools()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /tool-library/{number}", func(w http.ResponseWriter, r *http.Request) {
+		num, err := strconv.Atoi(r.PathValue("number"))
+		if err != nil {
+			respond(w, nil, errors.New("tool number must be an integer"))
+			return
+		}
+		v, err := s.Machine.GetTool(num)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /tool-library/{number}", func(w http.ResponseWriter, r *http.Request) {
+		num, err := strconv.Atoi(r.PathValue("number"))
+		if err != nil {
+			respond(w, nil, errors.New("tool number must be an integer"))
+			return
+		}
+		var def carvera.ToolDefinition
+		if err := decode(w, r, &def); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if def.Number == 0 {
+			def.Number = num
+		} else if def.Number != num {
+			respond(w, nil, errors.New("tool number in body does not match URL path"))
+			return
+		}
+		v, err := s.Machine.UpsertTool(def)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /tool-library/{number}", func(w http.ResponseWriter, r *http.Request) {
+		num, err := strconv.Atoi(r.PathValue("number"))
+		if err != nil {
+			respond(w, nil, errors.New("tool number must be an integer"))
+			return
+		}
+		err = s.Machine.DeleteTool(num)
+		respond(w, map[string]bool{"deleted": err == nil}, err)
+	})
+
+	// Autonomy Policy
+	mux.HandleFunc("GET /autonomy", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.Autonomy()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /autonomy", func(w http.ResponseWriter, r *http.Request) {
+		var policy carvera.AutonomyPolicy
+		if err := decode(w, r, &policy); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SetAutonomy(policy)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /autonomy/evaluate", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Action carvera.ActionClass `json:"action"`
+			Actor  string              `json:"actor"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.EvaluateAutonomy(q.Action, q.Actor)
+		respond(w, v, err)
+	})
+
+	// Pending Approvals
+	mux.HandleFunc("GET /approvals", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListProposals(r.URL.Query().Get("state"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /approvals", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.ProposalRequest
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.CreateProposal(q)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(v)
+	})
+	mux.HandleFunc("GET /approvals/{id}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetProposal(r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /approvals/{id}/approve", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			DecidedBy string `json:"decided_by"`
+			Note      string `json:"note"`
+		}
+		if err := decodeOptional(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.ApproveProposal(r.Context(), r.PathValue("id"), q.DecidedBy, q.Note, nil)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /approvals/{id}/reject", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			DecidedBy string `json:"decided_by"`
+			Note      string `json:"note"`
+		}
+		if err := decodeOptional(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.RejectProposal(r.PathValue("id"), q.DecidedBy, q.Note)
+		respond(w, v, err)
+	})
+
+	// General Probing Routines
+	mux.HandleFunc("POST /machining/probe-routines/review", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.GeneralProbeSpec
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.ReviewGeneralProbe(r.Context(), q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /machining/probe-routines/run", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			ReviewID  string `json:"review_id"`
+			Confirmed bool   `json:"confirmed"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.RunGeneralProbe(r.Context(), q.ReviewID, q.Confirmed)
+		accepted(w, v, err)
+	})
+
+	// Live Overrides & Safe MDI
+	mux.HandleFunc("POST /machining/overrides/feed", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Percent int `json:"percent"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SetFeedOverride(r.Context(), q.Percent)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /machining/overrides/spindle", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Percent int `json:"percent"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SetSpindleOverride(r.Context(), q.Percent)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /machining/mdi", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.MDIRequest
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.RunMDI(r.Context(), q)
+		respond(w, v, err)
+	})
+
+	// Multi-Op Setup Sheets
+	mux.HandleFunc("GET /setup-sheets", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListSetupSheets()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /setup-sheets", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.SetupSheet
+		if err := decodeMax(w, r, &q, 1<<20); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SaveSetupSheet(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /setup-sheets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetSetupSheet(r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /setup-sheets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		var q carvera.SetupSheet
+		if err := decodeMax(w, r, &q, 1<<20); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if q.ID != "" && q.ID != id {
+			respond(w, nil, errors.New("setup sheet id in body does not match URL path"))
+			return
+		}
+		q.ID = id
+		v, err := s.Machine.SaveSetupSheet(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /setup-sheets/{id}", func(w http.ResponseWriter, r *http.Request) {
+		err := s.Machine.DeleteSetupSheet(r.PathValue("id"))
+		respond(w, map[string]bool{"deleted": err == nil}, err)
+	})
+	mux.HandleFunc("POST /setup-sheets/{id}/operations/{opId}", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Status string `json:"status"`
+			JobID  string `json:"job_id"`
+			Notes  string `json:"notes"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.UpdateSetupOperation(r.PathValue("id"), r.PathValue("opId"), q.Status, q.JobID, q.Notes)
+		respond(w, v, err)
+	})
+
+	// Camera Snapshot Proxy
+	mux.HandleFunc("GET /camera/status", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, map[string]bool{"configured": strings.TrimSpace(s.CameraSnapshotURL) != ""}, nil)
+	})
+	mux.HandleFunc("GET /camera/snapshot", func(w http.ResponseWriter, r *http.Request) {
+		rawURL := strings.TrimSpace(s.CameraSnapshotURL)
+		if rawURL == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "camera snapshot URL is not configured", "result": nil})
+			return
+		}
+		data, mediaType, err := mcp.FetchCameraSnapshot(r.Context(), rawURL)
+		if err != nil {
+			code := http.StatusBadGateway
+			if errors.Is(err, context.DeadlineExceeded) {
+				code = http.StatusGatewayTimeout
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(code)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "result": nil})
+			return
+		}
+		w.Header().Set("Content-Type", mediaType)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+
+	// Streamable HTTP MCP Endpoint
+	mcpServer := mcp.NewServer(s.Machine, s.CameraSnapshotURL)
+	mux.HandleFunc("POST /mcp", mcpServer.HandleHTTP)
+}
+
+func decodeOptional(w http.ResponseWriter, r *http.Request, v any) error {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("expected exactly one JSON object")
+	}
+	return nil
+}

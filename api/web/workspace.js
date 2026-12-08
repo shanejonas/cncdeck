@@ -294,8 +294,31 @@ export async function mountWorkspace(host,api,headers) {
     const sequence=steps(),index=sequence.indexOf(step);
     if(index<sequence.length-1)await goStep(sequence[index+1]);
   }
+  function spindlePlatePosition(status){
+    const report=status?.report;
+    if(!status?.connected||status.stale||!report)return null;
+    const mpos=report.machine_position;
+    if(setup.machine_from_plate&&Array.isArray(mpos)&&mpos.length>=3&&mpos.every(Number.isFinite)){
+      const p=setup.machine_from_plate;
+      const dx=mpos[0]-p.position[0],dy=mpos[1]-p.position[1];
+      const r=(p.yaw_degrees||0)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
+      return [c*dx+s*dy,-s*dx+c*dy,mpos[2]-p.position[2]];
+    }
+    const wpos=report.work_position;
+    if((simulator||machining)&&setup.work_origin&&Array.isArray(wpos)&&wpos.length>=3&&wpos.every(Number.isFinite)){
+      const o=setup.work_origin;
+      const r=(o.yaw_degrees||0)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
+      return [o.position[0]+c*wpos[0]-s*wpos[1],o.position[1]+s*wpos[0]+c*wpos[1],o.position[2]+wpos[2]];
+    }
+    if(Array.isArray(mpos)&&mpos.length>=3&&mpos.every(Number.isFinite)){
+      const [w,h,t]=setup.plate.size;
+      return [w+mpos[0],h+mpos[1],t+80+mpos[2]];
+    }
+    return null;
+  }
+  function syncSpindle(status){scene.setSpindlePosition?.(spindlePlatePosition(status),status?.report?.state||'Idle')}
   function stockStats(s,preview=false){$('#ws-stock-size').textContent=s.stock.size.map(number).join(' × ');$('#ws-stock-pos').textContent=s.stock.pose.position.map(number).join(', ');$('#ws-stock-size').previousElementSibling.textContent=preview?'PREVIEW STOCK SIZE':'STOCK SIZE';$('#ws-stock-pos').previousElementSibling.textContent=preview?'PREVIEW BOTTOM CENTER / PLATE':'BOTTOM CENTER / PLATE';}
-  function update(){dirty=hasChanges();previewCandidate=null;$('.ws-scale').textContent=view==='perspective'?'Drag to orbit · Scroll to zoom':'Scroll to zoom · Right-drag to pan';scene.update(setup);scene.setMounts?.(mounts);$('#ws-revision').textContent=`Revision ${setup.revision}${dirty?' · Unsaved changes':''}`;$('#ws-revision').className=dirty?'ws-dirty':'';stockStats(setup);$('.ws-name').textContent=setup.name;$('#ws-fixture-legend').innerHTML='<span><i class="ws-key ws-fixed-key"></i>Fixed jaw</span><span><i class="ws-key ws-adjustable-key"></i>Adjustable jaw</span>';$('#ws-stock-legend').innerHTML=`<i class="ws-key ws-stock-key"></i>${setup.stock.example?'Example stock':'Stock'}`;controlState()}
+  function update(){dirty=hasChanges();previewCandidate=null;$('.ws-scale').textContent=view==='perspective'?'Drag to orbit · Scroll to zoom':'Scroll to zoom · Right-drag to pan';scene.update(setup);scene.setMounts?.(mounts);syncSpindle(machineStatus);$('#ws-revision').textContent=`Revision ${setup.revision}${dirty?' · Unsaved changes':''}`;$('#ws-revision').className=dirty?'ws-dirty':'';stockStats(setup);$('.ws-name').textContent=setup.name;$('#ws-fixture-legend').innerHTML='<span><i class="ws-key ws-fixed-key"></i>Fixed jaw</span><span><i class="ws-key ws-adjustable-key"></i>Adjustable jaw</span>';$('#ws-stock-legend').innerHTML=`<i class="ws-key ws-stock-key"></i>${setup.stock.example?'Example stock':'Stock'}`;controlState()}
   async function previewJaws(args={}, draft=setup){
     const result=await api('/workspace/jaws/preview','POST',{setup:draft,...args});
     setup=result.setup;
@@ -540,7 +563,7 @@ export async function mountWorkspace(host,api,headers) {
     if(b.dataset.previewModel)action(async()=>{const m=models.find(m=>m.id===b.dataset.previewModel);$('.ws-view-label').textContent='CONVERTING LOCAL CAD…';const data=await convertModel(m,headers,api);if(m.id===fixtureCatalog.vise_source.sha256)scene.setViseModel?.(data);if(m.id===fixtureCatalog.smooth_insert.source.sha256)scene.setInsertModel?.(data);scene.showModel(data.meshes);$('.ws-legend').hidden=true;$('.ws-view-label').textContent='VENDOR / IMPORTED CAD · UNREGISTERED SOURCE GEOMETRY';$('.ws-scale').textContent=`Source extents: ${data.bounds.max.map((v,i)=>(v-data.bounds.min[i]).toFixed(2)).join(' × ')} mm`;await loadModels();$('.ws-stage').scrollIntoView({behavior:'instant',block:'start'});});
     if(b.dataset.plateModel)action(async()=>{const m=models.find(m=>m.id===b.dataset.plateModel),data=await convertModel(m,headers,api);setup.plate.visual={model_id:m.id,offset:data.bounds.min.map(v=>-v),rotation_degrees:[0,0,0]};scene.setPlateModel?.(data);fields();changed();$('.ws-stage').scrollIntoView({behavior:'instant',block:'start'});});
     if(b.id==='ws-clear-plate-model'){setup.plate.visual={model_id:'',offset:[0,0,0],rotation_degrees:[0,0,0]};scene.setPlateModel?.(null);fields();changed()}
-    if(b.id==='ws-preflight')action(async()=>{if(dirty)throw new Error('Save the setup before inspection.');const initial=[0,1,2].map(i=>$('#ws-initial-'+i).value),options={};if(initial.some(v=>v!=='')){if(initial.some(v=>v===''))throw new Error('Enter all initial XYZ coordinates, or leave all unknown.');options.initial_work_position_mm=initial.map(Number)}if($('#ws-use-tool').checked)options.tool={diameter_mm:Number($('#ws-tool-diameter').value),stickout_mm:Number($('#ws-tool-stickout').value),holder_diameter_mm:Number($('#ws-holder-diameter').value),holder_length_mm:Number($('#ws-holder-length').value)};const p=await api('/workspace/preflight','POST',{revision:setup.revision,program:$('#ws-program').value,...options});scene.preflight?.(p);const c=p.move_clearance,hits=c.checked_moves.filter(m=>m.possible_overlaps.length);$('#ws-preflight-result').innerHTML=`<div class="ws-note">${c.checked_moves.length} straight moves checked · ${c.skipped.length+c.unrecorded_motion_blocks} skipped · ${hits.length} with possible overlap<br>Path coverage: ${c.path_coverage_complete?'complete for this supported program':'incomplete'} · Assembly geometry: incomplete<br>${c.assumed_tool?'Assumed tool + holder envelopes':'Tool-tip centerline only; cutter and holder unchecked'}. No physical clearance approval.</div>${hits.length?`<div class="ws-result">${hits.slice(0,20).map(m=>`Line ${m.line} ${m.motion}: ${esc(m.possible_overlaps.join(', '))}`).join('\n')}</div>`:''}<p>Orange segments: checked path. Red segments: possible overlap. Unsupported segments are omitted.</p><details><summary>Full report & limitations</summary><div class="ws-result">${esc(pretty(p))}</div></details>`});
+    if(b.id==='ws-preflight')action(async()=>{if(dirty)throw new Error('Save the setup before inspection.');const initial=[0,1,2].map(i=>$('#ws-initial-'+i).value),options={};if(initial.some(v=>v!=='')){if(initial.some(v=>v===''))throw new Error('Enter all initial XYZ coordinates, or leave all unknown.');options.initial_work_position_mm=initial.map(Number)}if($('#ws-use-tool').checked)options.tool={diameter_mm:Number($('#ws-tool-diameter').value),stickout_mm:Number($('#ws-tool-stickout').value),holder_diameter_mm:Number($('#ws-holder-diameter').value),holder_length_mm:Number($('#ws-holder-length').value)};const p=await api('/workspace/preflight','POST',{revision:setup.revision,program:$('#ws-program').value,...options});scene.preflight?.(p);const c=p.move_clearance,hits=c.checked_moves.filter(m=>m.possible_overlaps.length);$('#ws-preflight-result').innerHTML=`<div class="ws-note">${c.checked_moves.length} moves checked · ${c.skipped.length+c.unrecorded_motion_blocks} skipped · ${hits.length} with possible overlap<br>Path coverage: ${c.path_coverage_complete?'complete for this supported program':'incomplete'} · Assembly geometry: incomplete<br>${c.assumed_tool?'Assumed tool + holder envelopes':'Tool-tip centerline only; cutter and holder unchecked'}. No physical clearance approval.</div>${hits.length?`<div class="ws-result">${hits.slice(0,20).map(m=>`Line ${m.line} ${m.motion}: ${esc(m.possible_overlaps.join(', '))}`).join('\n')}</div>`:''}<p>Cyan segments: G0 rapids. Orange segments: G1/G2/G3 cuts. Red segments: possible overlap. Unsupported segments are omitted.</p><details><summary>Full report & limitations</summary><div class="ws-result">${esc(pretty(p))}</div></details>`});
   });
   async function loadModels(){models=await api('/workspace/models');$('#ws-model-list').innerHTML=models.map(m=>`<div class="ws-model-row"><strong>${esc(m.name)}</strong><small>${esc(m.format)} · ${esc(m.bytes)} bytes · ${esc(m.sha256.slice(0,12))}</small><small>${esc(m.source_url||'Local import')}<br>${esc(m.note)}</small><button class="secondary" data-preview-model="${esc(m.id)}">${m.mesh_available?'View cached CAD':'Convert & view CAD'}</button>${m.catalog_id==='smw-air-m6'?`<button class="quiet" data-plate-model="${esc(m.id)}">Use CAD minimum as plate origin</button>`:''}</div>`).join('')}
   async function loadPlate(){if(!setup.plate.visual.model_id){scene.setPlateModel?.(null);return}try{scene.setPlateModel?.(await api(`/workspace/models/${setup.plate.visual.model_id}/mesh`))}catch{scene.setPlateModel?.(null);error(new Error('Assigned plate CAD is unavailable; showing simplified geometry.'))}}
@@ -591,6 +614,7 @@ export async function mountWorkspace(host,api,headers) {
     const previousGeneration=machineStatus.generation;
     const previouslyAlarmed=machineStatus.report?.state==='Alarm';
     machineStatus=status;
+    syncSpindle(status);
     if(machining && step==='check' && !busy && !dialog.open && !stockPolling){
       const change=stockRecords?.cutter?.state;
       if(['running','tool_change_wait'].includes(change) || previousTool!==JSON.stringify(status.report?.tool) || previousGeneration!==status.generation || previouslyAlarmed!==(status.report?.state==='Alarm')){

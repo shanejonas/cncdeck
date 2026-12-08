@@ -60,8 +60,12 @@ func (p *peer) toolLength(cmd string) {
 		p.text("error: no tool selected\n")
 		return
 	}
-	p.s.jobEpoch++
+	midJob := cmd == "M490.2" && p.s.playing
+	if !midJob {
+		p.s.jobEpoch++
+	}
 	epoch := p.s.jobEpoch
+	p.s.measuringTool = true
 	p.s.state = "Run"
 	p.s.mu.Unlock()
 	p.text("ok\n")
@@ -76,6 +80,7 @@ func (p *peer) toolLength(cmd string) {
 		}
 		p.s.mu.Lock()
 		if p.s.jobEpoch != epoch {
+			p.s.measuringTool = false
 			p.s.mu.Unlock()
 			return
 		}
@@ -83,7 +88,12 @@ func (p *peer) toolLength(cmd string) {
 		p.s.faults.ToolNumber = &tool
 		p.s.faults.ToolOffset = &tlo
 		p.s.faults.TargetTool = &target
-		p.s.state = "Idle"
+		p.s.measuringTool = false
+		if midJob && p.s.playing {
+			p.s.state = "Run"
+		} else {
+			p.s.state = "Idle"
+		}
 		p.s.mu.Unlock()
 		p.status()
 	}()

@@ -19,10 +19,23 @@ import (
 
 type cli struct {
 	JSON     bool
+	In       io.Reader
 	Out, Err io.Writer
 }
 
-func terminalCLI() *cli { return &cli{Out: os.Stdout, Err: os.Stderr} }
+func terminalCLI() *cli { return &cli{In: os.Stdin, Out: os.Stdout, Err: os.Stderr} }
+func (a *cli) stdin() io.Reader {
+	if a.In != nil {
+		return a.In
+	}
+	return os.Stdin
+}
+func (a *cli) stdout() io.Writer {
+	if a.Out != nil {
+		return a.Out
+	}
+	return os.Stdout
+}
 func (a *cli) flags(name string) *flag.FlagSet {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	f.SetOutput(a.Err)
@@ -234,6 +247,9 @@ func (h *human) status(m map[string]any) {
 	h.line("CNCdeck · %s", state)
 	h.row("Target", m["target"])
 	h.row("Access", m["capability"])
+	if m["autonomy"] != nil && m["autonomy"] != "" {
+		h.row("Autonomy", m["autonomy"])
+	}
 	h.row("Protocol", m["protocol"])
 	h.row("Observed", m["last_observed_at"])
 	if len(r) == 0 {
@@ -610,6 +626,192 @@ func humanOutput(command string, v any) string {
 		h.generic(m["observed"], "  ")
 		h.row("Still assumed", m["inferred_fields"])
 		h.row("Notes", m["notes"])
+	case "autonomy-show", "autonomy-set":
+		h.line("Autonomy policy")
+		h.row("Level", m["level"])
+		h.row("Max agent jog (mm)", m["max_agent_jog_mm"])
+		h.row("Allow feed override", m["allow_feed_override"])
+		h.row("Allow MDI", m["allow_mdi"])
+		if m["updated_at"] != nil && m["updated_at"] != "" {
+			h.row("Updated", m["updated_at"])
+		}
+		if m["updated_by"] != nil && m["updated_by"] != "" {
+			h.row("Updated by", m["updated_by"])
+		}
+	case "approvals-list":
+		h.line("Approval proposals")
+		var rows [][]string
+		for _, item := range array(v) {
+			p := object(item)
+			rows = append(rows, []string{value(p["id"]), value(p["state"]), value(p["action"]), value(p["kind"]), value(p["title"]), value(p["expires_at"])})
+		}
+		if len(rows) == 0 {
+			h.line("  No approval proposals.")
+		} else {
+			h.table([]string{"ID", "STATE", "ACTION", "KIND", "TITLE", "EXPIRES"}, rows)
+		}
+	case "approvals-show", "approvals-approve", "approvals-reject":
+		h.line("Approval proposal %s · %s", value(m["id"]), value(m["state"]))
+		h.row("Title", m["title"])
+		h.row("Action", m["action"])
+		h.row("Kind", m["kind"])
+		h.row("Actor", m["actor"])
+		if m["summary"] != nil && m["summary"] != "" {
+			h.row("Summary", m["summary"])
+		}
+		h.row("Created", m["created_at"])
+		h.row("Expires", m["expires_at"])
+		if m["decided_at"] != nil && m["decided_at"] != "" {
+			h.row("Decided at", m["decided_at"])
+		}
+		if m["decided_by"] != nil && m["decided_by"] != "" {
+			h.row("Decided by", m["decided_by"])
+		}
+		if m["decision_note"] != nil && m["decision_note"] != "" {
+			h.row("Decision note", m["decision_note"])
+		}
+		if m["execution_record_id"] != nil && m["execution_record_id"] != "" {
+			h.row("Execution record", m["execution_record_id"])
+		}
+		if m["error"] != nil && m["error"] != "" {
+			h.row("Error", m["error"])
+		}
+	case "tool-library-list":
+		h.line("Tool library")
+		var rows [][]string
+		for _, item := range array(v) {
+			t := object(item)
+			tlo := "—"
+			if t["last_measured_tlo_mm"] != nil {
+				tlo = value(t["last_measured_tlo_mm"])
+			}
+			rows = append(rows, []string{"T" + value(t["number"]), value(t["name"]), value(t["kind"]), value(t["diameter_mm"]), value(t["stickout_mm"]), value(t["flutes"]), tlo})
+		}
+		if len(rows) == 0 {
+			h.line("  No tools.")
+		} else {
+			h.table([]string{"TOOL", "NAME", "KIND", "DIAMETER (mm)", "STICKOUT (mm)", "FLUTES", "LAST TLO (mm)"}, rows)
+		}
+	case "tool-library-show", "tool-library-set":
+		h.line("Tool T%s · %s", value(m["number"]), value(m["name"]))
+		h.row("Kind", m["kind"])
+		h.row("Diameter (mm)", m["diameter_mm"])
+		h.row("Flute length (mm)", m["flute_length_mm"])
+		h.row("Stickout (mm)", m["stickout_mm"])
+		h.row("Flutes", m["flutes"])
+		h.row("Corner radius (mm)", m["corner_radius_mm"])
+		h.row("Holder diameter (mm)", m["holder_diameter_mm"])
+		h.row("Holder length (mm)", m["holder_length_mm"])
+		if m["material"] != nil && m["material"] != "" {
+			h.row("Material", m["material"])
+		}
+		if m["last_measured_tlo_mm"] != nil {
+			h.row("Last measured TLO (mm)", m["last_measured_tlo_mm"])
+		}
+		if m["last_calibrated_at"] != nil && m["last_calibrated_at"] != "" {
+			h.row("Last calibrated", m["last_calibrated_at"])
+		}
+		h.row("Usage (s)", m["usage_seconds"])
+		h.row("Jobs", m["job_count"])
+		if m["notes"] != nil && m["notes"] != "" {
+			h.row("Notes", m["notes"])
+		}
+	case "tool-library-delete":
+		h.line("Tool library entry deleted")
+		h.row("Deleted", m["deleted"])
+	case "setup-sheets-list":
+		h.line("Setup sheets")
+		var rows [][]string
+		for _, item := range array(v) {
+			s := object(item)
+			rows = append(rows, []string{value(s["id"]), value(s["name"]), value(s["part_number"]), value(s["material"]), strconv.Itoa(len(array(s["operations"]))), value(s["updated_at"])})
+		}
+		if len(rows) == 0 {
+			h.line("  No setup sheets.")
+		} else {
+			h.table([]string{"ID", "NAME", "PART", "MATERIAL", "OPS", "UPDATED"}, rows)
+		}
+	case "setup-sheets-show", "setup-sheets-save", "setup-sheets-op":
+		h.line("Setup sheet %s · %s", value(m["name"]), value(m["id"]))
+		if m["part_number"] != nil && m["part_number"] != "" {
+			h.row("Part number", m["part_number"])
+		}
+		if m["material"] != nil && m["material"] != "" {
+			h.row("Material", m["material"])
+		}
+		if m["notes"] != nil && m["notes"] != "" {
+			h.row("Notes", m["notes"])
+		}
+		h.row("Updated", m["updated_at"])
+		var rows [][]string
+		for _, item := range array(m["operations"]) {
+			op := object(item)
+			rows = append(rows, []string{value(op["order"]), value(op["id"]), value(op["name"]), value(op["wcs"]), value(op["required_tools"]), value(op["status"]), value(op["job_id"])})
+		}
+		if len(rows) == 0 {
+			h.line("\n  No operations.")
+		} else {
+			h.line("\nOperations")
+			h.table([]string{"#", "ID", "NAME", "WCS", "TOOLS", "STATUS", "JOB"}, rows)
+		}
+	case "setup-sheets-delete":
+		h.line("Setup sheet deleted")
+		h.row("Deleted", m["deleted"])
+	case "machining-setup":
+		h.line("Machining setup")
+		h.row("Workspace revision", m["workspace_revision"])
+		h.row("Can apply origin", m["can_apply_origin"])
+		for _, key := range []string{"measurement", "origin", "cutter"} {
+			rec := object(m[key])
+			if len(rec) == 0 {
+				h.row(label(key), "none")
+			} else {
+				h.row(label(key), value(rec["id"])+" · "+value(rec["state"]))
+			}
+		}
+	case "machining-override":
+		h.line("%s override", label(value(m["kind"])))
+		h.row("Requested (%)", m["requested_percent"])
+		h.row("Observed (%)", m["observed_percent"])
+		h.row("Command", m["command"])
+	case "machining-probe-review":
+		spec := object(m["spec"])
+		h.line("Probe routine review · %s", value(spec["routine"]))
+		h.row("Review ID", m["id"])
+		h.row("WCS", spec["wcs"])
+		h.row("Set origin", spec["set_origin"])
+		h.row("Active tool", m["active_tool"])
+		h.row("TLO (mm)", m["tlo_mm"])
+		h.row("Waypoints", strconv.Itoa(len(array(m["waypoints"]))))
+		h.row("Expires", m["expires_at"])
+	case "machining-job-review":
+		h.line("Job review · %s", value(m["job_id"]))
+		h.row("Review ID", m["id"])
+		h.row("Active tool", m["tool"])
+		if len(array(m["tools"])) > 0 {
+			h.row("Program tools", m["tools"])
+		}
+		h.row("Multi-tool", m["multi_tool"])
+		h.row("TLO (mm)", m["tlo_mm"])
+		h.row("Tool library used", m["tool_library_used"])
+		if m["estimated_seconds"] != nil {
+			h.row("Estimated seconds", m["estimated_seconds"])
+		}
+		h.row("Unchecked moves", m["unchecked_moves"])
+		h.row("Expires", m["expires_at"])
+		h.notes("Needs attention", m["problems"])
+	case "machining-mdi":
+		r := object(m["result"])
+		h.line("MDI · %s", value(m["state"]))
+		h.row("Record ID", m["id"])
+		h.row("Command", r["command"])
+		h.row("Has motion", r["has_motion"])
+		if r["response"] != nil && r["response"] != "" {
+			h.row("Response", r["response"])
+		}
+		if m["error"] != nil && m["error"] != "" {
+			h.row("Error", m["error"])
+		}
 	default:
 		h.line("%s", label(strings.ReplaceAll(command, "-", " ")))
 		h.generic(v, "  ")
@@ -672,11 +874,17 @@ func (a *cli) help(group string) error {
 Usage: cncdeck [--json] COMMAND [options]
 
   serve               Start the daemon and web interface (simulator by default)
+  mcp                 Serve MCP over stdio (daemon proxy or --simulator)
   status              Connection, coordinates, spindle and tool
   readiness           Homing, inputs and reasons motion is unavailable
   tools, tlo          Tool length offsets and probe/setter observations
   tool-check          Compare --tool and optional --tlo expectations
   probe-check         Check --tool and --probe-type without probing movement
+  tool-library        list | show | set | delete (alias: crib)
+  autonomy            show | set agent autonomy policy
+  approvals           list | show | approve | reject agent action proposals
+  setup-sheets        list | show | save | delete | op
+  machining           setup | jog | home | clear-alarm | ext | tool | stock | probe | override | mdi | job
   config              backup | list | show | diff
   profile             save | show
   inputs              verify | begin | sample | show
@@ -693,13 +901,16 @@ Usage: cncdeck [--json] COMMAND [options]
 
 Simulation commands: arm, home-plan, home, move-plan, move, prepare, start,
 pause, resume, cancel, probe-plan, probe, command, hold, feed-resume, halt.
-Physical motion remains disabled. Firmware installation is a separate reset operation.
+Hardware access is stationary by default; enable live workflows with
+serve --profile PATH --live-indication or --live-jobs. Firmware installation
+is a separate reset operation.
 
 Examples:
-  cncdeck serve --profile PATH/air.json
+  cncdeck serve --profile PATH/air.json --live-jobs --autonomy propose
+  cncdeck mcp --url http://127.0.0.1:8080
   cncdeck status
   cncdeck status --json
-  cncdeck inputs verify cover
+  cncdeck approvals list --state pending
   cncdeck inspect part.nc
 
 HTTP listens on 0.0.0.0:8080 by default, without token authentication.
@@ -710,7 +921,18 @@ Use COMMAND --help for options. Daemon clients accept --url; JSON files and
 HTTP API responses keep their structured format regardless of CLI output mode.
 `
 	if group != "" {
-		text = "Usage: cncdeck " + group + " SUBCOMMAND [options]\n\n" + map[string]string{"config": "backup   Create a private configuration backup\nlist     List backups\nshow ID  Show selected settings\ndiff BEFORE AFTER  Compare selected settings\n", "profile": "save BACKUP_ID  Save the machine profile; --out FILE exports JSON\nshow            Show the profile; --out FILE exports JSON\n", "inputs": "verify INPUT  Guide physical cover/probe/toolsetter/estop checks\nbegin INPUT   Begin a check for separate confirmations\nsample ID     Record the next physical state with --state\nshow ID       Show check progress\n", "firmware": "check       Query pending updates (--source community|official)\ndownload    Download a release into the local cache\ninstall ID  Install a cached release in firmware maintenance mode\noperations  Show installation history\nverify ID   Reinspect an uncertain installation without replay\n"}[group] + "\nUse a subcommand with --help for options. Add --json for scripts.\n"
+		groups := map[string]string{
+			"config":       "backup   Create a private configuration backup\nlist     List backups\nshow ID  Show selected settings\ndiff BEFORE AFTER  Compare selected settings\n",
+			"profile":      "save BACKUP_ID  Save the machine profile; --out FILE exports JSON\nshow            Show the profile; --out FILE exports JSON\n",
+			"inputs":       "verify INPUT  Guide physical cover/probe/toolsetter/estop checks\nbegin INPUT   Begin a check for separate confirmations\nsample ID     Record the next physical state with --state\nshow ID       Show check progress\n",
+			"firmware":     "check       Query pending updates (--source community|official)\ndownload    Download a release into the local cache\ninstall ID  Install a cached release in firmware maintenance mode\noperations  Show installation history\nverify ID   Reinspect an uncertain installation without replay\n",
+			"autonomy":     "show         Show current agent autonomy policy\nset          Update policy (--level LEVEL [--max-jog MM] [--allow-feed-override=bool] [--allow-mdi=bool])\n",
+			"approvals":    "list         List approval proposals (--state STATE)\nshow ID      Show proposal details\napprove ID   Approve and execute a pending proposal (--by NAME --note TEXT)\nreject ID    Reject a pending proposal (--by NAME --note TEXT)\n",
+			"tool-library": "list          List all tool definitions in the library\nshow NUMBER   Show one tool definition (0, 1–99, or 999990)\nset NUMBER    Create or update a tool (--name --kind --diameter --stickout ...)\ndelete NUMBER Delete a cutter from the library (1–99)\n",
+			"setup-sheets": "list              List multi-operation setup sheets\nshow ID           Show one setup sheet and its operations\nsave FILE.json    Create or update a setup sheet from JSON\ndelete ID         Delete a setup sheet\nop SHEET OP       Update an operation (--status STATUS [--job ID] [--notes TEXT])\n",
+			"machining":    "setup                               Show latest stock, G54, and tool-change setup state\njog --axis X|Y|Z --distance MM --confirm [--key KEY]  Run a machine-coordinate jog\nhome --confirm [--key KEY]          Run the firmware homing cycle\nclear-alarm --confirm [--key KEY]   Unlock the controller after E-stop release\next --on|--off --confirm [--key KEY] Toggle the Carvera EXT output\ntool prepare TOOL --confirm         Start native tool change or length calibration\ntool calibrate TOOL --confirm       Measure active tool length offset\ntool confirm                        Confirm manual tool installation and continue\nstock review --revision N [--y-buffer MM]  Review stock probing plan\nstock probe --review ID --confirm   Run reviewed stock probing sequence\nstock set-origin --measurement ID --confirm  Write and verify G54 origin\nstock replace --revision N          Invalidate stock measurements for new stock\nprobe review FILE.json              Review a general probing routine spec\nprobe run --review ID --confirm     Run a reviewed general probing routine\noverride --feed PCT | --spindle PCT Set live feed (10–200%) or spindle (50–150%) override\nmdi --confirm [--allow-spindle] CMD Execute a single validated G-code line\njob review JOB_ID                   Review a prepared job against live setup\njob start --review ID --confirm [--key KEY] JOB_ID  Start a reviewed job\n",
+		}
+		text = "Usage: cncdeck " + group + " SUBCOMMAND [options]\n\n" + groups[group] + "\nUse a subcommand with --help for options. Add --json for scripts.\n"
 	}
 	_, err := io.WriteString(a.Out, text)
 	return err

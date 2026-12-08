@@ -13,7 +13,10 @@ import (
 	"strings"
 )
 
-const MaxBytes = 32 * 1024 * 1024
+const (
+	MaxBytes          = 32 * 1024 * 1024
+	assumedRapidMMMin = 2000.0
+)
 
 type Limit struct {
 	Minimum *float64 `json:"minimum_mm"`
@@ -22,6 +25,7 @@ type Limit struct {
 }
 type Setup struct {
 	IncludeMoves     bool                 `json:"include_moves,omitempty"`
+	AllowMultiTool   bool                 `json:"allow_multi_tool,omitempty"`
 	Units            string               `json:"units"`
 	DistanceMode     string               `json:"distance_mode"`
 	Plane            string               `json:"plane"`
@@ -48,8 +52,25 @@ type Action struct {
 	Value *float64 `json:"value,omitempty"`
 }
 
-// Move records interpreted endpoints. Nil coordinates remain unknown; arc
-// endpoints alone do not describe the swept path.
+// ArcParams describes an interpreted XY (G17) circular or helical arc.
+type ArcParams struct {
+	Center     [2]float64 `json:"center_mm"`
+	Radius     float64    `json:"radius_mm"`
+	Clockwise  bool       `json:"clockwise"`
+	StartAngle float64    `json:"start_angle_rad"`
+	Sweep      float64    `json:"sweep_rad"`
+}
+
+// ToolSegment summarizes motion blocks and work extents recorded under one tool.
+type ToolSegment struct {
+	Tool         int               `json:"tool"`
+	StartLine    int               `json:"start_line"`
+	EndLine      int               `json:"end_line"`
+	MotionBlocks int               `json:"motion_blocks"`
+	WorkBounds   map[string]Extent `json:"work_bounds_mm,omitempty"`
+}
+
+// Move records interpreted endpoints and modal context. Nil coordinates remain unknown.
 type Move struct {
 	Line               int         `json:"line"`
 	Motion             string      `json:"motion"`
@@ -57,6 +78,10 @@ type Move struct {
 	MachineCoordinates bool        `json:"machine_coordinates"`
 	Start              [3]*float64 `json:"start_mm"`
 	End                [3]*float64 `json:"end_mm"`
+	Arc                *ArcParams  `json:"arc,omitempty"`
+	Feed               *float64    `json:"feed_mm_min,omitempty"`
+	SpindleRPM         *float64    `json:"spindle_rpm,omitempty"`
+	Tool               *int        `json:"tool,omitempty"`
 }
 type Report struct {
 	SHA256                 string                       `json:"sha256"`
@@ -64,11 +89,13 @@ type Report struct {
 	MotionBlocks           int                          `json:"motion_blocks"`
 	GeometryComplete       bool                         `json:"geometry_complete"`
 	UsesMachineCoordinates bool                         `json:"uses_machine_coordinates,omitempty"`
+	EstimatedSeconds       float64                      `json:"estimated_seconds,omitempty"`
 	MachineBounds          map[string]Extent            `json:"machine_bounds_mm"`
 	WorkBounds             map[string]map[string]Extent `json:"work_bounds_mm"`
 	Units                  []string                     `json:"units_used"`
 	CoordinateSystems      []string                     `json:"coordinate_systems"`
 	Tools                  []int                        `json:"requested_tools"`
+	ToolSegments           []ToolSegment                `json:"tool_segments,omitempty"`
 	FeedMMMin              *Extent                      `json:"feed_mm_min"`
 	SpindleRPM             *Extent                      `json:"spindle_rpm_commands"`
 	Actions                []Action                     `json:"actions"`
@@ -171,6 +198,10 @@ type inspector struct {
 	machine, work                                   point
 	tlo                                             *float64
 	feed                                            *float64
+	spindleSpeed                                    *float64
+	spindleStopped                                  bool
+	currentTool                                     *int
+	activeSeg                                       int
 	geometry                                        bool
 	ended                                           bool
 	unitSet, wcsSet                                 map[string]bool
@@ -244,6 +275,24 @@ func (p *inspector) convert(src point, toMachine bool) point {
 	}
 	return dst
 }
+func (p *inspector) beginToolSegment(tool, line int, forceNewAfterMotion bool) {
+	if p.activeSeg >= 0 {
+		seg := &p.report.ToolSegments[p.activeSeg]
+		if seg.Tool == tool && (!forceNewAfterMotion || seg.MotionBlocks == 0) {
+			if line > seg.EndLine {
+				seg.EndLine = line
+			}
+			return
+		}
+	}
+	p.report.ToolSegments = append(p.report.ToolSegments, ToolSegment{
+		Tool:      tool,
+		StartLine: line,
+		EndLine:   line,
+	})
+	p.activeSeg = len(p.report.ToolSegments) - 1
+}
+
 func (p *inspector) record(line int, work, machine point) {
 	if p.report.WorkBounds[p.coord] == nil {
 		p.report.WorkBounds[p.coord] = map[string]Extent{}
@@ -251,6 +300,13 @@ func (p *inspector) record(line int, work, machine point) {
 	for i, axis := range []string{"X", "Y", "Z"} {
 		if work[i] != nil {
 			addExtent(p.report.WorkBounds[p.coord], axis, *work[i])
+			if p.activeSeg >= 0 {
+				seg := &p.report.ToolSegments[p.activeSeg]
+				if seg.WorkBounds == nil {
+					seg.WorkBounds = map[string]Extent{}
+				}
+				addExtent(seg.WorkBounds, axis, *work[i])
+			}
 		}
 		if machine[i] == nil {
 			p.report.GeometryComplete = false
@@ -321,7 +377,7 @@ func Inspect(data []byte, setup Setup) (Report, error) {
 			return Report{}, errors.New("travel minimum must be below maximum")
 		}
 	}
-	p := inspector{setup: setup, units: setup.Units, distance: setup.DistanceMode, plane: setup.Plane, coord: setup.CoordinateSystem, tlo: setup.TLO, geometry: true, feedMode: "G94", unitSet: map[string]bool{}, wcsSet: map[string]bool{}, tools: map[int]bool{}, limitsMissing: map[string]bool{}}
+	p := inspector{setup: setup, units: setup.Units, distance: setup.DistanceMode, plane: setup.Plane, coord: setup.CoordinateSystem, tlo: setup.TLO, activeSeg: -1, geometry: true, feedMode: "G94", unitSet: map[string]bool{}, wcsSet: map[string]bool{}, tools: map[int]bool{}, limitsMissing: map[string]bool{}}
 	p.report = Report{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), GeometryComplete: true, MachineBounds: map[string]Extent{}, WorkBounds: map[string]map[string]Extent{}, Actions: []Action{}, Issues: []Issue{}, Notes: []string{"Inspection sends no machine commands. Geometry covers linear moves and XY arcs with supported modal state. Unknown commands can invalidate subsequent estimates. No stock, fixture, cutter, backlash or collision model is included. Current setup values are a snapshot, not a guarantee of later execution state."}}
 	if len(setup.MachinePosition) == 3 {
 		for i, v := range setup.MachinePosition {
@@ -381,6 +437,7 @@ func (p *inspector) block(line int, ws []word) {
 	machineBlock := false
 	noMotion := false
 	motionExplicit := false
+	hasM6 := false
 	groups := map[string]bool{}
 	unknown := func(s string) {
 		p.issue(line, "unsupported", s+" is not interpreted; subsequent geometry is incomplete", true)
@@ -452,15 +509,15 @@ func (p *inspector) block(line int, ws []word) {
 			m := code('M', w.value)
 			p.action(line, m, nil)
 			switch m {
-			case "M3", "M4", "M5", "M7", "M8", "M9", "M0", "M1":
+			case "M3", "M4":
+				p.spindleStopped = false
+			case "M5":
+				p.spindleStopped = true
+			case "M7", "M8", "M9", "M0", "M1":
 			case "M2", "M30":
 				p.ended = true
 			case "M6":
-				p.issue(line, "tool_change", "Manual tool change and a new TLO check are required", true)
-				p.tlo = nil
-				p.work = point{}
-				p.machine = point{}
-				p.geometry = false
+				hasM6 = true
 			default:
 				unknown(m)
 			}
@@ -483,14 +540,37 @@ func (p *inspector) block(line int, ws []word) {
 		if math.Trunc(v) != v || v < 0 || v > 999999 {
 			unknown("invalid tool number")
 		} else {
-			p.tools[int(v)] = true
+			t := int(v)
+			p.tools[t] = true
+			p.currentTool = &t
 			p.action(line, "T", ptr(v))
+			if !hasM6 {
+				p.beginToolSegment(t, line, false)
+			}
+		}
+	}
+	if hasM6 {
+		if !p.setup.AllowMultiTool {
+			p.issue(line, "tool_change", "Manual tool change and a new TLO check are required", true)
+			p.tlo = nil
+			p.work = point{}
+			p.machine = point{}
+			p.geometry = false
+		} else {
+			p.issue(line, "tool_change", "Manual tool change requires a physical tool-setter TLO check before cutting", false)
+			p.tlo = nil
+			p.machine = point{}
+			p.work = point{}
+			if p.currentTool != nil {
+				p.beginToolSegment(*p.currentTool, line, true)
+			}
 		}
 	}
 	if v, ok := values['S']; ok && !noMotion {
 		if v < 0 {
 			unknown("negative spindle speed")
 		} else {
+			p.spindleSpeed = ptr(v)
 			rangeValue(&p.report.SpindleRPM, v)
 			p.action(line, "S", ptr(v))
 		}
@@ -577,9 +657,10 @@ func (p *inspector) block(line int, ws []word) {
 		}
 	}
 	points := []point{start, end}
+	var arcParams *ArcParams
 	if p.motion == "G2" || p.motion == "G3" {
 		var err error
-		points, err = arc(start, end, values, scale, p.motion == "G2", p.plane)
+		points, arcParams, err = arc(start, end, values, scale, p.motion == "G2", p.plane)
 		if err != nil {
 			p.issue(line, "arc", err.Error(), true)
 			p.geometry = false
@@ -593,9 +674,34 @@ func (p *inspector) block(line int, ws []word) {
 			p.record(line, q, p.convert(q, true))
 		}
 	}
+	p.report.EstimatedSeconds += segmentDurationSeconds(p.motion, start, end, arcParams, p.feed)
+	if p.activeSeg >= 0 {
+		seg := &p.report.ToolSegments[p.activeSeg]
+		seg.MotionBlocks++
+		seg.EndLine = line
+	}
 	if p.setup.IncludeMoves {
 		if len(p.report.Moves) < 10000 {
-			p.report.Moves = append(p.report.Moves, Move{line, p.motion, p.coord, machineBlock, start, end})
+			mv := Move{
+				Line:               line,
+				Motion:             p.motion,
+				CoordinateSystem:   p.coord,
+				MachineCoordinates: machineBlock,
+				Start:              start,
+				End:                end,
+				Arc:                arcParams,
+			}
+			if p.motion != "G0" && p.feed != nil {
+				mv.Feed = ptr(*p.feed)
+			}
+			if p.spindleSpeed != nil && !p.spindleStopped {
+				mv.SpindleRPM = ptr(*p.spindleSpeed)
+			}
+			if p.currentTool != nil {
+				t := *p.currentTool
+				mv.Tool = &t
+			}
+			p.report.Moves = append(p.report.Moves, mv)
 		} else {
 			p.report.MovesTruncated = true
 		}
@@ -609,6 +715,41 @@ func (p *inspector) block(line int, ws []word) {
 	}
 }
 
+func segmentDurationSeconds(motion string, start, end point, arcParams *ArcParams, feed *float64) float64 {
+	var dist float64
+	if arcParams != nil {
+		dz := 0.0
+		if start[2] != nil && end[2] != nil {
+			dz = *end[2] - *start[2]
+		} else if start[2] != nil || end[2] != nil {
+			return 0
+		}
+		dist = math.Hypot(arcParams.Radius*arcParams.Sweep, dz)
+	} else {
+		var d [3]float64
+		for i := 0; i < 3; i++ {
+			if start[i] != nil && end[i] != nil {
+				d[i] = *end[i] - *start[i]
+			} else if start[i] != nil || end[i] != nil {
+				return 0
+			}
+		}
+		dist = math.Sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2])
+	}
+	if dist <= 0 {
+		return 0
+	}
+	var speed float64
+	if motion == "G0" {
+		speed = assumedRapidMMMin
+	} else if feed != nil && *feed > 0 {
+		speed = *feed
+	} else {
+		return 0
+	}
+	return (dist / speed) * 60.0
+}
+
 func angle(v float64) float64 {
 	v = math.Mod(v, 2*math.Pi)
 	if v < 0 {
@@ -616,15 +757,15 @@ func angle(v float64) float64 {
 	}
 	return v
 }
-func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane string) ([]point, error) {
+func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane string) ([]point, *ArcParams, error) {
 	if plane != "G17" {
-		return nil, errors.New("only XY (G17) arcs are modeled")
+		return nil, nil, errors.New("only XY (G17) arcs are modeled")
 	}
 	if start[0] == nil || start[1] == nil || end[0] == nil || end[1] == nil {
-		return nil, errors.New("arc start and end XY must be known")
+		return nil, nil, errors.New("arc start and end XY must be known")
 	}
 	if _, ok := v['K']; ok {
-		return nil, errors.New("K is not supported for XY arcs")
+		return nil, nil, errors.New("K is not supported for XY arcs")
 	}
 	x0, y0, x1, y1 := *start[0], *start[1], *end[0], *end[1]
 	i, iok := v['I']
@@ -640,13 +781,13 @@ func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane str
 	}
 	if rok {
 		if iok || jok {
-			return nil, errors.New("arc mixes R and I/J")
+			return nil, nil, errors.New("arc mixes R and I/J")
 		}
 		r *= scale
 		dx, dy := x1-x0, y1-y0
 		d := math.Hypot(dx, dy)
 		if d == 0 || r == 0 || d > 2*math.Abs(r)+1e-6 {
-			return nil, errors.New("invalid radius arc")
+			return nil, nil, errors.New("invalid radius arc")
 		}
 		h := math.Sqrt(math.Max(0, r*r-d*d/4))
 		cx, cy = (x0+x1)/2-dy/d*h, (y0+y1)/2+dx/d*h
@@ -654,11 +795,11 @@ func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane str
 			cx, cy = (x0+x1)/2+dy/d*h, (y0+y1)/2-dx/d*h
 		}
 	} else if !iok && !jok {
-		return nil, errors.New("arc lacks center or radius")
+		return nil, nil, errors.New("arc lacks center or radius")
 	}
 	radius := math.Hypot(x0-cx, y0-cy)
 	if radius == 0 || math.Abs(math.Hypot(x1-cx, y1-cy)-radius) > math.Max(0.005, radius*0.0001) {
-		return nil, errors.New("arc radius differs between start and end")
+		return nil, nil, errors.New("arc radius differs between start and end")
 	}
 	a0 := math.Atan2(y0-cy, x0-cx)
 	sweep := sweepFor(cx, cy)
@@ -680,5 +821,12 @@ func arc(start, end point, v map[byte]float64, scale float64, cw bool, plane str
 			out = append(out, q)
 		}
 	}
-	return out, nil
+	params := &ArcParams{
+		Center:     [2]float64{cx, cy},
+		Radius:     radius,
+		Clockwise:  cw,
+		StartAngle: a0,
+		Sweep:      sweep,
+	}
+	return out, params, nil
 }

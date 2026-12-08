@@ -70,6 +70,9 @@ func (c *Controller) prepareTool(ctx context.Context, tool int, confirmed, calib
 		run, cancel := context.WithTimeout(c.ctx, 6*time.Minute)
 		defer cancel()
 		result, err := c.changeCutter(run, t, tool, epoch, rec.ID)
+		if err == nil && result != nil {
+			_ = c.RecordToolCalibration(tool, *result)
+		}
 		measurement.TLO = result
 		_, _ = c.finishMachiningRecord(rec, err, measurement)
 	}()
@@ -161,15 +164,16 @@ func (c *Controller) ConfirmCutter(ctx context.Context, confirmed bool) (map[str
 	c.mu.Lock()
 	active, target := c.toolChangeRunning, c.toolChangeTarget
 	generation, epoch := c.toolChangeGeneration, c.toolChangeEpoch
+	jobRunning := c.machiningJob
 	c.mu.Unlock()
-	if c.cfg.Capability != Machining || !active || !confirmed {
+	if (c.cfg.Capability != Machining && c.cfg.Capability != Simulation) || (!active && !jobRunning) || !confirmed {
 		return result, ErrForbidden
 	}
 	ctx, cancel := c.timeout(ctx)
 	defer cancel()
 	err := c.session.transaction(ctx, func(t *transaction) error {
 		c.trackHalt(t)
-		if epoch != t.haltEpoch || generation != t.generation {
+		if active && (epoch != t.haltEpoch || generation != t.generation) {
 			return ErrHalted
 		}
 		if err := c.dispatch(t.ctx, t, queryStatus, ""); err != nil {
@@ -184,8 +188,10 @@ func (c *Controller) ConfirmCutter(ctx context.Context, confirmed bool) (map[str
 				continue
 			}
 			r, err := protocol.ParseReport(string(f.Data))
-			if err != nil || r.State != "Tool" || len(r.Tool) < 3 || r.Tool[2] != float64(target) ||
-				len(r.Spindle) == 0 || r.Spindle[0] != 0 {
+			if err != nil || r.State != "Tool" || len(r.Tool) < 3 || len(r.Spindle) == 0 || r.Spindle[0] != 0 {
+				return errors.New("the mill is not waiting for a tool change")
+			}
+			if active && r.Tool[2] != float64(target) {
 				return errors.New("the mill is not waiting for this tool")
 			}
 			return c.ack(t, loadCutter, "M490.2")

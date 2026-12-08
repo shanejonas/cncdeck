@@ -66,7 +66,7 @@ def main():
             expect(page.locator("#connection-label")).to_have_text("Simulator connected")
             expect(page).to_have_title("CNCdeck · Machine")
             expect(page.get_by_role("link", name="CNCdeck home")).to_contain_text("CNCdeck")
-            expect(page.get_by_role("heading", name="Setup observations")).to_be_visible()
+            expect(page.get_by_role("heading", name="Machine status")).to_be_visible()
             page.screenshot(path=str(artifacts / "machine-desktop.png"), full_page=True)
 
             page.get_by_role("link", name="Configuration", exact=True).click()
@@ -138,7 +138,7 @@ def main():
 
             page.set_viewport_size({"width":390, "height":844})
             page.get_by_role("link", name="Machine", exact=True).click()
-            expect(page.get_by_role("heading", name="Setup observations")).to_be_visible()
+            expect(page.get_by_role("heading", name="Machine status")).to_be_visible()
             assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), "Mobile overflow"
             page.screenshot(path=str(artifacts / "machine-mobile.png"), full_page=True)
             process.terminate()

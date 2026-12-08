@@ -49,6 +49,7 @@ type Config struct {
 	StaleAfter             time.Duration
 	PollInterval           time.Duration
 	SimulatorFaults        simulator.Faults
+	AutonomyLevel          AutonomyLevel
 }
 type Controller struct {
 	cfg                  Config
@@ -77,6 +78,7 @@ type Controller struct {
 	jawRunning           bool
 	machiningSession     string
 	stockPreview         *StockReview
+	generalProbePreview  *GeneralProbeReview
 	jobPreview           *JobReview
 	toolChangeRunning    bool
 	toolChangeGeneration uint64
@@ -87,11 +89,12 @@ type Controller struct {
 }
 type Status struct {
 	Snapshot
-	Target        string     `json:"target"`
-	Capability    Capability `json:"capability"`
-	Protocol      string     `json:"protocol"`
-	MotionEnabled bool       `json:"motion_enabled"`
-	StorageError  string     `json:"storage_error,omitempty"`
+	Target        string        `json:"target"`
+	Capability    Capability    `json:"capability"`
+	Protocol      string        `json:"protocol"`
+	MotionEnabled bool          `json:"motion_enabled"`
+	Autonomy      AutonomyLevel `json:"autonomy"`
+	StorageError  string        `json:"storage_error,omitempty"`
 }
 
 func Open(ctx context.Context, cfg Config) (*Controller, error) {
@@ -179,6 +182,17 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			c.sim.Close()
 		}
 		return nil, err
+	}
+	if cfg.AutonomyLevel != "" {
+		policy := DefaultAutonomyPolicyFor(cfg.AutonomyLevel)
+		policy.UpdatedBy = "startup-flag"
+		if _, err = c.SetAutonomy(policy); err != nil {
+			s.close()
+			if c.sim != nil {
+				c.sim.Close()
+			}
+			return nil, err
+		}
 	}
 	c.ctx, c.cancel = context.WithCancel(ctx)
 	c.session = newSession(address, cfg.Timeout, cfg.StaleAfter, c.Events)
@@ -270,7 +284,11 @@ func (c *Controller) Status() Status {
 	c.mu.Lock()
 	err := c.fatal
 	c.mu.Unlock()
-	s := Status{Snapshot: c.session.snapshot(), Target: c.store.target, Capability: c.cfg.Capability, Protocol: c.wireProtocol(), MotionEnabled: c.cfg.Capability == Simulation || c.canIndicate()}
+	autonomy := AutonomyPropose
+	if p, e := c.Autonomy(); e == nil {
+		autonomy = p.Level
+	}
+	s := Status{Snapshot: c.session.snapshot(), Target: c.store.target, Capability: c.cfg.Capability, Protocol: c.wireProtocol(), MotionEnabled: c.cfg.Capability == Simulation || c.canIndicate(), Autonomy: autonomy}
 	if err != nil {
 		s.StorageError = err.Error()
 	}
@@ -340,6 +358,9 @@ const (
 	setStockOrigin
 	loadCutter
 	manualCommand
+	generalProbe
+	setOverride
+	mdiCommand
 )
 
 func (c *Controller) authorize(op intent) error {
@@ -357,7 +378,7 @@ func (c *Controller) authorize(op intent) error {
 	}
 	if c.cfg.Capability == Machining {
 		switch op {
-		case playJob, pauseJob, resumeJob, abortJob, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand:
+		case playJob, pauseJob, resumeJob, abortJob, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand, generalProbe, setOverride, mdiCommand:
 			return nil
 		}
 	}
@@ -528,6 +549,27 @@ func (c *Controller) dispatch(ctx context.Context, t *transaction, op intent, ar
 		}
 		if !pattern.MatchString(arg) {
 			return errors.New("invalid machining command")
+		}
+		f.Data = []byte(arg)
+	case generalProbe:
+		if t == nil || !t.checkHalt {
+			return ErrForbidden
+		}
+		if !generalProbeSyntax.MatchString(arg) {
+			return errors.New("invalid general probe command")
+		}
+		f.Data = []byte(arg)
+	case setOverride:
+		if !overrideSyntax.MatchString(arg) {
+			return errors.New("invalid override command")
+		}
+		f.Data = []byte(arg)
+	case mdiCommand:
+		if t == nil || !t.checkHalt {
+			return ErrForbidden
+		}
+		if err := validateMDICommand(arg); err != nil {
+			return err
 		}
 		f.Data = []byte(arg)
 	case jawWait:

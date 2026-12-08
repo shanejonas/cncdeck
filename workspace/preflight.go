@@ -28,7 +28,7 @@ func InspectProgram(s Setup, program []byte) (Preflight, error) {
 	return InspectProgramWithClearance(s, program, ClearanceOptions{})
 }
 func InspectProgramWithClearance(s Setup, program []byte, options ClearanceOptions) (Preflight, error) {
-	p := Preflight{Dependencies: StockKey(s), Holding: s.Stock.Holding, Revision: s.Revision, Frame: "plate/mm", PossibleOverlaps: []string{}, Warnings: []string{"Setup preview only; no physical clearance or machine travel approval.", "Only the planned G54 work frame is mapped. Live G92/TLO and other work offsets are not assumed.", "Whole-program extents can over-report fixture overlaps. See move_clearance for supported individual G0/G1 checks and their limitations."}}
+	p := Preflight{Dependencies: StockKey(s), Holding: s.Stock.Holding, Revision: s.Revision, Frame: "plate/mm", PossibleOverlaps: []string{}, Warnings: []string{"Setup preview only; no physical clearance or machine travel approval.", "Only the planned G54 work frame is mapped. Live G92/TLO and other work offsets are not assumed.", "Whole-program extents can over-report fixture overlaps. See move_clearance for supported individual G0/G1/G2/G3 checks and their limitations."}}
 	if e := options.validate(); e != nil {
 		return p, e
 	}
@@ -42,7 +42,7 @@ func InspectProgramWithClearance(s Setup, program []byte, options ClearanceOptio
 		return p, errors.New("enter a program first")
 	}
 	zero := 0.0
-	inspection := gcode.Setup{IncludeMoves: true, TLO: &zero, G92: []float64{0, 0, 0}, WorkOffsets: map[string][]float64{"G54": {0, 0, 0}}}
+	inspection := gcode.Setup{IncludeMoves: true, AllowMultiTool: true, TLO: &zero, G92: []float64{0, 0, 0}, WorkOffsets: map[string][]float64{"G54": {0, 0, 0}}}
 	if options.InitialPosition != nil {
 		inspection.MachinePosition = options.InitialPosition[:]
 	}

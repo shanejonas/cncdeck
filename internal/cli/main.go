@@ -50,6 +50,18 @@ func (a *cli) run(args []string) (err error) {
 		return a.workspaceCommand(args[1:])
 	case "inspect":
 		return a.inspect(args[1:])
+	case "mcp":
+		return a.mcpCommand(args[1:])
+	case "autonomy":
+		return a.autonomyCommand(args[1:])
+	case "approvals":
+		return a.approvalsCommand(args[1:])
+	case "tool-library", "crib":
+		return a.toolLibraryCommand(args[1:])
+	case "setup-sheets":
+		return a.setupSheetsCommand(args[1:])
+	case "machining":
+		return a.machiningCommand(args[1:])
 	case "inputs", "config", "profile", "firmware":
 		if len(args) < 2 || args[1] == "--help" || args[1] == "-h" {
 			return a.help(args[0])
@@ -105,11 +117,17 @@ func (a *cli) serve(args []string) error {
 	listen := flags.String("listen", "0.0.0.0:8080", "HTTP listen address (all interfaces by default)")
 	db := flags.String("db", appconfig.DataPath("state.db"), "SQLite state file")
 	directory := flags.String("directory", "/sd/headless-tests", "dedicated storage directory")
+	autonomy := flags.String("autonomy", "", "initial agent autonomy level: observe, propose, supervised_probe, supervised_run, autonomous_sim")
+	cameraURL := flags.String("camera-url", "", "optional HTTP/HTTPS shop camera snapshot URL")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected arguments")
+	}
+	validatedCameraURL, err := validateCameraURL(*cameraURL)
+	if err != nil {
+		return err
 	}
 	var saved carvera.MachineProfile
 	if *profileFile != "" {
@@ -173,7 +191,7 @@ func (a *cli) serve(args []string) error {
 	if a.JSON {
 		slog.SetDefault(slog.New(slog.NewJSONHandler(a.Err, nil)))
 	}
-	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol})
+	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy)})
 	if err != nil {
 		return err
 	}
@@ -189,7 +207,7 @@ func (a *cli) serve(args []string) error {
 			allowedHosts = append(allowedHosts, net.JoinHostPort(hostname, port))
 		}
 	}
-	s := &http.Server{Addr: *listen, Handler: (api.Server{Machine: c, Token: token, DisableWeb: *disableWeb, AllowedHosts: allowedHosts}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	s := &http.Server{Addr: *listen, Handler: (api.Server{Machine: c, Token: token, DisableWeb: *disableWeb, CameraSnapshotURL: validatedCameraURL, AllowedHosts: allowedHosts}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	if a.JSON {
 		slog.Info("controller listening", "http", listener.Addr().String(), "target", c.Status().Target, "capability", c.Status().Capability, "fixed_jaw_indication_enabled", cap == carvera.JawIndication)
 	} else {

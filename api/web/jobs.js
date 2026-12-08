@@ -20,10 +20,22 @@ function fileSize(bytes) {
   return bytes < 1048576 ? (bytes/1024).toFixed(1)+' KiB' : (bytes/1048576).toFixed(1)+' MiB';
 }
 
+function formatRuntime(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return '';
+  const total = Math.round(seconds);
+  if (total < 60) return `${total}s`;
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  if (mins < 60) return `${mins}m ${secs}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${String(mins % 60).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+}
+
 function jobActions(job) {
   const id=esc(job.id);
   const primary=job.state==='running'?`<button class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`:
-    job.state==='paused'?`<button data-action="resume-job" data-id="${id}">Resume</button>`:'';
+    job.state==='paused'?`<button data-action="resume-job" data-id="${id}">Resume</button>`:
+    job.state==='tool_change_wait'?`<button data-action="finish-cutter">Confirm tool installed</button>`:'';
   const cancel=['running','paused','tool_change_wait'].includes(job.state)?
     `<button class="quiet" data-action="cancel-job" data-id="${id}">Cancel job</button>`:'';
   return `<div class="actions">${primary}<button class="danger" data-action="halt-machining">Halt</button>${cancel}</div>`;
@@ -46,8 +58,12 @@ export function updateJobProgress(status) {
 }
 
 function activeJobCard(job) {
+  const toolWaitNote = job.state === 'tool_change_wait'
+    ? '<p class="job-tool-wait" role="status">Install the requested tool in the spindle, then confirm to probe TLO and continue the program.</p>'
+    : '';
   return `<section class="panel job-active" data-current-job="${esc(job.state)}">
     <header class="job-panel-heading"><div><h2>Current job</h2><p>${esc(jobName(job))}</p></div><span class="job-state">${esc(labels[job.state])}</span></header>
+    ${toolWaitNote}
     <div class="job-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
     ${jobActions(job)}
   </section>`;
@@ -143,8 +159,29 @@ export function machiningJobs(jobs, setup, status, file, fmt, date) {
   </div>`;
 }
 
+export function clearanceIssuesList(issues) {
+  if (!Array.isArray(issues) || !issues.length) return '';
+  const items = issues.slice(0, 15).map(issue => {
+    const meta = [
+      issue.line ? `Line ${issue.line}` : '',
+      issue.motion || '',
+      issue.tool != null ? `T${issue.tool}` : '',
+      issue.part ? issue.part.replaceAll('_', ' ') : '',
+      issue.obstacle || '',
+    ].filter(Boolean).join(' · ');
+    return `<li><strong>${esc(meta || issue.code || 'Clearance issue')}</strong>${issue.message ? ' — ' + esc(issue.message) : ''}</li>`;
+  }).join('');
+  const more = issues.length > 15 ? `<p class="fine">+ ${issues.length - 15} more clearance issues.</p>` : '';
+  return `<div class="job-review-issues"><h3>Clearance issues (${issues.length})</h3><ul class="bullet-list">${items}</ul>${more}</div>`;
+}
+
 export function jobReviewSummary(review, fmt) {
   const rows=[['G54',xyz(review.g54)],['Cutter',`T${review.tool} · TLO ${fmt(review.tlo_mm)} mm`],['Program moves',review.program.motion_blocks]];
+  const runtime=formatRuntime(review.estimated_seconds);
+  if(runtime)rows.push(['Estimated runtime',runtime]);
+  if(review.multi_tool && Array.isArray(review.tools) && review.tools.length>1)rows.push(['Tool sequence',review.tools.map(t=>'T'+t).join(' → ')]);
+  if(review.tool_library_used)rows.push(['Envelopes','Tool library envelopes active']);
   const skipped=review.unchecked_moves?`<p>${review.unchecked_moves} moves are outside the straight tool-tip fixture check. Review those paths in CAM.</p>`:'';
-  return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
+  const issues=clearanceIssuesList(review.clearance_issues);
+  return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${issues}${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
 }

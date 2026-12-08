@@ -1,0 +1,280 @@
+# Agentic Control, MCP, and Machining CLI
+
+CNCdeck exposes an MCP (Model Context Protocol) server, a five-level agent autonomy policy, a human-in-the-loop approval queue, a persistent tool library, general probing routines, live overrides, single-line MDI, multi-operation setup sheets, and shop camera snapshots. Every capability is available through the HTTP API, the web interface, the `cncdeck` CLI, and MCP.
+
+Hardware access remains **stationary by default**. Agent autonomy sits on top of the daemon's hardware capability (`stationary-read-only`, `stationary-storage`, `fixed-jaw-indication`, `machining`, or `simulator`): raising the autonomy level never grants physical motion permissions that were not enabled on `cncdeck serve`.
+
+## Autonomy Levels and Permission Matrix
+
+The active autonomy policy is stored in SQLite and defaults to `propose`. Set an initial level at startup with `--autonomy`, or update it at runtime from the web UI, `PUT /autonomy`, or `cncdeck autonomy set`.
+
+```sh
+cncdeck serve --profile PATH/air.json --live-jobs --autonomy propose
+cncdeck autonomy show
+cncdeck autonomy set --level supervised_probe --max-jog 5 --allow-feed-override=false --allow-mdi=false
+```
+
+| Action Class | `observe` | `propose` (default) | `supervised_probe` | `supervised_run` | `autonomous_sim` (simulator only) |
+| --- | --- | --- | --- | --- | --- |
+| Read (`get_status`, `get_readiness`, `get_workspace`, tool library, camera, etc.) | Allowed | Allowed | Allowed | Allowed | Allowed |
+| Plan & Review (`inspect_gcode`, `preflight_*`, `review_*`, tool library & setup sheet edits) | Allowed | Allowed | Allowed | Allowed | Allowed |
+| Upload / Stage (`prepare_job`) | Blocked | Allowed | Allowed | Allowed | Allowed |
+| Manual Motion (`manual_jog`, `manual_home`, `manual_clear_alarm`, `manual_ext`) | Blocked | Approval | Allowed* | Allowed* | Allowed |
+| Probing (`run_jaw_sweep`, `probe_stock`, `run_general_probe`) | Blocked | Approval | Allowed | Allowed | Allowed |
+| Set WCS (`set_g54`) | Blocked | Approval | Allowed | Allowed | Allowed |
+| Job Start (`start_job`) | Blocked | Approval | Approval | Allowed | Allowed |
+| Tool Change / Calibration (`prepare_tool`, `calibrate_tool`) | Blocked | Approval | Approval | Approval | Allowed |
+| Feed / Spindle Override (`set_feed_override`, `set_spindle_override`) | Blocked | Approval | Approval unless `allow_feed_override` | Allowed by default (`allow_feed_override`) | Allowed by default (`allow_feed_override`) |
+| Single-Line MDI (`run_mdi`) | Blocked | Blocked unless `allow_mdi` (then Approval) | Blocked unless `allow_mdi` (then Allowed) | Blocked unless `allow_mdi` (then Allowed) | Blocked unless `allow_mdi` (then Allowed) |
+| Firmware Maintenance | Blocked | Approval | Approval | Approval | Allowed |
+
+\* **Jog distance limit (`max_agent_jog_mm`)**: Defaults to `5.0 mm` (configurable from `0.1` to `25.0 mm`). In `supervised_probe`, `supervised_run`, and `autonomous_sim`, any `manual_jog` request whose absolute distance exceeds `max_agent_jog_mm` is downgraded to require human approval.
+
+Additional policy rules:
+
+- **`autonomous_sim` is simulator-only.** Setting `autonomous_sim` against physical hardware is rejected. If a database containing `autonomous_sim` is opened against physical hardware, CNCdeck downgrades the effective level to `propose`.
+- **Policy flags:**
+  - `allow_feed_override` defaults to `true` for `supervised_run` and `autonomous_sim`, and `false` for all other levels.
+  - `allow_mdi` defaults to `false` for every level and must be explicitly enabled.
+- **Human operators:** Actions initiated directly by a human operator (`human`, `web`, or `operator`) bypass the agent approval gate and remain subject to standard controller capability, confirmation, and machine-state checks.
+- **Emergency stop and job controls:** `halt_machine`, `pause_job`, `resume_job`, and `cancel_job` are always callable via MCP so an agent or operator can stop or pause the machine immediately without waiting for approval.
+
+## Connecting MCP Clients
+
+CNCdeck implements JSON-RPC 2.0 MCP (protocol versions `2025-03-26` and `2024-11-05`) over two transports.
+
+### 1. Streamable HTTP (`POST /mcp`)
+
+Every running `cncdeck serve` daemon exposes `POST /mcp` on its HTTP listener:
+
+- Send one JSON-RPC 2.0 request per `POST /mcp` body (up to 16 MiB).
+- Notifications (messages without an `id`) return `HTTP 202 Accepted` with an empty body.
+- When the daemon is started with `--require-api-token`, include `Authorization: Bearer <CNCDECK_API_TOKEN>`.
+
+### 2. Stdio Transport (`cncdeck mcp`)
+
+For MCP clients that launch a local stdio subprocess:
+
+- **Proxy to a running daemon** (recommended for live hardware or shared web UI visibility):
+  ```sh
+  cncdeck mcp --url http://127.0.0.1:8080
+  ```
+  Set `CNCDECK_API_TOKEN` in the environment if the daemon requires bearer authentication.
+
+- **Standalone embedded simulator** (no separate daemon required; uses an in-memory SQLite database unless `--db` is provided):
+  ```sh
+  cncdeck mcp --simulator --autonomy autonomous_sim
+  ```
+  Optional flags: `--db PATH` to persist state and `--camera-url URL` for snapshot testing.
+
+Example MCP client configuration (`claude_desktop_config.json` or similar):
+
+```json
+{
+  "mcpServers": {
+    "cncdeck": {
+      "command": "/path/to/cncdeck",
+      "args": ["mcp", "--url", "http://127.0.0.1:8080"],
+      "env": {
+        "CNCDECK_API_TOKEN": "optional-token"
+      }
+    }
+  }
+}
+```
+
+### MCP Resources and Tools
+
+CNCdeck exposes 8 read-only JSON resources:
+
+- `cncdeck://status` — connection state, machine coordinates, and active autonomy level
+- `cncdeck://readiness` — homing, lid, probe/tool-setter, E-stop, blockers, and structured diagnostics
+- `cncdeck://workspace` — fixture plate, vise jaws, stock geometry, and work origin
+- `cncdeck://tool-library` — saved cutter and probe definitions
+- `cncdeck://autonomy` — current autonomy policy
+- `cncdeck://approvals` — agent approval proposals
+- `cncdeck://setup-sheets` — multi-operation setup sheets
+- `cncdeck://jobs` — prepared, active, and historical jobs
+
+Exposed MCP tool groups:
+
+- **Read:** `get_status`, `get_readiness`, `get_tools_state`, `get_workspace`, `list_tool_library`, `get_autonomy`, `list_approvals`, `list_setup_sheets`, `list_jobs`, `get_job`, `get_operation`, `get_camera_snapshot`
+- **Plan & Review:** `inspect_gcode`, `preflight_workspace`, `preflight_machine`, `search_jaw_placements`, `review_jaw_sweep`, `review_stock_probe`, `review_general_probe`, `review_job`
+- **Library, Setup Sheets & Staging:** `upsert_tool`, `delete_tool`, `save_setup_sheet`, `update_setup_operation`, `prepare_job`
+- **Motion & Actuation (policy-checked):** `manual_jog`, `manual_home`, `manual_clear_alarm`, `manual_ext`, `prepare_tool`, `calibrate_tool`, `run_jaw_sweep`, `probe_stock`, `set_g54`, `run_general_probe`, `start_job`, `set_feed_override`, `set_spindle_override`, `run_mdi`
+- **Safety Controls (always available):** `halt_machine`, `pause_job`, `resume_job`, `cancel_job`
+
+## Human-in-the-Loop Approval Flow
+
+When an MCP tool call requests an action whose policy decision is **Approval Required**, CNCdeck does not execute it. Instead, it persists a `pending` proposal, publishes an `approval_created` SSE event, and returns a structured response:
+
+```json
+{
+  "status": "approval_required",
+  "code": "APPROVAL_REQUIRED",
+  "reason": "action start_job requires human operator approval in propose mode",
+  "level": "propose",
+  "proposal": { "id": "...", "state": "pending", "title": "...", "expires_at": "..." },
+  "message": "Pending human operator approval in CNCdeck UI or CLI"
+}
+```
+
+Proposal lifecycle:
+
+- States: `pending` -> `approved` -> `executing` -> `completed` or `failed` (or `rejected` / `expired`).
+- Default lifetime is **10 minutes** (maximum 24 hours). Pending proposals expire automatically once `expires_at` passes.
+- Pending proposals survive daemon restarts. Proposals that were mid-execution when a daemon stopped are marked `failed` with an unknown-outcome message and are never replayed automatically.
+- Operators inspect and decide proposals in the web UI **Approvals** inbox or via CLI:
+
+```sh
+cncdeck approvals list --state pending
+cncdeck approvals show PROPOSAL_ID
+cncdeck approvals approve --by "alice" --note "verified setup" PROPOSAL_ID
+cncdeck approvals reject --by "alice" --note "re-check clearance" PROPOSAL_ID
+```
+
+Approving a proposal immediately dispatches its recorded action through the controller's built-in executor with idempotency key `approval:<id>` and records the resulting `execution_record_id`.
+
+## Tool Library (`tool-library` / `crib`)
+
+The tool library stores cutter and probe geometry in SQLite so job review and workspace preflight can check swept cutter and holder clearance instead of relying on tool-tip coordinates alone.
+
+- Built-in probe entries **T0** (Wired Z Probe) and **T999990** (3D XYZ Probe) are seeded by default and cannot be deleted.
+- Cutters use numbers **1–99**.
+- Valid tool kinds: `endmill`, `ballnose`, `chamfer`, `drill`, `facemill`, `vbit`, `engraver`, `probe_3d`, `probe_z`.
+- Valid materials: `carbide`, `hss`, `diamond`, `steel`, `ceramic` (or empty).
+- Validation ranges: `diameter_mm` 0.05–50, `flute_length_mm` 0–100, `stickout_mm` 0.5–150, `flutes` 0–12, `corner_radius_mm` 0–25, `holder_diameter_mm` 1–80, `holder_length_mm` 1–150.
+- Calibrating a tool automatically records `last_measured_tlo_mm` and `last_calibrated_at`; completed jobs accumulate `usage_seconds` and `job_count`.
+
+```sh
+cncdeck tool-library list            # alias: cncdeck crib list
+cncdeck tool-library show 3
+cncdeck tool-library set 3 \
+  --name "1/8 2FL Flat Endmill" --kind endmill \
+  --diameter 3.175 --stickout 18 --flute-length 12 --flutes 2 \
+  --holder-diameter 16 --holder-length 25 --material carbide
+cncdeck tool-library delete 3
+```
+
+## Multi-Tool Jobs and Arc/Helix Clearance
+
+### Multi-Tool Job Workflow on Carvera Air
+
+Because the Carvera Air uses manual collet tool changes with a fixed tool-length setter:
+
+1. Put each tool change on its own `M6 Tn` or `Tn M6` line (`T1–T99`).
+2. Include `M5` before every `M6` following an `M3`/`M4` spindle start, and `M5` after the last spindle start.
+3. Prepare and calibrate the program's initial cutter before uploading or starting the job (`cncdeck machining tool prepare 1 --confirm`, then `cncdeck machining tool confirm` after installing the cutter).
+4. During program preparation, CNCdeck rewrites only the first `M6 Tn` matching the already-loaded initial tool to `Tn` so the machine does not pause redundantly at program start.
+5. Every subsequent `M6 Tn` remains in the uploaded program. When the firmware reaches a mid-job tool change, it pauses for the operator to swap cutters; confirming with `cncdeck machining tool confirm` (or the web UI) resumes and runs the firmware's tool-setter measurement (`M490.2`).
+
+### Arc and Helix Clearance Checking
+
+Workspace preflight and `cncdeck machining job review` inspect both straight moves and `G17` XY circular/helical `G2`/`G3` arcs:
+
+- Arcs are sampled into chords with at most **0.05 mm** radial sagitta (minimum 4 segments, maximum 512 segments per arc).
+- When tools are defined in the Tool Library, each move is checked using the swept cutter and holder cylinder (`diameter_mm`, `stickout_mm`, `holder_diameter_mm`, `holder_length_mm`) for that move's active tool number.
+- Rapids (`G0`) are checked against modeled fixtures and stock (with placement uncertainty); cutting feeds are checked against fixtures and holder clearance. Stock material removal is not simulated.
+
+## General Probing Routines
+
+Beyond the built-in fixed-jaw and four-contact stock workflows, CNCdeck supports five composable probing routines across `G54`–`G59`:
+
+| Routine | Purpose | Required Extra Fields |
+| --- | --- | --- |
+| `z_surface` | Single `-Z` surface touch (optional touch plate) | Optional `plate_thickness_mm` (0–50) |
+| `xy_corner` | Top Z + X/Y corner faces | `corner`: `front_left`, `front_right`, `back_left`, or `back_right` |
+| `bore_center` | Internal circular bore center and diameter | `expected_diameter_mm` (> `ball_diameter_mm`, up to 200) |
+| `boss_center` | External boss center and width/length | `expected_width_mm` & `expected_length_mm` (or `expected_diameter_mm`), 1–200 |
+| `web_pocket` | Single-axis center and span of a web or pocket | `axis`: `X` or `Y`, `feature`: `web` or `pocket`, `expected_diameter_mm` (1–200) |
+
+Common optional fields with defaults: `wcs` (`G54`), `set_origin` (`false`), `probe_depth_mm` (`4.0`, range 1–30), `clearance_mm` (`5.0`, range 1–50), `search_distance_mm` (`15.0`, range 1–50), `feed_mm_min` (`60.0`, range 10–300), `ball_diameter_mm` (`2.0`, range 0.5–10).
+
+Execution always follows a two-step review-then-run workflow:
+
+```sh
+cncdeck machining probe review probe-spec.json
+cncdeck machining probe run --review REVIEW_ID --confirm
+```
+
+## Live Overrides and Single-Line MDI
+
+### Feed and Spindle Overrides
+
+Allowed in `Idle`, `Run`, `Hold`, or `Pause` states; CNCdeck sends the override command and reads back live status to confirm the percentage within 1%:
+
+- **Feed override (`10–200%`):** sends `M220 S<pct>` and verifies status `F[2]`.
+- **Spindle override (`50–150%`):** sends `M223 S<pct>` and verifies status `S[2]`.
+
+```sh
+cncdeck machining override --feed 80
+cncdeck machining override --spindle 110
+```
+
+### Controlled Single-Line MDI
+
+`cncdeck machining mdi` runs a single validated G-code line in `machining` or `simulator` mode and records an audit entry (`kind: "mdi"`):
+
+- Requires fresh `Idle` status, machine XYZ coordinates, and E-stop released.
+- Rejects multi-line input, syntax errors, unsupported codes, tool changes (`M6`), TLO changes, arcs, and moves outside saved profile travel limits.
+- Rejects `M3`/`M4` spindle starts unless `--allow-spindle` (`allow_spindle: true`) is passed, and rejects spindle speeds above 24,000 RPM.
+- Requires probe and tool-setter inputs clear before motion or spindle commands, and XYZ homing before motion.
+
+```sh
+cncdeck machining mdi --confirm "G90 G53 G1 Z-5 F120"
+cncdeck machining mdi --confirm --allow-spindle "M3 S8000"
+```
+
+## Multi-Op Setup Sheets
+
+Setup sheets track multi-operation parts across work coordinate systems (`G54`–`G59`), workholding changes, tool lists, probing instructions, and job IDs.
+
+```sh
+cncdeck setup-sheets list
+cncdeck setup-sheets save bracket-ops.json
+cncdeck setup-sheets show SHEET_ID
+cncdeck setup-sheets op SHEET_ID OP_ID --status completed --job JOB_ID --notes "deburred"
+cncdeck setup-sheets delete SHEET_ID
+```
+
+Operation statuses: `pending`, `in_progress`, `completed`, `skipped`.
+
+## Shop Camera Snapshots
+
+Pass an HTTP or HTTPS image snapshot URL (for example, a Frigate NVR endpoint) to expose live visual inspection in the web UI, HTTP API, and MCP:
+
+```sh
+cncdeck serve --profile PATH/air.json --live-jobs \
+  --camera-url http://CAMERA_HOST:5000/api/enclosure/latest.jpg
+```
+
+- Supported image types: `image/jpeg`, `image/png`, `image/webp`.
+- Fetch limits: 5-second timeout and 10 MiB maximum response size.
+- Endpoints: `GET /camera/status` returns `{"configured": true|false}`, `GET /camera/snapshot` proxies the latest image, and MCP `get_camera_snapshot` returns an MCP `image` content block alongside metadata.
+
+## Live Machining CLI Reference
+
+All live machining controls previously available only in the web UI or HTTP API are available under `cncdeck machining`:
+
+```sh
+cncdeck machining setup
+cncdeck machining jog --axis Z --distance -2 --confirm --key jog-1
+cncdeck machining home --confirm --key home-1
+cncdeck machining clear-alarm --confirm
+cncdeck machining ext --on --confirm
+cncdeck machining tool prepare 3 --confirm
+cncdeck machining tool calibrate 3 --confirm
+cncdeck machining tool confirm
+cncdeck machining stock review --revision 2 --y-buffer 3
+cncdeck machining stock probe --review REVIEW_ID --confirm
+cncdeck machining stock set-origin --measurement MEAS_ID --confirm
+cncdeck machining stock replace --revision 2
+cncdeck machining probe review routine.json
+cncdeck machining probe run --review REVIEW_ID --confirm
+cncdeck machining override --feed 100
+cncdeck machining mdi --confirm "G54"
+cncdeck machining job review JOB_ID
+cncdeck machining job start --review REVIEW_ID --confirm --key run-1 JOB_ID
+```
+
+Every command supports `--url` and `--json`.

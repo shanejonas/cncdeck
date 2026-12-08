@@ -1,0 +1,496 @@
+package carvera
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"cncdeck/simulator"
+)
+
+func intPtr(v int) *int          { return &v }
+func floatPtr(v float64) *float64 { return &v }
+
+func openMachiningController(t *testing.T, f simulator.Faults) (*Controller, *simulator.Server) {
+	t.Helper()
+	f.Version = "2.2.0c"
+	sim, err := simulator.Start(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sim.Close)
+	c, err := Open(context.Background(), Config{
+		Target:                 sim.Address(),
+		Protocol:               "framed",
+		Capability:             Machining,
+		ExpectedModel:          "CA1, 2, 0, 0",
+		ExpectedFirmware:       "2.2.0c",
+		ConfigurationDirectory: t.TempDir(),
+		Timeout:                2 * time.Second,
+		PollInterval:           time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c, sim
+}
+
+func TestGeneralProbeZSurfaceTouchplateAnd3DProbe(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("wired touchplate T0 with plate thickness into G55", func(t *testing.T) {
+		surface := -25.0
+		c := machine(t, simulator.Faults{
+			ToolNumber: intPtr(0),
+			ToolOffset: floatPtr(0),
+			ProbeDelay: 5 * time.Millisecond,
+			ProbeTargets: &simulator.ProbeTargets{
+				SurfaceZ: &surface,
+			},
+		})
+		c.sim.SetPosition([3]float64{-50, -40, -15})
+
+		review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+			Routine:          "z_surface",
+			WCS:              "G55",
+			SetOrigin:        true,
+			PlateThicknessMM: 12.5,
+			SearchDistanceMM: 20,
+			ClearanceMM:      5,
+			FeedMMMin:        60,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if review.ID == "" || review.ActiveTool != 0 || len(review.Waypoints) < 2 {
+			t.Fatalf("unexpected review: %+v", review)
+		}
+
+		rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rec.Kind != "general-probe" || rec.State != "completed" {
+			t.Fatalf("unexpected record: %+v", rec)
+		}
+		var res GeneralProbeResult
+		if err := json.Unmarshal(rec.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		wantSurface := -37.5 // -25.0 contact - 12.5 plate
+		if res.SurfaceZ == nil || math.Abs(*res.SurfaceZ-wantSurface) > 0.01 {
+			t.Fatalf("SurfaceZ = %v, want %.3f", res.SurfaceZ, wantSurface)
+		}
+		if res.WCS != "G55" || res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[2]-wantSurface) > 0.01 {
+			t.Fatalf("AppliedOrigin = %v (WCS=%s), want Z=%.3f", res.AppliedOrigin, res.WCS, wantSurface)
+		}
+
+		// Verify SQLite persistence and live $# readback.
+		stored, err := c.Record(rec.ID)
+		if err != nil || stored.State != "completed" {
+			t.Fatalf("stored record: %+v err=%v", stored, err)
+		}
+		tools, err := c.InspectTools(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tools.CoordinateSystem != "G55" || math.Abs(tools.Offsets["G55"][2]-wantSurface) > 0.01 {
+			t.Fatalf("live WCS mismatch: active=%s G55=%v", tools.CoordinateSystem, tools.Offsets["G55"])
+		}
+	})
+
+	t.Run("3D probe T999990 with TLO into G54", func(t *testing.T) {
+		surface := -30.0
+		tlo := -20.5
+		c, sim := openMachiningController(t, simulator.Faults{
+			ToolNumber: intPtr(999990),
+			ToolOffset: floatPtr(tlo),
+			ProbeDelay: 5 * time.Millisecond,
+			ProbeTargets: &simulator.ProbeTargets{
+				SurfaceZ: &surface,
+			},
+		})
+		sim.SetPosition([3]float64{-60, -60, -20})
+
+		review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+			Routine:   "z_surface",
+			WCS:       "G54",
+			SetOrigin: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res GeneralProbeResult
+		if err := json.Unmarshal(rec.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		wantOriginZ := surface - tlo // -30.0 - (-20.5) = -9.5
+		if res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[2]-wantOriginZ) > 0.01 {
+			t.Fatalf("AppliedOrigin Z = %v, want %.3f", res.AppliedOrigin, wantOriginZ)
+		}
+	})
+}
+
+func TestGeneralProbeXYCorner(t *testing.T) {
+	ctx := context.Background()
+	box := &simulator.ProbeBox{
+		Min: [2]float64{-120, -100},
+		Max: [2]float64{-60, -50},
+		Top: -30.0,
+	}
+
+	cases := []struct {
+		corner string
+		start  [3]float64
+		wantXY [2]float64
+		wcs    string
+	}{
+		{"front_left", [3]float64{-115, -95, -22}, [2]float64{-120, -100}, "G54"},
+		{"back_right", [3]float64{-65, -55, -22}, [2]float64{-60, -50}, "G56"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.corner, func(t *testing.T) {
+			c := machine(t, simulator.Faults{
+				ToolNumber:  intPtr(999990),
+				ToolOffset:  floatPtr(0),
+				ProbeDelay:  5 * time.Millisecond,
+				MotionDelay: 5 * time.Millisecond,
+				ProbeTargets: &simulator.ProbeTargets{
+					BallRadius: 1.0,
+					Box:        box,
+				},
+			})
+			c.sim.SetPosition(tc.start)
+
+			review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+				Routine:          "xy_corner",
+				Corner:           tc.corner,
+				WCS:              tc.wcs,
+				SetOrigin:        true,
+				BallDiameterMM:   2.0,
+				ProbeDepthMM:     4.0,
+				ClearanceMM:      5.0,
+				SearchDistanceMM: 15.0,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var res GeneralProbeResult
+			if err := json.Unmarshal(rec.Result, &res); err != nil {
+				t.Fatal(err)
+			}
+			if res.CornerXY == nil || math.Abs(res.CornerXY[0]-tc.wantXY[0]) > 0.02 || math.Abs(res.CornerXY[1]-tc.wantXY[1]) > 0.02 {
+				t.Fatalf("CornerXY = %v, want %v", res.CornerXY, tc.wantXY)
+			}
+			if res.SurfaceZ == nil || math.Abs(*res.SurfaceZ-box.Top) > 0.02 {
+				t.Fatalf("SurfaceZ = %v, want %.3f", res.SurfaceZ, box.Top)
+			}
+			if res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[0]-tc.wantXY[0]) > 0.02 || math.Abs(res.AppliedOrigin[1]-tc.wantXY[1]) > 0.02 || math.Abs(res.AppliedOrigin[2]-box.Top) > 0.02 {
+				t.Fatalf("AppliedOrigin = %v, want (%v, %.3f)", res.AppliedOrigin, tc.wantXY, box.Top)
+			}
+		})
+	}
+}
+
+func TestGeneralProbeBoreCenter(t *testing.T) {
+	ctx := context.Background()
+	c := machine(t, simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			Bore: &simulator.ProbeBore{
+				Center: [2]float64{-80.0, -60.0},
+				Radius: 10.0,
+				TopZ:   -20.0,
+			},
+		},
+	})
+	// Start deliberately off-center inside the bore.
+	c.sim.SetPosition([3]float64{-77.5, -58.5, -26.0})
+
+	review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:            "bore_center",
+		WCS:                "G57",
+		SetOrigin:          true,
+		ExpectedDiameterMM: 20.0,
+		BallDiameterMM:     2.0,
+		SearchDistanceMM:   15.0,
+		ClearanceMM:        5.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res GeneralProbeResult
+	if err := json.Unmarshal(rec.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.CenterXY == nil || math.Abs(res.CenterXY[0]-(-80.0)) > 0.02 || math.Abs(res.CenterXY[1]-(-60.0)) > 0.02 {
+		t.Fatalf("CenterXY = %v, want [-80 -60]", res.CenterXY)
+	}
+	if res.DiameterMM == nil || math.Abs(*res.DiameterMM-20.0) > 0.02 {
+		t.Fatalf("DiameterMM = %v, want 20.0", res.DiameterMM)
+	}
+	if res.WCS != "G57" || res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[0]-(-80.0)) > 0.02 || math.Abs(res.AppliedOrigin[1]-(-60.0)) > 0.02 {
+		t.Fatalf("AppliedOrigin = %v (WCS=%s)", res.AppliedOrigin, res.WCS)
+	}
+}
+
+func TestGeneralProbeBossCenter(t *testing.T) {
+	ctx := context.Background()
+	c := machine(t, simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			Box: &simulator.ProbeBox{
+				Min: [2]float64{-115.0, -90.0},
+				Max: [2]float64{-85.0, -70.0},
+				Top: -30.0,
+			},
+		},
+	})
+	// Start slightly off-center above the 30x20 boss (true center -100, -80).
+	c.sim.SetPosition([3]float64{-98.5, -81.5, -22.0})
+
+	review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "boss_center",
+		WCS:              "G58",
+		SetOrigin:        true,
+		ExpectedWidthMM:  30.0,
+		ExpectedLengthMM: 20.0,
+		BallDiameterMM:   2.0,
+		ProbeDepthMM:     4.0,
+		ClearanceMM:      5.0,
+		SearchDistanceMM: 15.0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res GeneralProbeResult
+	if err := json.Unmarshal(rec.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.CenterXY == nil || math.Abs(res.CenterXY[0]-(-100.0)) > 0.02 || math.Abs(res.CenterXY[1]-(-80.0)) > 0.02 {
+		t.Fatalf("CenterXY = %v, want [-100 -80]", res.CenterXY)
+	}
+	if res.WidthMM == nil || math.Abs(*res.WidthMM-30.0) > 0.02 || res.LengthMM == nil || math.Abs(*res.LengthMM-20.0) > 0.02 {
+		t.Fatalf("Width=%v Length=%v, want 30x20", res.WidthMM, res.LengthMM)
+	}
+	if res.WCS != "G58" || res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[0]-(-100.0)) > 0.02 || math.Abs(res.AppliedOrigin[1]-(-80.0)) > 0.02 {
+		t.Fatalf("AppliedOrigin = %v (WCS=%s)", res.AppliedOrigin, res.WCS)
+	}
+}
+
+func TestGeneralProbeWebAndPocket(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("pocket along X", func(t *testing.T) {
+		c := machine(t, simulator.Faults{
+			ToolNumber:  intPtr(999990),
+			ToolOffset:  floatPtr(0),
+			ProbeDelay:  5 * time.Millisecond,
+			MotionDelay: 5 * time.Millisecond,
+			ProbeTargets: &simulator.ProbeTargets{
+				BallRadius: 1.0,
+				Pocket: &simulator.ProbePocket{
+					Min:  [2]float64{-90.0, -70.0},
+					Max:  [2]float64{-70.0, -30.0},
+					TopZ: -15.0,
+				},
+			},
+		})
+		c.sim.SetPosition([3]float64{-78.0, -50.0, -22.0})
+
+		review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+			Routine:            "web_pocket",
+			Axis:               "X",
+			Feature:            "pocket",
+			WCS:                "G59",
+			SetOrigin:          true,
+			ExpectedDiameterMM: 20.0,
+			BallDiameterMM:     2.0,
+			SearchDistanceMM:   15.0,
+			ClearanceMM:        5.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res GeneralProbeResult
+		if err := json.Unmarshal(rec.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.CenterAxis == nil || math.Abs(*res.CenterAxis-(-80.0)) > 0.02 {
+			t.Fatalf("CenterAxis = %v, want -80", res.CenterAxis)
+		}
+		if res.SpanMM == nil || math.Abs(*res.SpanMM-20.0) > 0.02 {
+			t.Fatalf("SpanMM = %v, want 20", res.SpanMM)
+		}
+		if res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[0]-(-80.0)) > 0.02 {
+			t.Fatalf("AppliedOrigin = %v, want X=-80", res.AppliedOrigin)
+		}
+	})
+
+	t.Run("web along Y", func(t *testing.T) {
+		c := machine(t, simulator.Faults{
+			ToolNumber:  intPtr(999990),
+			ToolOffset:  floatPtr(0),
+			ProbeDelay:  5 * time.Millisecond,
+			MotionDelay: 5 * time.Millisecond,
+			ProbeTargets: &simulator.ProbeTargets{
+				BallRadius: 1.0,
+				Box: &simulator.ProbeBox{
+					Min: [2]float64{-120.0, -95.0},
+					Max: [2]float64{-80.0, -75.0},
+					Top: -30.0,
+				},
+			},
+		})
+		c.sim.SetPosition([3]float64{-100.0, -84.0, -22.0})
+
+		review, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+			Routine:            "web_pocket",
+			Axis:               "Y",
+			Feature:            "web",
+			WCS:                "G54",
+			SetOrigin:          true,
+			ExpectedDiameterMM: 20.0,
+			BallDiameterMM:     2.0,
+			ProbeDepthMM:       4.0,
+			ClearanceMM:        5.0,
+			SearchDistanceMM:   15.0,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := c.RunGeneralProbe(ctx, review.ID, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var res GeneralProbeResult
+		if err := json.Unmarshal(rec.Result, &res); err != nil {
+			t.Fatal(err)
+		}
+		if res.CenterAxis == nil || math.Abs(*res.CenterAxis-(-85.0)) > 0.02 {
+			t.Fatalf("CenterAxis = %v, want -85", res.CenterAxis)
+		}
+		if res.SpanMM == nil || math.Abs(*res.SpanMM-20.0) > 0.02 {
+			t.Fatalf("SpanMM = %v, want 20", res.SpanMM)
+		}
+		if res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[1]-(-85.0)) > 0.02 {
+			t.Fatalf("AppliedOrigin = %v, want Y=-85", res.AppliedOrigin)
+		}
+	})
+}
+
+func TestGeneralProbeValidationLimitsAndAuthorization(t *testing.T) {
+	ctx := context.Background()
+
+	// Capability restrictions: ReadOnly, Storage, FirmwareMaintenance, JawIndication are forbidden.
+	for _, cap := range []Capability{ReadOnly, Storage, FirmwareMaintenance, JawIndication} {
+		t.Run("forbidden_"+string(cap), func(t *testing.T) {
+			f := simulator.Faults{ToolNumber: intPtr(999990)}
+			if cap == JawIndication {
+				f.Version = "2.2.0c"
+			}
+			sim, err := simulator.Start(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sim.Close()
+			cfg := Config{Target: sim.Address(), Capability: cap, Timeout: time.Second, PollInterval: time.Hour}
+			if cap == JawIndication {
+				cfg.Protocol = "framed"
+				cfg.ExpectedModel = "CA1, 2, 0, 0"
+				cfg.ExpectedFirmware = "2.2.0c"
+			}
+			c, err := Open(ctx, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if _, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{Routine: "z_surface"}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("ReviewGeneralProbe under %s: got %v, want ErrForbidden", cap, err)
+			}
+			if _, err := c.RunGeneralProbe(ctx, "id", true); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("RunGeneralProbe under %s: got %v, want ErrForbidden", cap, err)
+			}
+		})
+	}
+
+	// Wrong tool rejected.
+	c := machine(t, simulator.Faults{ToolNumber: intPtr(1)})
+	if _, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{Routine: "z_surface"}); err == nil {
+		t.Fatal("expected error when active tool is T1 for z_surface")
+	}
+
+	// T0 rejected for non-z_surface routines.
+	c.sim.SetFaults(simulator.Faults{ToolNumber: intPtr(0)})
+	if _, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{Routine: "bore_center", ExpectedDiameterMM: 20}); err == nil {
+		t.Fatal("expected error when active tool is T0 for bore_center")
+	}
+
+	// Travel limits checked when profile exists.
+	cProf := setupMachine(t, "framed", simulator.Faults{ToolNumber: intPtr(999990)})
+	setupProfile(t, cProf)
+	// Default simulator x_min is -300; place near -295 and probe -X by 15 mm -> exceeds -300.
+	cProf.sim.SetPosition([3]float64{-295, -50, -20})
+	if _, err := cProf.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:            "bore_center",
+		ExpectedDiameterMM: 20,
+		SearchDistanceMM:   15,
+	}); err == nil || !strings.Contains(err.Error(), "travel limit") {
+		t.Fatalf("expected travel limit error, got %v", err)
+	}
+
+	// Unconfirmed or moved position between review and run rejected.
+	surface := -25.0
+	cMove := machine(t, simulator.Faults{
+		ToolNumber:   intPtr(999990),
+		ProbeDelay:   5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{SurfaceZ: &surface},
+	})
+	cMove.sim.SetPosition([3]float64{-50, -50, -15})
+	rev, err := cMove.ReviewGeneralProbe(ctx, GeneralProbeSpec{Routine: "z_surface"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cMove.RunGeneralProbe(ctx, rev.ID, false); err == nil {
+		t.Fatal("expected unconfirmed RunGeneralProbe to fail")
+	}
+	// Move machine after review; RunGeneralProbe must reject.
+	cMove.sim.SetPosition([3]float64{-55, -50, -15})
+	if _, err := cMove.RunGeneralProbe(ctx, rev.ID, true); err == nil {
+		t.Fatal("expected RunGeneralProbe to reject moved position")
+	}
+}

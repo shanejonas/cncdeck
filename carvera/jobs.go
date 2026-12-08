@@ -76,12 +76,15 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 	}
 	var requiredTools []int
 	if c.cfg.Capability == Machining {
-		var err error
-		data, err = gcode.SingleToolProgram(data)
+		_, initialPlan, err := gcode.PrepareMultiToolProgram(data, 0)
 		if err != nil {
 			return Record{}, err
 		}
-		report, err := gcode.Inspect(data, gcode.Setup{})
+		data, initialPlan, err = gcode.PrepareMultiToolProgram(data, initialPlan.InitialTool)
+		if err != nil {
+			return Record{}, err
+		}
+		report, err := gcode.Inspect(data, gcode.Setup{AllowMultiTool: len(initialPlan.Tools) > 1})
 		if err != nil {
 			return Record{}, err
 		}
@@ -271,6 +274,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 		return err
 	}
 	startDeadline := time.Now().Add(c.cfg.Timeout)
+	startedAt := time.Now()
 	seenRunning := false
 	for {
 		select {
@@ -325,6 +329,17 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 					return err
 				}
 				if finished {
+					elapsed := time.Since(startedAt).Seconds()
+					if elapsed > 0 {
+						if len(job.RequiredTools) > 0 {
+							perTool := elapsed / float64(len(job.RequiredTools))
+							for _, toolNum := range job.RequiredTools {
+								_ = c.RecordToolUsage(toolNum, perTool)
+							}
+						} else if planned != nil && planned.Tool > 0 {
+							_ = c.RecordToolUsage(planned.Tool, elapsed)
+						}
+					}
 					_ = c.transition(job.ID, "completed", "player finished and machine is Idle", nil)
 					return c.transition(op.ID, "completed", "job completed", nil)
 				}

@@ -120,3 +120,156 @@ func TestPartialLimitsAndModalArcs(t *testing.T) {
 		}
 	}
 }
+
+func TestMoveArcParamsAndModalFields(t *testing.T) {
+	s := setup()
+	s.IncludeMoves = true
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T2",
+		"M3 S12000",
+		"G0 X10 Y0 Z5",
+		"G3 X-10 Y0 Z3 I-10 J0 F300",
+		"G2 X10 Y0 Z1 R10",
+		"M5",
+		"G0 Z20",
+	}, "\n")
+	r, err := Inspect([]byte(prog), s)
+	if err != nil || !r.GeometryComplete {
+		t.Fatalf("unexpected inspect result: err=%v complete=%v issues=%v", err, r.GeometryComplete, r.Issues)
+	}
+	if len(r.Moves) != 4 {
+		t.Fatalf("got %d moves, want 4", len(r.Moves))
+	}
+
+	// Move 0: G0 rapid with T2, S12000, no feed, no arc.
+	m0 := r.Moves[0]
+	if m0.Arc != nil || m0.Feed != nil {
+		t.Fatalf("expected nil arc and nil feed on G0: %+v", m0)
+	}
+	if m0.SpindleRPM == nil || *m0.SpindleRPM != 12000 {
+		t.Fatalf("expected SpindleRPM=12000 on move 0, got %+v", m0.SpindleRPM)
+	}
+	if m0.Tool == nil || *m0.Tool != 2 {
+		t.Fatalf("expected Tool=2 on move 0, got %+v", m0.Tool)
+	}
+
+	// Move 1: G3 CCW helical semicircle center (0,0), radius 10, start angle 0, sweep pi.
+	m1 := r.Moves[1]
+	if m1.Arc == nil {
+		t.Fatalf("expected Arc on G3 move")
+	}
+	if math.Abs(m1.Arc.Center[0]) > 1e-6 || math.Abs(m1.Arc.Center[1]) > 1e-6 ||
+		math.Abs(m1.Arc.Radius-10) > 1e-6 || m1.Arc.Clockwise ||
+		math.Abs(m1.Arc.StartAngle) > 1e-6 || math.Abs(m1.Arc.Sweep-math.Pi) > 1e-6 {
+		t.Fatalf("unexpected G3 ArcParams: %+v", m1.Arc)
+	}
+	if m1.Feed == nil || *m1.Feed != 300 {
+		t.Fatalf("expected Feed=300 on G3 move, got %+v", m1.Feed)
+	}
+
+	// Move 2: G2 CW helical semicircle using R10, center (0,0), radius 10, start angle pi, sweep pi.
+	m2 := r.Moves[2]
+	if m2.Arc == nil || !m2.Arc.Clockwise || math.Abs(m2.Arc.Radius-10) > 1e-6 || math.Abs(m2.Arc.Sweep-math.Pi) > 1e-6 {
+		t.Fatalf("unexpected G2 ArcParams: %+v", m2.Arc)
+	}
+
+	// Move 3: G0 after M5 -> SpindleRPM is nil.
+	m3 := r.Moves[3]
+	if m3.SpindleRPM != nil {
+		t.Fatalf("expected nil SpindleRPM after M5, got %v", *m3.SpindleRPM)
+	}
+}
+
+func TestEstimatedSeconds(t *testing.T) {
+	s := setup()
+	// Start at (0,0,0):
+	// 1) G0 X100 Y0 Z0 -> 100 mm at 2000 mm/min = 3.0 s
+	// 2) G1 X100 Y60 Z80 F600 -> hypot(60,80) = 100 mm at 600 mm/min = 10.0 s
+	// 3) G3 X80 Y60 Z70 I-10 J0 F120 -> radius=10, sweep=pi, dz=-10 -> hypot(10*pi, -10) at 120 mm/min
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"G0 X100 Y0 Z0",
+		"G1 X100 Y60 Z80 F600",
+		"G3 X80 Y60 Z70 I-10 J0 F120",
+	}, "\n")
+	r, err := Inspect([]byte(prog), s)
+	if err != nil || !r.GeometryComplete {
+		t.Fatalf("unexpected error: %v %+v", err, r)
+	}
+	helicalDist := math.Hypot(10*math.Pi, -10)
+	want := (100.0/2000.0)*60.0 + (100.0/600.0)*60.0 + (helicalDist/120.0)*60.0
+	if math.Abs(r.EstimatedSeconds-want) > 1e-6 {
+		t.Fatalf("EstimatedSeconds = %.6f, want %.6f", r.EstimatedSeconds, want)
+	}
+}
+
+func TestAllowMultiToolAndToolSegments(t *testing.T) {
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"M6 T1",
+		"M3 S12000",
+		"G0 X0 Y0 Z15",
+		"G1 X20 Y10 Z-2 F200",
+		"M5",
+		"M6 T2",
+		"M3 S18000",
+		"G0 X50 Y40 Z15",
+		"G1 X70 Y40 Z-4 F400",
+		"M5",
+		"M30",
+	}, "\n")
+
+	// Default (AllowMultiTool=false) still stops geometry at first M6.
+	sDefault := setup()
+	sDefault.IncludeMoves = true
+	rDefault, err := Inspect([]byte(prog), sDefault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rDefault.GeometryComplete || len(rDefault.Moves) != 0 {
+		t.Fatalf("expected default AllowMultiTool=false to halt at M6, got moves=%d complete=%v", len(rDefault.Moves), rDefault.GeometryComplete)
+	}
+
+	// AllowMultiTool=true inspects all subsequent absolute G54 moves with Tool tags and ToolSegments.
+	sMulti := setup()
+	sMulti.IncludeMoves = true
+	sMulti.AllowMultiTool = true
+	r, err := Inspect([]byte(prog), sMulti)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Moves) != 4 {
+		t.Fatalf("got %d moves, want 4", len(r.Moves))
+	}
+	for i, wantTool := range []int{1, 1, 2, 2} {
+		if r.Moves[i].Tool == nil || *r.Moves[i].Tool != wantTool {
+			t.Fatalf("move %d tool = %v, want %d", i, r.Moves[i].Tool, wantTool)
+		}
+	}
+	if len(r.ToolSegments) != 2 {
+		t.Fatalf("got %d tool segments, want 2: %+v", len(r.ToolSegments), r.ToolSegments)
+	}
+	seg1, seg2 := r.ToolSegments[0], r.ToolSegments[1]
+	if seg1.Tool != 1 || seg1.StartLine != 2 || seg1.EndLine != 5 || seg1.MotionBlocks != 2 {
+		t.Fatalf("unexpected seg1: %+v", seg1)
+	}
+	if seg1.WorkBounds["X"].Min != 0 || seg1.WorkBounds["X"].Max != 20 || seg1.WorkBounds["Z"].Min != -2 || seg1.WorkBounds["Z"].Max != 15 {
+		t.Fatalf("unexpected seg1 work bounds: %+v", seg1.WorkBounds)
+	}
+	// Verify Tool 1 XY/Z does not leak into Tool 2 segment WorkBounds.
+	if seg2.Tool != 2 || seg2.StartLine != 7 || seg2.EndLine != 10 || seg2.MotionBlocks != 2 {
+		t.Fatalf("unexpected seg2: %+v", seg2)
+	}
+	if seg2.WorkBounds["X"].Min != 50 || seg2.WorkBounds["X"].Max != 70 || seg2.WorkBounds["Y"].Min != 40 || seg2.WorkBounds["Y"].Max != 40 || seg2.WorkBounds["Z"].Min != -4 || seg2.WorkBounds["Z"].Max != 15 {
+		t.Fatalf("unexpected seg2 work bounds: %+v", seg2.WorkBounds)
+	}
+	// First move after M6 T2 should have unknown start (since M6 clears work position).
+	if r.Moves[2].Start[0] != nil || r.Moves[2].Start[2] != nil {
+		t.Fatalf("expected unknown start right after M6 T2, got %+v", r.Moves[2].Start)
+	}
+	// Second move after M6 T2 has full start and end.
+	if r.Moves[3].Start[0] == nil || *r.Moves[3].Start[0] != 50 || r.Moves[3].End[2] == nil || *r.Moves[3].End[2] != -4 {
+		t.Fatalf("expected full start/end on second move of T2, got %+v", r.Moves[3])
+	}
+}

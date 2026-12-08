@@ -15,3 +15,9 @@ label{color:#d2cec8!important}input,select,textarea{background:#101012!important
 .ws-stage,.ws-canvas{background:#101012!important}.ws-toolbar{background:#19191c!important}.ws-toolbar button[aria-pressed=true]{background:#302014!important;color:#ffa35f!important;border-color:#b56b37!important}.ws-inspector,.ws-card{background:#171719!important}.ws-tabs button[aria-selected=true]{background:#352315!important;color:#ffa35f!important}
 .ws-legend,.ws-view-label,.ws-scale,.ws-stage-foot,.ws-tag,.ws-status-text{color:#bbb7b1!important}.ws-inspector .ws-label{color:#c4beb7!important}.ws-inspector p,.ws-card p,.ws-card li,.ws-model-row small{color:#b4b0aa!important}.ws-note{background:#292318!important;color:#d8c7a6!important;border-color:#c29b57!important}.ws-result{background:#101012!important;color:#d9d4cc!important}.ws-stock-stat{color:#e4bf8e!important}.ws-stock-stat small{color:#b4b0aa!important}
 .ws-fixture-key{background:#aaa9a6!important}.ws-origin-key{background:#ff8a36!important}
+.override-block,.probe-review-box,.tool-library-form,.autonomy-tier,.approval-card,.mcp-copy-row,.sheet-op-editor,.setup-op-card{background:#111113!important;border-color:#363639!important}
+.autonomy-tier.active,.autonomy-tier:has(input:checked){background:#2c1d13!important;border-color:#ff8a36!important}
+.approval-card{border-left-color:#edc46a!important}
+.setup-op-card.status-in_progress{border-left-color:#edc46a!important}
+.setup-op-card.status-completed{border-left-color:#ff8a36!important}
+nav a .nav-badge{background:#ff8a36!important;color:#211006!important}

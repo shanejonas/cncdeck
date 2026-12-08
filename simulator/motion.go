@@ -39,9 +39,15 @@ func (p *peer) move(command string) {
 		return
 	}
 	pos := p.s.position
+	offset := p.s.wcsOffsets[p.s.activeWCS]
+	tlo := 0.0
+	if p.s.faults.ToolOffset != nil {
+		tlo = *p.s.faults.ToolOffset
+	}
 	if home {
 		pos = [3]float64{0, 0, 0}
 	} else {
+		machineCoords := strings.HasPrefix(command, "G53 ")
 		for _, word := range strings.Fields(command)[1:] {
 			if len(word) < 2 {
 				continue
@@ -56,8 +62,13 @@ func (p *peer) move(command string) {
 				p.text("ERROR: invalid move\n")
 				return
 			}
-			if p.absolute || strings.HasPrefix(command, "G53 ") {
+			if machineCoords {
 				pos[axis] = value
+			} else if p.absolute {
+				pos[axis] = offset[axis] + value
+				if axis == 2 {
+					pos[axis] += tlo
+				}
 			} else {
 				pos[axis] += value
 			}

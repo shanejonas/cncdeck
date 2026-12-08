@@ -23,12 +23,14 @@
       <a href="#configuration" data-page="configuration"><span aria-hidden="true">≡</span>Configuration</a>
       <a href="#program" data-page="program"><span aria-hidden="true">⌁</span>Program inspection</a>
       <a href="#firmware" data-page="firmware"><span aria-hidden="true">↓</span>Firmware</a>
+      <a href="#agent" data-page="agent"><span aria-hidden="true">✦</span>Agent &amp; approvals <span id="approval-badge" class="nav-badge" hidden>0</span></a>
+      <a href="#setup-sheets" data-page="setup-sheets"><span aria-hidden="true">❖</span>Setup sheets</a>
     </nav>
     <div class="sidebar-bottom"><span id="connection-dot" class="dot"></span><div><strong id="connection-label">Connecting</strong><small id="connection-target">Waiting for the daemon</small></div></div>
     <button id="lock" class="quiet" hidden>Forget API token</button>
   </aside>
   <main id="main" tabindex="-1">
-    <header class="topbar"><div><div class="eyebrow">CARVERA AIR / <span id="access-label">CONNECTING</span></div><h1 id="page-title">Machine</h1><p id="page-description">A live view of your machine and setup.</p></div><div class="top-actions"><span id="state-badge" class="badge">Unknown</span><button id="refresh" class="secondary">Refresh</button></div></header>
+    <header class="topbar"><div><div class="eyebrow">CARVERA AIR / <span id="access-label">CONNECTING</span></div><h1 id="page-title">Machine</h1><p id="page-description">A live view of your machine and setup.</p></div><div class="top-actions"><a id="autonomy-pill" class="badge neutral autonomy-pill" href="#agent" hidden></a><span id="state-badge" class="badge">Unknown</span><button id="refresh" class="secondary">Refresh</button></div></header>
     <div id="error" role="alert" class="notice error" hidden></div>
     <div id="notice" role="status" class="notice" hidden></div>
     <section id="login" class="panel login" hidden><div class="eyebrow">CONNECT TO YOUR DAEMON</div><h2>API token required</h2><p>Enter the token configured on this CNCdeck daemon. It stays in memory until you close or reload this page.</p><form id="login-form"><label for="token">API token</label><input id="token" type="password" autocomplete="off" required><button type="submit">Connect</button></form></section>

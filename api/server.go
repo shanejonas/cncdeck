@@ -18,9 +18,10 @@ import (
 )
 
 type Server struct {
-	Machine    *carvera.Controller
-	Token      string
-	DisableWeb bool
+	Machine           *carvera.Controller
+	Token             string
+	DisableWeb        bool
+	CameraSnapshotURL string
 	// AllowedHosts is set by the daemon for loopback listeners to reject DNS
 	// rebinding. Network listeners may use their network name.
 	AllowedHosts []string
@@ -34,6 +35,7 @@ func (s Server) Handler() http.Handler {
 	s.setupRoutes(mux)
 	s.workspaceRoutes(mux)
 	s.machiningRoutes(mux)
+	s.agenticRoutes(mux)
 	mux.HandleFunc("GET /firmware/updates", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Machine.CheckFirmware(r.Context(), firmware.Source(r.URL.Query().Get("source")))
 		respond(w, v, e)
@@ -235,11 +237,16 @@ func respond(w http.ResponseWriter, v any, err error) {
 		switch {
 		case errors.Is(err, carvera.ErrForbidden):
 			code = http.StatusForbidden
-		case errors.Is(err, carvera.ErrBusy):
+		case errors.Is(err, carvera.ErrBusy),
+			errors.Is(err, carvera.ErrHalted),
+			errors.Is(err, carvera.ErrProposalExpired),
+			errors.Is(err, carvera.ErrProposalDecided):
 			code = http.StatusConflict
-		case errors.Is(err, carvera.ErrHalted):
-			code = http.StatusConflict
-		case errors.Is(err, sql.ErrNoRows):
+		case errors.Is(err, sql.ErrNoRows),
+			errors.Is(err, carvera.ErrToolNotFound),
+			errors.Is(err, carvera.ErrProposalNotFound),
+			errors.Is(err, carvera.ErrSetupSheetNotFound),
+			errors.Is(err, carvera.ErrSetupOperationNotFound):
 			code = http.StatusNotFound
 		case errors.Is(err, carvera.ErrDisconnected):
 			code = http.StatusServiceUnavailable

@@ -24,6 +24,7 @@ type Readiness struct {
 	MotionAllowed   bool                       `json:"motion_allowed"`
 	Blockers        []string                   `json:"blockers"`
 	Notes           []string                   `json:"notes"`
+	Diagnostics     []DiagnosticItem           `json:"diagnostics,omitempty"`
 }
 
 func communityProfile(version string) bool {
@@ -61,7 +62,7 @@ func (c *Controller) Readiness(ctx context.Context) (Readiness, error) {
 }
 
 func (c *Controller) readiness(ctx context.Context) (Readiness, error) {
-	r := Readiness{Status: c.Status(), Blockers: []string{}, Notes: []string{}}
+	r := Readiness{Status: c.Status(), Blockers: []string{}, Notes: []string{}, Diagnostics: []DiagnosticItem{}}
 	g := r.Status.Generation
 	id, err := c.Identity(ctx)
 	r.Identity = id
@@ -72,13 +73,17 @@ func (c *Controller) readiness(ctx context.Context) (Readiness, error) {
 	r.IdentityChanged = c.identityChanged
 	c.mu.Unlock()
 	if r.IdentityChanged {
-		r.Blockers = append(r.Blockers, "machine identity or firmware changed; restart and inspect again")
+		msg := "machine identity or firmware changed; restart and inspect again"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerIdentityChanged(msg))
 	}
 	if communityProfile(id["version"]) && strings.HasPrefix(id["model"], "CA1,") {
 		r.Profile = "community-2.2.0c"
 		r.HomedAxes, err = c.homing(ctx)
 		if err != nil {
-			r.Notes = append(r.Notes, "homing query: "+err.Error())
+			msg := "homing query: " + err.Error()
+			r.Notes = append(r.Notes, msg)
+			r.Diagnostics = append(r.Diagnostics, NewWarning(DiagNotHomed, msg, ""))
 		} else {
 			all := true
 			known := true
@@ -100,10 +105,14 @@ func (c *Controller) readiness(ctx context.Context) (Readiness, error) {
 			}
 		}
 		if e != nil {
-			r.Notes = append(r.Notes, "diagnostic query: "+e.Error())
+			msg := "diagnostic query: " + e.Error()
+			r.Notes = append(r.Notes, msg)
+			r.Diagnostics = append(r.Diagnostics, NewWarning(DiagUnsupportedFirmware, msg, "Verify controller diagnostics response and connection."))
 		}
 	} else {
-		r.Notes = append(r.Notes, "typed inspection has not been verified for this model and firmware")
+		msg := "typed inspection has not been verified for this model and firmware"
+		r.Notes = append(r.Notes, msg)
+		r.Diagnostics = append(r.Diagnostics, NewWarning(DiagUnsupportedFirmware, msg, ""))
 	}
 	r.Status, err = c.Refresh(ctx)
 	if err != nil {
@@ -131,39 +140,82 @@ func (c *Controller) readiness(ctx context.Context) (Readiness, error) {
 		r.Notes = append(r.Notes, "cover input polarity is unverified; lid position is unknown")
 	}
 	if r.Profile == "" {
-		r.Blockers = append(r.Blockers, "unsupported firmware or model")
+		msg := "unsupported firmware or model"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerUnsupportedFirmware(msg))
 	}
 	if !r.Status.Connected || r.Status.Stale {
-		r.Blockers = append(r.Blockers, "fresh connection status required")
+		msg := "fresh connection status required"
+		r.Blockers = append(r.Blockers, msg)
+		if !r.Status.Connected {
+			r.Diagnostics = append(r.Diagnostics, BlockerDisconnected(msg))
+		} else {
+			r.Diagnostics = append(r.Diagnostics, BlockerStaleStatus(msg))
+		}
 	}
 	if r.Status.Report == nil || r.Status.Report.State != "Idle" {
-		r.Blockers = append(r.Blockers, "machine must be Idle")
+		msg := "machine must be Idle"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerNotIdle(msg))
 	}
 	if r.Homed == nil || !*r.Homed {
-		r.Blockers = append(r.Blockers, "XYZ homing is unconfirmed")
+		msg := "XYZ homing is unconfirmed"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerNotHomed(msg))
 	}
 	if r.SpindleRPM == nil || *r.SpindleRPM != 0 {
-		r.Blockers = append(r.Blockers, "zero spindle speed is unconfirmed")
+		msg := "zero spindle speed is unconfirmed"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerSpindleActive(msg))
 	}
 	if r.Diagnostic == nil || r.Diagnostic.SpindleOn == nil || *r.Diagnostic.SpindleOn || r.Diagnostic.LaserOn == nil || *r.Diagnostic.LaserOn {
-		r.Blockers = append(r.Blockers, "spindle and laser must be confirmed off")
+		msg := "spindle and laser must be confirmed off"
+		r.Blockers = append(r.Blockers, msg)
+		if r.Diagnostic != nil && r.Diagnostic.LaserOn != nil && *r.Diagnostic.LaserOn {
+			r.Diagnostics = append(r.Diagnostics, BlockerLaserActive("laser output is active"))
+		}
+		if r.Diagnostic == nil || r.Diagnostic.SpindleOn == nil || *r.Diagnostic.SpindleOn || r.Diagnostic.LaserOn == nil {
+			r.Diagnostics = append(r.Diagnostics, BlockerSpindleActive(msg))
+		}
 	}
 	if r.Diagnostic == nil || r.Diagnostic.EmergencyStop == nil || *r.Diagnostic.EmergencyStop {
-		r.Blockers = append(r.Blockers, "emergency-stop input must be clear")
+		msg := "emergency-stop input must be clear"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerEstopActive(msg))
+	}
+	if r.Diagnostic != nil && r.Diagnostic.ProbeTriggered != nil && *r.Diagnostic.ProbeTriggered {
+		r.Diagnostics = append(r.Diagnostics, NewWarning(DiagProbeTriggered, "probe input is triggered", ""))
+	}
+	if r.Diagnostic != nil && r.Diagnostic.CalibrationTriggered != nil && *r.Diagnostic.CalibrationTriggered {
+		r.Diagnostics = append(r.Diagnostics, NewWarning(DiagSetterTriggered, "tool-setter input is triggered", ""))
 	}
 	if r.LidClosed == nil || !*r.LidClosed {
-		r.Blockers = append(r.Blockers, "closed lid is unconfirmed")
+		msg := "closed lid is unconfirmed"
+		r.Blockers = append(r.Blockers, msg)
+		if r.LidClosed == nil {
+			r.Diagnostics = append(r.Diagnostics, BlockerLidUnverified(msg))
+		} else {
+			r.Diagnostics = append(r.Diagnostics, BlockerLidOpen(msg))
+		}
 	}
 	c.mu.Lock()
 	r.Armed = c.armedGeneration == g && c.armedEpoch == c.haltEpoch.Load() && time.Now().Before(c.armedUntil)
 	c.mu.Unlock()
-	if !r.Armed {
-		r.Blockers = append(r.Blockers, "motion session is not armed")
+	if c.cfg.Capability == Simulation && !r.Armed {
+		msg := "motion session is not armed"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerNotArmed(msg))
 	}
-	if c.cfg.Capability == JawIndication {
-		r.Blockers = append(r.Blockers, "only the reviewed fixed-jaw sweep is available in Workspace → Indicate")
-	} else if c.cfg.Capability != Simulation {
-		r.Blockers = append(r.Blockers, "physical motion is disabled in this executable")
+	switch c.cfg.Capability {
+	case Simulation, Machining:
+	case JawIndication:
+		msg := "only the reviewed fixed-jaw sweep is available in Workspace → Indicate"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerCapabilityRestricted(msg))
+	default:
+		msg := "physical motion is disabled in this executable"
+		r.Blockers = append(r.Blockers, msg)
+		r.Diagnostics = append(r.Diagnostics, BlockerCapabilityRestricted(msg))
 	}
 	r.MotionAllowed = len(r.Blockers) == 0
 	return r, nil

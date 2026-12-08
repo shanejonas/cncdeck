@@ -11,6 +11,7 @@ import (
 	"net"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ type Faults struct {
 	DropNextBarrierReply       bool // Lose the connection after motion finishes, before acknowledging M400.
 	JawFixture                 *JawFixture
 	StockFixture               *StockFixture
+	ProbeTargets               *ProbeTargets
 	TargetTool                 *int
 	JawStart                   *[3]float64 // Staged first station for fixed-jaw indication tests.
 	CalibrationInput           bool
@@ -68,28 +70,32 @@ type Faults struct {
 	SilentStatus               bool
 }
 type Server struct {
-	protocol       string
-	homed          bool
-	position       [3]float64
-	workOffset     [3]float64
-	spindleRPM     float64
-	extOn          bool
-	resumeRPM      float64
-	resumePosition [3]float64
-	mu             sync.Mutex
-	listener       net.Listener
-	clients        map[net.Conn]bool
-	files          map[string][]byte
-	firmwareImages map[string][2]string
-	dirs           map[string]bool
-	state          string
-	progress       int
-	playing        bool
-	jobEpoch       uint64
-	faults         Faults
-	commands       []string
-	wg             sync.WaitGroup
-	closed         chan struct{}
+	protocol        string
+	homed           bool
+	position        [3]float64
+	wcsOffsets      [6][3]float64
+	activeWCS       int
+	feedOverride    int
+	spindleOverride int
+	spindleRPM      float64
+	extOn           bool
+	resumeRPM       float64
+	resumePosition  [3]float64
+	mu              sync.Mutex
+	listener        net.Listener
+	clients         map[net.Conn]bool
+	files           map[string][]byte
+	firmwareImages  map[string][2]string
+	dirs            map[string]bool
+	state           string
+	progress        int
+	playing         bool
+	measuringTool   bool
+	jobEpoch        uint64
+	faults          Faults
+	commands        []string
+	wg              sync.WaitGroup
+	closed          chan struct{}
 }
 
 func Start(f Faults) (*Server, error) { return StartProtocol("framed", f) }
@@ -101,7 +107,7 @@ func StartProtocol(wireProtocol string, f Faults) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{protocol: wireProtocol, homed: !f.Unhomed, position: [3]float64{0, 0, 10}, spindleRPM: f.SpindleRPM, listener: l, clients: map[net.Conn]bool{}, files: map[string][]byte{}, firmwareImages: map[string][2]string{}, dirs: map[string]bool{"/sd": true}, state: "Idle", faults: f, closed: make(chan struct{})}
+	s := &Server{protocol: wireProtocol, homed: !f.Unhomed, position: [3]float64{0, 0, 10}, feedOverride: 100, spindleOverride: 100, spindleRPM: f.SpindleRPM, listener: l, clients: map[net.Conn]bool{}, files: map[string][]byte{}, firmwareImages: map[string][2]string{}, dirs: map[string]bool{"/sd": true}, state: "Idle", faults: f, closed: make(chan struct{})}
 	if f.JawStart != nil {
 		s.position = *f.JawStart
 	}
@@ -237,12 +243,21 @@ func (p *peer) send(typ byte, data []byte) error {
 	return nil
 }
 func (p *peer) text(s string) { _ = p.send(protocol.Text, []byte(s)) }
+func wcsName(idx int) string {
+	if idx < 0 || idx >= 6 {
+		return "G54"
+	}
+	return fmt.Sprintf("G%d", 54+idx)
+}
+
 func (p *peer) status() {
 	if p.s.fault().SilentStatus {
 		return
 	}
 	p.s.mu.Lock()
-	state, pc, pos, rpm, offset := p.s.state, p.s.progress, p.s.position, p.s.spindleRPM, p.s.workOffset
+	state, pc, pos, rpm := p.s.state, p.s.progress, p.s.position, p.s.spindleRPM
+	offset := p.s.wcsOffsets[p.s.activeWCS]
+	feedOv, spindleOv := p.s.feedOverride, p.s.spindleOverride
 	p.s.mu.Unlock()
 	f := p.s.fault()
 	tool, tlo := 1, 0.0
@@ -256,7 +271,7 @@ func (p *peer) status() {
 	if f.ToolOffset != nil {
 		tlo = *f.ToolOffset
 	}
-	_ = p.send(protocol.Status, []byte(fmt.Sprintf("<%s|MPos:%.4f,%.4f,%.4f,0,0|WPos:%.4f,%.4f,%.4f,0,0|F:0,100,100|S:%.1f,10000,100|T:%d,%.4f,%d|P:%d,%d,1,1,%d|R:0.0000|C:2,1,0,1>\n", state, pos[0], pos[1], pos[2], pos[0]-offset[0], pos[1]-offset[1], pos[2]-offset[2]-tlo, rpm, tool, tlo, target, pc*20, pc, pc*20)))
+	_ = p.send(protocol.Status, []byte(fmt.Sprintf("<%s|MPos:%.4f,%.4f,%.4f,0,0|WPos:%.4f,%.4f,%.4f,0,0|F:0,100,%d|S:%.1f,10000,%d|T:%d,%.4f,%d|P:%d,%d,1,1,%d|R:0.0000|C:2,1,0,1>\n", state, pos[0], pos[1], pos[2], pos[0]-offset[0], pos[1]-offset[1], pos[2]-offset[2]-tlo, feedOv, rpm, spindleOv, tool, tlo, target, pc*20, pc, pc*20)))
 }
 func (s *Server) serve(c net.Conn) {
 	defer s.wg.Done()
@@ -318,6 +333,7 @@ func (p *peer) handle(f protocol.Frame) {
 			p.s.homed = false
 			p.s.spindleRPM = 0
 			p.s.playing = false
+			p.s.measuringTool = false
 			p.s.jobEpoch++
 			p.s.mu.Unlock()
 			p.upload = ""
@@ -405,7 +421,23 @@ func (p *peer) handle(f protocol.Frame) {
 	case cmd == "diagnose":
 		p.diagnostic()
 	case cmd == "$G":
-		p.text("[G0 G54 G17 G21 G90 G94 M0 M5 M9 T1 F100 S10000]\nok\n")
+		p.s.mu.Lock()
+		wcs := wcsName(p.s.activeWCS)
+		rpm := p.s.spindleRPM
+		tool := 1
+		if p.s.faults.ToolNumber != nil {
+			tool = *p.s.faults.ToolNumber
+		}
+		p.s.mu.Unlock()
+		dist := "G90"
+		if !p.absolute {
+			dist = "G91"
+		}
+		spindleMode := "M5"
+		if rpm > 0 {
+			spindleMode = "M3"
+		}
+		p.text(fmt.Sprintf("[G0 %s G17 G21 %s G94 M0 %s M9 T%d F100 S10000]\nok\n", wcs, dist, spindleMode, tool))
 	case cmd == "$#":
 		f := p.s.fault()
 		tlo := 0.0
@@ -416,9 +448,14 @@ func (p *peer) handle(f protocol.Frame) {
 			tlo = *f.ReportedTLO
 		}
 		p.s.mu.Lock()
-		o := p.s.workOffset
+		offsets := p.s.wcsOffsets
 		p.s.mu.Unlock()
-		p.text(fmt.Sprintf("[G54:%.4f,%.4f,%.4f,0,0,0]\n[G92:0,0,0,0,0]\n[TL0:%.4f]\n[PRB:0,0,0:0]\nok\n", o[0], o[1], o[2], tlo))
+		var b strings.Builder
+		for i := 0; i < 6; i++ {
+			fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,0]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2])
+		}
+		fmt.Fprintf(&b, "[G92:0,0,0,0,0]\n[TL0:%.4f]\n[PRB:0,0,0:0]\nok\n", tlo)
+		p.text(b.String())
 	case cmd == "M493.4":
 		current, reference := -20.0, -10.0
 		f := p.s.fault()
@@ -427,16 +464,18 @@ func (p *peer) handle(f protocol.Frame) {
 			current = reference + *f.ToolOffset
 		}
 		p.text(fmt.Sprintf("current tool offset [%.4f] , reference tool offset [%.4f]\nno one-off tool setter position offsets configured\nTool setter position (MCS): X[-10.000] Y[-20.000] Z[-100.000]\nok\n", current, reference))
-	case strings.HasPrefix(cmd, "G10 L2 P1 "):
-		var o [3]float64
-		if _, err := fmt.Sscanf(cmd, "G10 L2 P1 X%f Y%f Z%f R0", &o[0], &o[1], &o[2]); err != nil {
-			p.text("error: invalid G54\n")
-			break
-		}
+	case cmd == "G54" || cmd == "G55" || cmd == "G56" || cmd == "G57" || cmd == "G58" || cmd == "G59":
+		idx := int(cmd[2] - '4')
 		p.s.mu.Lock()
-		p.s.workOffset = o
+		p.s.activeWCS = idx
 		p.s.mu.Unlock()
 		p.text("ok\n")
+	case strings.HasPrefix(cmd, "G10 "):
+		p.handleG10(cmd)
+	case strings.HasPrefix(cmd, "M220 ") || strings.HasPrefix(cmd, "M223 "):
+		p.handleOverride(cmd)
+	case cmd == "M5" || cmd == "M3" || cmd == "M4" || strings.HasPrefix(cmd, "M3 ") || strings.HasPrefix(cmd, "M4 "):
+		p.handleSpindle(cmd)
 	case strings.HasPrefix(cmd, "M6 T"):
 		var tool int
 		if _, err := fmt.Sscanf(cmd, "M6 T%d", &tool); err != nil {
@@ -456,7 +495,7 @@ func (p *peer) handle(f protocol.Frame) {
 		h := p.s.homed
 		p.s.mu.Unlock()
 		p.text(fmt.Sprintf("X:%d Y:%d Z:%d \nok\n", boolInt(h), boolInt(h), boolInt(h)))
-	case cmd == "$H" || strings.HasPrefix(cmd, "G53 G1 ") || strings.HasPrefix(cmd, "G1 ") || strings.HasPrefix(cmd, "G0 "):
+	case cmd == "$H" || strings.HasPrefix(cmd, "G53 G1 ") || strings.HasPrefix(cmd, "G53 G0 ") || strings.HasPrefix(cmd, "G1 ") || strings.HasPrefix(cmd, "G0 "):
 		p.move(cmd)
 	case cmd == "$X":
 		p.s.mu.Lock()
@@ -589,6 +628,7 @@ func (p *peer) handle(f protocol.Frame) {
 	case cmd == "abort":
 		p.s.mu.Lock()
 		p.s.playing = false
+		p.s.measuringTool = false
 		p.s.state = "Idle"
 		p.s.jobEpoch++
 		p.s.mu.Unlock()
@@ -689,16 +729,334 @@ func (p *peer) sendFile(f protocol.Frame) {
 		p.text("Info: download success\r\n")
 	}
 }
+func (p *peer) handleG10(cmd string) {
+	fields := strings.Fields(cmd)
+	lCode := -1
+	pCode := -1
+	var axisSet [3]bool
+	var axisVal [3]float64
+	for _, field := range fields[1:] {
+		if len(field) < 2 {
+			p.text("error: invalid G10\n")
+			return
+		}
+		code := field[0]
+		val, err := strconv.ParseFloat(field[1:], 64)
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+			p.text("error: invalid G10\n")
+			return
+		}
+		switch code {
+		case 'L':
+			lCode = int(val)
+		case 'P':
+			pCode = int(val)
+		case 'X':
+			axisSet[0], axisVal[0] = true, val
+		case 'Y':
+			axisSet[1], axisVal[1] = true, val
+		case 'Z':
+			axisSet[2], axisVal[2] = true, val
+		case 'R':
+			if val != 0 {
+				p.text("error: unsupported WCS rotation\n")
+				return
+			}
+		default:
+			p.text("error: invalid G10\n")
+			return
+		}
+	}
+	if (lCode != 2 && lCode != 20) || pCode < 0 || pCode > 6 || (!axisSet[0] && !axisSet[1] && !axisSet[2]) {
+		p.text("error: invalid G10\n")
+		return
+	}
+	p.s.mu.Lock()
+	idx := p.s.activeWCS
+	if pCode >= 1 {
+		idx = pCode - 1
+	}
+	tlo := 0.0
+	if p.s.faults.ToolOffset != nil {
+		tlo = *p.s.faults.ToolOffset
+	}
+	for i := 0; i < 3; i++ {
+		if !axisSet[i] {
+			continue
+		}
+		if lCode == 2 {
+			p.s.wcsOffsets[idx][i] = axisVal[i]
+		} else {
+			if i == 2 {
+				p.s.wcsOffsets[idx][i] = p.s.position[i] - tlo - axisVal[i]
+			} else {
+				p.s.wcsOffsets[idx][i] = p.s.position[i] - axisVal[i]
+			}
+		}
+	}
+	p.s.mu.Unlock()
+	p.text("ok\n")
+}
+
+func (p *peer) handleOverride(cmd string) {
+	fields := strings.Fields(cmd)
+	if len(fields) != 2 || len(fields[1]) < 2 || fields[1][0] != 'S' {
+		p.text("error: invalid override\n")
+		return
+	}
+	val, err := strconv.ParseFloat(fields[1][1:], 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) {
+		p.text("error: invalid override\n")
+		return
+	}
+	pct := int(math.Round(val))
+	switch fields[0] {
+	case "M220":
+		if pct < 10 || pct > 200 {
+			p.text("error: feed override out of range\n")
+			return
+		}
+		p.s.mu.Lock()
+		p.s.feedOverride = pct
+		p.s.mu.Unlock()
+	case "M223":
+		if pct < 50 || pct > 150 {
+			p.text("error: spindle override out of range\n")
+			return
+		}
+		p.s.mu.Lock()
+		p.s.spindleOverride = pct
+		p.s.mu.Unlock()
+	default:
+		p.text("error: invalid override\n")
+		return
+	}
+	p.text("ok\n")
+}
+
+func (p *peer) handleSpindle(cmd string) {
+	fields := strings.Fields(cmd)
+	switch fields[0] {
+	case "M5":
+		p.s.mu.Lock()
+		p.s.spindleRPM = 0
+		p.s.mu.Unlock()
+		p.text("ok\n")
+	case "M3", "M4":
+		rpm := 10000.0
+		for _, field := range fields[1:] {
+			if len(field) >= 2 && field[0] == 'S' {
+				v, err := strconv.ParseFloat(field[1:], 64)
+				if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+					p.text("error: invalid spindle speed\n")
+					return
+				}
+				rpm = v
+			}
+		}
+		p.s.mu.Lock()
+		p.s.spindleRPM = rpm
+		p.s.mu.Unlock()
+		p.text("ok\n")
+	}
+}
+
+type plannedToolChange struct {
+	waypointIdx int
+	progress    int
+	tool        int
+	triggered   bool
+}
+
+type playbackPlan struct {
+	waypoints   [][3]float64
+	toolChanges []plannedToolChange
+}
+
+func parsePlaybackPlan(data []byte, start [3]float64, offsets [6][3]float64, activeWCS int, tlo float64) playbackPlan {
+	plan := playbackPlan{waypoints: [][3]float64{start}}
+	cur := start
+	motion := ""
+	absolute := true
+	scale := 1.0
+	wcs := activeWCS
+	pendingTool := -1
+	hasMoved := false
+
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		var clean strings.Builder
+		depth := 0
+		for _, r := range rawLine {
+			if r == ';' && depth == 0 {
+				break
+			}
+			if r == '(' {
+				depth++
+				continue
+			}
+			if r == ')' {
+				if depth > 0 {
+					depth--
+				}
+				continue
+			}
+			if depth == 0 {
+				clean.WriteRune(r)
+			}
+		}
+		line := strings.ToUpper(strings.TrimSpace(clean.String()))
+		if line == "" || line == "%" {
+			continue
+		}
+		machineBlock := false
+		hasM6 := false
+		hasAxis := false
+		var vals [3]float64
+		var setAxis [3]bool
+		for i := 0; i < len(line); {
+			if line[i] == ' ' || line[i] == '\t' || line[i] == '\r' {
+				i++
+				continue
+			}
+			letter := line[i]
+			if letter < 'A' || letter > 'Z' {
+				break
+			}
+			i++
+			startIdx := i
+			if i < len(line) && (line[i] == '+' || line[i] == '-') {
+				i++
+			}
+			for i < len(line) && ((line[i] >= '0' && line[i] <= '9') || line[i] == '.') {
+				i++
+			}
+			v, err := strconv.ParseFloat(line[startIdx:i], 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				continue
+			}
+			switch letter {
+			case 'G':
+				g := int(math.Round(v))
+				switch g {
+				case 0:
+					motion = "G0"
+				case 1:
+					motion = "G1"
+				case 20:
+					scale = 25.4
+				case 21:
+					scale = 1.0
+				case 53:
+					machineBlock = true
+				case 54, 55, 56, 57, 58, 59:
+					wcs = g - 54
+				case 90:
+					absolute = true
+				case 91:
+					absolute = false
+				}
+			case 'M':
+				if int(math.Round(v)) == 6 {
+					hasM6 = true
+				}
+			case 'T':
+				if v >= 0 {
+					pendingTool = int(math.Round(v))
+				}
+			case 'X':
+				setAxis[0], vals[0], hasAxis = true, v*scale, true
+			case 'Y':
+				setAxis[1], vals[1], hasAxis = true, v*scale, true
+			case 'Z':
+				setAxis[2], vals[2], hasAxis = true, v*scale, true
+			}
+		}
+		if hasM6 && !hasAxis && pendingTool >= 0 && hasMoved {
+			plan.toolChanges = append(plan.toolChanges, plannedToolChange{
+				waypointIdx: len(plan.waypoints) - 1,
+				tool:        pendingTool,
+			})
+			continue
+		}
+		if hasAxis && (motion == "G0" || motion == "G1") {
+			next := cur
+			off := offsets[wcs]
+			for axis := 0; axis < 3; axis++ {
+				if !setAxis[axis] {
+					continue
+				}
+				if machineBlock {
+					next[axis] = vals[axis]
+				} else if absolute {
+					next[axis] = off[axis] + vals[axis]
+					if axis == 2 {
+						next[axis] += tlo
+					}
+				} else {
+					next[axis] += vals[axis]
+				}
+			}
+			cur = next
+			plan.waypoints = append(plan.waypoints, next)
+			hasMoved = true
+		}
+	}
+	segments := len(plan.waypoints) - 1
+	for i := range plan.toolChanges {
+		pc := 50
+		if segments > 0 {
+			pc = int(math.Round(float64(plan.toolChanges[i].waypointIdx) / float64(segments) * 100))
+		}
+		if pc < 5 {
+			pc = 5
+		}
+		if pc > 95 {
+			pc = 95
+		}
+		plan.toolChanges[i].progress = pc
+	}
+	return plan
+}
+
+func interpolateWaypoints(waypoints [][3]float64, progress int) [3]float64 {
+	if len(waypoints) == 1 || progress <= 0 {
+		return waypoints[0]
+	}
+	if progress >= 100 {
+		return waypoints[len(waypoints)-1]
+	}
+	u := float64(progress) / 100.0 * float64(len(waypoints)-1)
+	idx := int(u)
+	if idx >= len(waypoints)-1 {
+		return waypoints[len(waypoints)-1]
+	}
+	frac := u - float64(idx)
+	a, b := waypoints[idx], waypoints[idx+1]
+	return [3]float64{
+		a[0] + (b[0]-a[0])*frac,
+		a[1] + (b[1]-a[1])*frac,
+		a[2] + (b[2]-a[2])*frac,
+	}
+}
+
 func (p *peer) play(name string) {
 	f := p.s.fault()
 	p.s.mu.Lock()
-	_, ok := p.s.files[name]
+	data, ok := p.s.files[name]
 	busy := p.s.playing || !p.s.homed
+	startPos := p.s.position
+	offsets := p.s.wcsOffsets
+	activeWCS := p.s.activeWCS
+	tlo := 0.0
+	if p.s.faults.ToolOffset != nil {
+		tlo = *p.s.faults.ToolOffset
+	}
 	p.s.mu.Unlock()
 	if f.RefuseStart || !ok || busy {
 		p.text("error: start refused\n")
 		return
 	}
+	plan := parsePlaybackPlan(data, startPos, offsets, activeWCS, tlo)
 	p.text("Playing " + name + "\r\n")
 	p.s.mu.Lock()
 	p.s.playing = true
@@ -740,15 +1098,39 @@ func (p *peer) play(name string) {
 				p.s.mu.Unlock()
 				return
 			}
+			if p.s.measuringTool {
+				p.s.mu.Unlock()
+				continue
+			}
 			if f.ManualToolChange && !toolWaited && p.s.progress >= 25 {
 				p.s.state = "Tool"
 				toolWaited = true
 			}
 			if p.s.state == "Run" {
-				p.s.progress += 5
+				for i := range plan.toolChanges {
+					if !plan.toolChanges[i].triggered && p.s.progress >= plan.toolChanges[i].progress {
+						plan.toolChanges[i].triggered = true
+						target := plan.toolChanges[i].tool
+						p.s.faults.TargetTool = &target
+						p.s.state = "Tool"
+						break
+					}
+				}
 			}
-			done := p.s.progress >= 100
+			if p.s.state == "Run" {
+				p.s.progress += 5
+				if p.s.progress > 100 {
+					p.s.progress = 100
+				}
+				if len(plan.waypoints) >= 2 {
+					p.s.position = interpolateWaypoints(plan.waypoints, p.s.progress)
+				}
+			}
+			done := p.s.progress >= 100 && p.s.state == "Run"
 			if done {
+				if len(plan.waypoints) >= 2 {
+					p.s.position = plan.waypoints[len(plan.waypoints)-1]
+				}
 				p.s.state = "Idle"
 				p.s.playing = false
 			}
@@ -793,6 +1175,10 @@ func (p *peer) probe(cmd string) {
 		case "no-contact":
 			p.text("[PRB:0,0,5:0]\n")
 		default:
+			if f.ProbeTargets != nil {
+				p.targetProbe(cmd, *f.ProbeTargets)
+				break
+			}
 			if f.StockFixture != nil {
 				p.stockProbe(cmd, *f.StockFixture)
 				break
