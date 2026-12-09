@@ -532,7 +532,7 @@ func (p *inspector) block(line int, ws []word) {
 			case "M5":
 				p.action(line, m, nil)
 				p.spindleStopped = true
-			case "M7", "M8", "M9", "M0", "M1", "M802", "M852":
+			case "M7", "M8", "M9", "M0", "M1", "M802", "M821", "M822", "M831", "M832", "M841", "M842", "M852":
 				p.action(line, m, nil)
 			case "M801", "M851":
 				if auxCode != "" {

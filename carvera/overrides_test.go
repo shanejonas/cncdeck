@@ -207,3 +207,54 @@ func TestMDIExecutionValidationAndAudit(t *testing.T) {
 		t.Fatal("expected MDI to fail when E-stop is active")
 	}
 }
+
+func TestMDIRunStateSpindleAndAuxiliaryMCodes(t *testing.T) {
+	ctx := context.Background()
+	// Match real Carvera 2.2.0c behavior where M3 transitions reported state to "Run" with feed 0.
+	c, sim := openMachiningController(t, simulator.Faults{SpindleRunState: true})
+	setupProfile(t, c)
+	sim.SetPosition([3]float64{-10, -10, -5})
+
+	// Carvera Air wired 3D probe power rail (M831/M832) works via MDI.
+	for _, cmd := range []string{"M831", "M832"} {
+		rec, err := c.RunMDI(ctx, MDIRequest{Command: cmd, Confirmed: true})
+		if err != nil || rec.State != "completed" {
+			t.Fatalf("expected MDI %s to succeed, got %+v err=%v", cmd, rec, err)
+		}
+	}
+
+	// Start spindle -> simulator enters State "Run" with Feed 0.
+	rec, err := c.RunMDI(ctx, MDIRequest{Command: "M3 S3000", Confirmed: true, AllowSpindle: true})
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("M3 S3000 failed: %+v err=%v", rec, err)
+	}
+	st, err := c.Refresh(ctx)
+	if err != nil || st.Report.State != "Run" || st.Report.Spindle[0] != 3000 {
+		t.Fatalf("expected Run at 3000 RPM, got state=%q spindle=%v err=%v", st.Report.State, st.Report.Spindle, err)
+	}
+
+	// Changing spindle speed while stationary in Run state succeeds.
+	rec, err = c.RunMDI(ctx, MDIRequest{Command: "M3 S12000", Confirmed: true, AllowSpindle: true})
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("M3 S12000 while Run/stationary failed: %+v err=%v", rec, err)
+	}
+	st, err = c.Refresh(ctx)
+	if err != nil || st.Report.State != "Run" || st.Report.Spindle[0] != 12000 {
+		t.Fatalf("expected Run at 12000 RPM, got state=%q spindle=%v err=%v", st.Report.State, st.Report.Spindle, err)
+	}
+
+	// Motion MDI remains rejected while state is Run.
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "G53 G1 X-20 F300", Confirmed: true}); err == nil {
+		t.Fatal("expected motion MDI to be rejected while state is Run")
+	}
+
+	// M5 cleanly stops spindle from Run state back to Idle and 0 RPM.
+	rec, err = c.RunMDI(ctx, MDIRequest{Command: "M5", Confirmed: true})
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("M5 while Run/stationary failed: %+v err=%v", rec, err)
+	}
+	st, err = c.Refresh(ctx)
+	if err != nil || st.Report.State != "Idle" || st.Report.Spindle[0] != 0 {
+		t.Fatalf("expected Idle at 0 RPM after M5, got state=%q spindle=%v err=%v", st.Report.State, st.Report.Spindle, err)
+	}
+}

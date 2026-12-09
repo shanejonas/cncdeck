@@ -407,6 +407,35 @@ func TestMultiToolWithEXTAndVacuumMCodes(t *testing.T) {
 	}
 }
 
+func TestInspectCarveraPeripheralMCodes(t *testing.T) {
+	prog := strings.Join([]string{
+		"G21 G90 G54",
+		"M821",
+		"M822",
+		"M831",
+		"M832",
+		"M841",
+		"M842",
+		"M30",
+	}, "\n")
+	r, err := Inspect([]byte(prog), setup())
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if !r.GeometryComplete || len(r.Issues) != 0 {
+		t.Fatalf("expected clean inspection for M821-M842, got complete=%v issues=%+v", r.GeometryComplete, r.Issues)
+	}
+	want := []string{"M821", "M822", "M831", "M832", "M841", "M842", "M30"}
+	if len(r.Actions) != len(want) {
+		t.Fatalf("actions = %+v, want %v", r.Actions, want)
+	}
+	for i, code := range want {
+		if r.Actions[i].Code != code {
+			t.Fatalf("action[%d] = %q, want %q", i, r.Actions[i].Code, code)
+		}
+	}
+}
+
 func TestInspectG18G19ArcsAndHelices(t *testing.T) {
 	// G18 (ZX plane, right-handed u=Z, v=X, helical w=Y):
 	// From (X=10, Y=5, Z=0) to (X=-10, Y=5, Z=0) with center (X=0, Z=0):

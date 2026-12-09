@@ -66,6 +66,13 @@ This runbook defines the step-by-step online commissioning sequence for CNCdeck 
 
 **Pass Criteria**: Axis directions, soft limits, halt stop distance, live RPM/temp telemetry, overrides, and MCP approval gate all behave as expected.
 
+> **Observed on `CA1` (`2.2.0c`, Gates H0–H2 Passed)**:
+> - `config.txt` sets `soft_endstop.* = -302 / -212 / -121`, `stop_on_cover_open = false`, and `ca1_ext_control_as_vacuum = true`.
+> - Physical E-stop immediately cuts 24 V EXT vacuum power in hardware, while Smoothieware keeps the software `G[4]` EXT flag latched (`100`) until `$X` + `M852` are sent.
+> - Carvera Air wired 3D probe power is controlled by the `toolsensor` switch (`M831` ON / `M832` OFF; firmware also enables it automatically when `T999990` is active).
+> - Firmware `2.2.0c` reports `State: Run` (with `F:0.0`) while the spindle is spinning via MDI; CNCdeck allows stationary spindle-only MDI (`M5`, `M3`/`M4` with `allow_spindle`) in that state.
+> - Live Halt latency measured `11.6 ms` (`0.111 mm` overrun at `F200`).
+
 ---
 
 ## Gate H3 — SMW Fixed-Jaw Indication, 3D Probe Calibration & Metrology (3D Probe Mounted)

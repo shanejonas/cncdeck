@@ -180,7 +180,7 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 		return Record{}, err
 	}
 	r := t.Status.Report
-	if r == nil || !t.Status.Connected || t.Status.Stale || r.State != "Idle" || len(r.Machine) < 3 {
+	if r == nil || !t.Status.Connected || t.Status.Stale || len(r.Machine) < 3 {
 		return Record{}, errors.New("MDI requires fresh Idle status with machine XYZ coordinates")
 	}
 	if t.Diagnostic.EmergencyStop == nil || *t.Diagnostic.EmergencyStop {
@@ -235,10 +235,22 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 	}
 
 	startsSpindle := false
+	stopsSpindle := false
 	for _, action := range report.Actions {
-		if action.Code == "M3" || action.Code == "M4" {
+		switch action.Code {
+		case "M3", "M4":
 			startsSpindle = true
+		case "M5":
+			stopsSpindle = true
 		}
+	}
+	hasMotion := report.MotionBlocks > 0
+	// Firmware 2.2.0c reports State "Run" with feed 0 while the spindle is spinning;
+	// allow non-motion spindle stop/speed changes (M5, M3/M4) when axes are stationary.
+	spindleOnlyMDI := !hasMotion && (startsSpindle || stopsSpindle)
+	axesStationary := len(r.Feed) == 0 || r.Feed[0] == 0
+	if r.State != "Idle" && !(spindleOnlyMDI && r.State == "Run" && axesStationary) {
+		return Record{}, errors.New("MDI requires fresh Idle status with machine XYZ coordinates")
 	}
 	if startsSpindle && !req.AllowSpindle {
 		return Record{}, errors.New("spindle start (M3/M4) requires allow_spindle confirmation")
@@ -247,7 +259,6 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 		return Record{}, errors.New("spindle speed exceeds 24,000 RPM")
 	}
 
-	hasMotion := report.MotionBlocks > 0
 	if hasMotion || startsSpindle {
 		if t.Diagnostic.ProbeTriggered == nil || *t.Diagnostic.ProbeTriggered ||
 			t.Diagnostic.CalibrationTriggered == nil || *t.Diagnostic.CalibrationTriggered {
@@ -293,7 +304,8 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 		if err != nil {
 			return err
 		}
-		if before.State != "Idle" {
+		beforeStationary := len(before.Feed) == 0 || before.Feed[0] == 0
+		if before.State != "Idle" && !(spindleOnlyMDI && before.State == "Run" && beforeStationary) {
 			return ErrBusy
 		}
 		tx.pollWhileWaiting = func() error { return c.dispatch(tx.ctx, tx, queryStatus, "") }

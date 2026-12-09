@@ -51,6 +51,7 @@ type Faults struct {
 	MissingConfig              bool
 	Unhomed                    bool
 	SpindleRPM                 float64
+	SpindleRunState            bool // Match 2.2.0c reporting State "Run" with feed 0 while spindle spins.
 	MotionDelay                time.Duration
 	ProbeDelay                 time.Duration
 	OpenCover                  bool
@@ -516,6 +517,8 @@ func (p *peer) handle(f protocol.Frame) {
 		p.s.extOn = cmd == "M851 S100"
 		p.s.mu.Unlock()
 		p.text("ok\n")
+	case cmd == "M821" || cmd == "M822" || cmd == "M831" || cmd == "M832" || cmd == "M841" || cmd == "M842":
+		p.text("ok\n")
 	case cmd == "M400":
 		p.barrier()
 	case cmd == "M120":
@@ -847,6 +850,9 @@ func (p *peer) handleSpindle(cmd string) {
 	case "M5":
 		p.s.mu.Lock()
 		p.s.spindleRPM = 0
+		if p.s.faults.SpindleRunState && !p.s.playing && p.s.state == "Run" {
+			p.s.state = "Idle"
+		}
 		p.s.mu.Unlock()
 		p.text("ok\n")
 	case "M3", "M4":
@@ -863,6 +869,9 @@ func (p *peer) handleSpindle(cmd string) {
 		}
 		p.s.mu.Lock()
 		p.s.spindleRPM = rpm
+		if p.s.faults.SpindleRunState && rpm > 0 && p.s.state == "Idle" {
+			p.s.state = "Run"
+		}
 		p.s.mu.Unlock()
 		p.text("ok\n")
 	}
