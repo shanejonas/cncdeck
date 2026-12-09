@@ -141,6 +141,7 @@ func (a *cli) serve(args []string) error {
 	cameraURL := flags.String("camera-url", "", "optional shop camera source (http(s):// snapshot URL, avfoundation:0, or v4l2:/dev/video0)")
 	audioInput := flags.String("audio-input", "", "optional daemon audio input for acoustic chatter FFT (e.g. avfoundation::0, alsa:default, pulse:default, or file:/path/to.wav)")
 	audioAutoStart := flags.Bool("audio-autostart", false, "start daemon acoustic chatter audio capture automatically on startup")
+	allowOffline := flags.Bool("allow-offline", true, "start HTTP/UI and local storage even when the machine is powered off, and auto-connect when it powers on")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
@@ -213,7 +214,7 @@ func (a *cli) serve(args []string) error {
 	if a.JSON {
 		slog.SetDefault(slog.New(slog.NewJSONHandler(a.Err, nil)))
 	}
-	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy), AudioInput: *audioInput, AudioAutoStart: *audioAutoStart})
+	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy), AudioInput: *audioInput, AudioAutoStart: *audioAutoStart, AllowOffline: *allowOffline})
 	if err != nil {
 		return err
 	}
@@ -230,10 +231,15 @@ func (a *cli) serve(args []string) error {
 		}
 	}
 	s := &http.Server{Addr: *listen, Handler: (api.Server{Machine: c, Token: token, DisableWeb: *disableWeb, CameraSnapshotURL: validatedCameraURL, AllowedHosts: allowedHosts}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	st := c.Status()
 	if a.JSON {
-		slog.Info("controller listening", "http", listener.Addr().String(), "target", c.Status().Target, "capability", c.Status().Capability, "fixed_jaw_indication_enabled", cap == carvera.JawIndication)
+		slog.Info("controller listening", "http", listener.Addr().String(), "target", st.Target, "capability", st.Capability, "connected", st.Connected, "allow_offline", *allowOffline, "fixed_jaw_indication_enabled", cap == carvera.JawIndication)
 	} else {
-		fmt.Fprintf(a.Err, "CNCdeck listening at http://%s\nMachine: %s · %s\n", listener.Addr(), c.Status().Target, c.Status().Capability)
+		connState := "connected"
+		if !st.Connected {
+			connState = "offline (waiting for machine)"
+		}
+		fmt.Fprintf(a.Err, "CNCdeck listening at http://%s\nMachine: %s · %s · %s\n", listener.Addr(), st.Target, st.Capability, connState)
 		if !*disableWeb {
 			fmt.Fprintf(a.Err, "Web interface: http://%s\n", listener.Addr())
 		}

@@ -1761,7 +1761,8 @@ func buildSchemas() map[string]any {
 					"type": "string",
 					"enum": []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous_sim"},
 				},
-				"storage_error": stringType(),
+				"storage_error":  stringType(),
+				"identity_error": stringType(),
 			},
 		},
 		"Record": map[string]any{

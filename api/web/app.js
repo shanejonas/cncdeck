@@ -265,14 +265,14 @@ function showLogin() {
   $('#state-badge').textContent='Locked'; $('#state-badge').className='badge neutral';
 }
 function updateLive() {
-  const s=state.status, r=s?.report, unavailable=state.offline || !s?.connected, stale=unavailable || s?.stale;
-  $('#state-badge').textContent=unavailable ? 'Disconnected' : s?.stale ? 'Stale observation' : r?.state || 'Waiting';
-  $('#state-badge').className=`badge ${unavailable ? 'bad' : s?.stale || r?.state!=='Idle' ? 'warn' : ''}`;
-  $('#connection-dot').className=`dot ${unavailable ? 'offline' : s?.stale ? '' : 'live'}`;
-  $('#connection-label').textContent=unavailable ? 'Connection unavailable' : s?.stale ? 'Status is stale' : s?.capability==='simulator' ? 'Simulator connected' : 'Machine connected';
-  $('#connection-target').textContent=s?.target || 'Waiting for the daemon';
+  const s=state.status, r=s?.report, daemonDown=state.offline, machineOffline=!daemonDown && !s?.connected, identityErr=s?.identity_error || '', stale=daemonDown || machineOffline || s?.stale;
+  $('#state-badge').textContent=daemonDown ? 'Disconnected' : identityErr ? 'Identity mismatch' : machineOffline ? 'Machine offline' : s?.stale ? 'Stale observation' : r?.state || 'Waiting';
+  $('#state-badge').className=`badge ${daemonDown || identityErr ? 'bad' : machineOffline || s?.stale || r?.state!=='Idle' ? 'warn' : ''}`;
+  $('#connection-dot').className=`dot ${daemonDown || identityErr ? 'offline' : machineOffline || s?.stale ? '' : 'live'}`;
+  $('#connection-label').textContent=daemonDown ? 'Daemon unreachable' : identityErr ? 'Profile mismatch' : machineOffline ? 'Daemon ready · waiting for machine' : s?.stale ? 'Status is stale' : s?.capability==='simulator' ? 'Simulator connected' : 'Machine connected';
+  $('#connection-target').textContent=identityErr || s?.target || 'Waiting for the daemon';
   $('#access-label').textContent=s?.capability==='simulator' ? 'SIMULATOR' : (s?.capability || 'UNKNOWN ACCESS').replaceAll('-',' ').toUpperCase();
-  $('#observed').textContent=`${stale ? 'Last observation' : 'Observed'} ${date(s?.last_observed_at)}${stale ? ' · values may be outdated' : ''}`;
+  $('#observed').textContent=machineOffline && !s?.last_observed_at ? 'Machine powered off · local library, workspace & sim ready' : `${stale ? 'Last observation' : 'Observed'} ${date(s?.last_observed_at)}${stale ? ' · values may be outdated' : ''}`;
   $('#footer-mode').textContent=s?.capability==='simulator' ? 'simulator connection' : s?.capability==='machining'?'Machine controls enabled':s?.capability==='fixed-jaw-indication' ? 'fixed-jaw indication only' : 'physical motion disabled';
   for(const element of document.querySelectorAll('[data-axis]')) {
     const key=element.dataset.coordinate==='work' ? 'work_position' : 'machine_position';
@@ -352,7 +352,7 @@ function inputView() {
 }
 function toolsView() {
   const t=state.tools, c=state.toolCheck;
-  const summary=t ? kv([['Active tool',t.active_tool],['Target tool',t.target_tool],['Status TLO',`${fmt(t.status_tlo_mm,4)} mm`],['Coordinate TLO',`${fmt(t.coordinate_tlo_mm,4)} mm`],['Reports agree',bool(t.tlo_reports_consistent)],['Work coordinates',t.coordinate_system],['Current measurement',`${fmt(t.current_tool_measurement_mm)} mm`],['Reference measurement',`${fmt(t.reference_tool_measurement_mm)} mm`],['Setter position',(t.setter_position_machine_mm||[]).map(v=>fmt(v)).join(', ')+' mm'],['Probe input',bool(t.diagnostic?.probe_triggered,'Contact','Clear')],['Tool setter input',bool(t.diagnostic?.calibration_triggered,'Contact','Clear')],['Observed',date(t.status?.last_observed_at)]])+`<p class="fine">Offset agreement does not establish physical calibration. Last probe data may predate this session.</p>${details(t)}` : empty('Tool report unavailable','Refresh to query tool offsets and inputs.');
+  const summary=t ? kv([['Active tool',t.active_tool],['Target tool',t.target_tool],['Status TLO',`${fmt(t.status_tlo_mm,4)} mm`],['Coordinate TLO',`${fmt(t.coordinate_tlo_mm,4)} mm`],['Reports agree',bool(t.tlo_reports_consistent)],['Work coordinates',t.coordinate_system],['Current measurement',`${fmt(t.current_tool_measurement_mm)} mm`],['Reference measurement',`${fmt(t.reference_tool_measurement_mm)} mm`],['Setter position',(t.setter_position_machine_mm||[]).map(v=>fmt(v)).join(', ')+' mm'],['Probe input',bool(t.diagnostic?.probe_triggered,'Contact','Clear')],['Tool setter input',bool(t.diagnostic?.calibration_triggered,'Contact','Clear')],['Observed',date(t.status?.last_observed_at)]])+`<p class="fine">Offset agreement does not establish physical calibration. Last probe data may predate this session.</p>${details(t)}` : !state.status?.connected ? empty('Machine offline','Tool Library and bulk import/export below work offline. Power on the machine to query live TLO and probe inputs.') : empty('Tool report unavailable','Refresh to query tool offsets and inputs.');
   const form=`<form id="tool-form"><p>Compare the installed setup with the tool and offset you expect. These values are never written to the machine.</p><div class="form-grid"><div><label for="expected-tool">Expected tool</label><input id="expected-tool" name="tool" type="number" min="0" max="999999" step="1" placeholder="e.g. 3" required></div><div><label for="expected-tlo">Expected TLO (mm, optional)</label><input id="expected-tlo" name="tlo" type="number" step="any" placeholder="e.g. −20.734"></div><div><label for="tolerance">Tolerance (mm)</label><input id="tolerance" name="tolerance" type="number" min="0.0001" max="1" step="any" value="0.002" required></div><div><label for="probe-type">Probe check</label><select id="probe-type" name="probe"><option value="">Tool and TLO only</option><option value="wired-touchplate">Wired touchplate</option><option value="wireless-probe">Wireless probe</option></select></div></div><button type="submit">Check expected setup</button></form>${c?`<div class="result ${c.passed?'':'failed'}"><strong>${c.passed?'Check passed':'Setup needs attention'}</strong>${list(c.problems)}</div>`:''}`;
   return `<div class="grid equal"><div>${panel('Reported tool setup',summary)}</div><div>${panel('Compare expected setup',form)}${panel('Physical input checks',inputView())}</div></div>${toolLibraryPanel(state,{fmt,date})}`;
 }
@@ -480,12 +480,16 @@ async function loadPage() {
       }
     }
     if(page==='tools') {
-      state.tools=await api('/tools');
       state.profile=await optionalProfile();
       try { await readToolLibrary(); } catch(e) { if(e.status!==404) throw e; }
+      if(state.status?.connected) {
+        try { state.tools=await api('/tools'); } catch { state.tools=null; }
+      } else {
+        state.tools=null;
+      }
     }
     if(page==='configuration') { state.configurations=await api('/configuration'); state.profile=await optionalProfile(); }
-    if(page==='files') { await readJobs(); if(!machiningEnabled() && storageAllowed()) state.files=await api('/files'); }
+    if(page==='files') { await readJobs(); if(state.status?.connected && !machiningEnabled() && storageAllowed()) state.files=await api('/files'); else if(!state.status?.connected) state.files=[]; }
     if(page==='firmware') state.firmwareOperations=await api('/firmware/operations');
     if(page==='agent') await readAgentPage();
     if(page==='setup-sheets') await readSetupSheets();
@@ -1328,7 +1332,12 @@ async function followEvents(signal) {
         const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});
         let boundary;while((boundary=buffer.indexOf('\n\n'))>=0){const message=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);const data=message.split('\n').find(l=>l.startsWith('data: '));if(!data)continue;const e=JSON.parse(data.slice(6));lastEventID=String(e.id);
           if(e.kind==='status'){const r=e.data?.report;const key=JSON.stringify([r?.state,r?.machine_position]);if(key!==lastEventStatus){lastEventStatus=key;addEvent(`Machine reports ${r?.state || 'unknown state'}.`,e.at);}}
-          else if(['connected','disconnected','job','operation','input-check','configuration','file_verified','firmware'].includes(e.kind))addEvent(`${e.kind.replaceAll('-',' ')}${e.data?.state?' · '+e.data.state:''}${e.data?.error?' · '+e.data.error:''}`,e.at);
+          else if(['connected','disconnected','job','operation','input-check','configuration','file_verified','firmware'].includes(e.kind)){
+            addEvent(`${e.kind.replaceAll('-',' ')}${e.data?.state?' · '+e.data.state:''}${e.data?.error?' · '+e.data.error:''}`,e.at);
+            if(e.kind==='connected'||e.kind==='disconnected'){
+              api('/status').then(st=>{state.status=st;state.offline=false;updateLive();if(!state.busy&&['machine','pendant','tools','files'].includes(state.page))loadPage();}).catch(()=>{});
+            }
+          }
           else if(e.kind==='approval_created'||e.kind==='approval_updated'){
             addEvent(`approval ${e.data?.state||'updated'}${e.data?.title?' · '+e.data.title:''}`,e.at);
             api('/approvals').then(list=>{

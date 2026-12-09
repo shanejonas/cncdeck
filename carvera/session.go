@@ -49,19 +49,40 @@ type session struct {
 	active              chan reply
 	gate                chan struct{}
 	writeGate           chan struct{}
+	connectedNotify     chan struct{}
 	wg                  sync.WaitGroup
 	cancel              context.CancelFunc
 }
 
 func newSession(address string, timeout, stale time.Duration, events *Events) *session {
-	return &session{address: address, timeout: timeout, staleAfter: stale, events: events, gate: make(chan struct{}, 1), writeGate: make(chan struct{}, 1)}
+	return &session{
+		address:         address,
+		timeout:         timeout,
+		staleAfter:      stale,
+		events:          events,
+		gate:            make(chan struct{}, 1),
+		writeGate:       make(chan struct{}, 1),
+		connectedNotify: make(chan struct{}, 1),
+	}
 }
 func (s *session) start(ctx context.Context) error {
+	return s.startWithOptions(ctx, false)
+}
+func (s *session) startWithOptions(ctx context.Context, allowOffline bool) error {
 	ctx, s.cancel = context.WithCancel(ctx)
-	c, err := (&net.Dialer{Timeout: s.timeout}).DialContext(ctx, "tcp", s.address)
+	dialTimeout := s.timeout
+	if allowOffline && dialTimeout > 1500*time.Millisecond {
+		dialTimeout = 1500 * time.Millisecond
+	}
+	c, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", s.address)
 	if err != nil {
-		s.cancel()
-		return err
+		if !allowOffline {
+			s.cancel()
+			return err
+		}
+		s.wg.Add(1)
+		go s.run(ctx, nil)
+		return nil
 	}
 	s.install(c)
 	s.wg.Add(1)
@@ -109,21 +130,34 @@ func (s *session) drop(c net.Conn, err error) {
 func (s *session) run(ctx context.Context, c net.Conn) {
 	defer s.wg.Done()
 	for {
-		s.read(c)
-		s.drop(c, ErrDisconnected)
+		if c != nil {
+			s.read(c)
+			s.drop(c, ErrDisconnected)
+			c = nil
+		}
+		attempts := 0
 		for {
+			wait := 250 * time.Millisecond
+			if attempts >= 4 {
+				wait = 1500 * time.Millisecond
+			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(wait):
 			}
+			attempts++
 			s.mu.Lock()
 			paused := s.jogHandoff
 			s.mu.Unlock()
 			if paused {
 				continue
 			}
-			next, err := (&net.Dialer{Timeout: s.timeout}).DialContext(ctx, "tcp", s.address)
+			dialTimeout := s.timeout
+			if attempts >= 4 && dialTimeout > 2*time.Second {
+				dialTimeout = 2 * time.Second
+			}
+			next, err := (&net.Dialer{Timeout: dialTimeout}).DialContext(ctx, "tcp", s.address)
 			if err != nil {
 				continue
 			}
@@ -133,6 +167,10 @@ func (s *session) run(ctx context.Context, c net.Conn) {
 			}
 			if !s.install(next) {
 				continue
+			}
+			select {
+			case s.connectedNotify <- struct{}{}:
+			default:
 			}
 			c = next
 			break

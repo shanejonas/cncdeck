@@ -52,6 +52,7 @@ type Config struct {
 	AutonomyLevel          AutonomyLevel
 	AudioInput             string
 	AudioAutoStart         bool
+	AllowOffline           bool
 }
 type Controller struct {
 	cfg                  Config
@@ -73,6 +74,8 @@ type Controller struct {
 	fatal                error
 	identity             map[string]string
 	identityGeneration   uint64
+	identityVerifiedGen  uint64
+	identityMismatch     string
 	identityChanged      bool
 	armedGeneration      uint64
 	armedEpoch           uint64
@@ -98,6 +101,7 @@ type Status struct {
 	MotionEnabled bool          `json:"motion_enabled"`
 	Autonomy      AutonomyLevel `json:"autonomy"`
 	StorageError  string        `json:"storage_error,omitempty"`
+	IdentityError string        `json:"identity_error,omitempty"`
 }
 
 func Open(ctx context.Context, cfg Config) (*Controller, error) {
@@ -202,7 +206,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 	c.session = newSession(address, cfg.Timeout, cfg.StaleAfter, c.Events)
 	c.session.legacy = cfg.Protocol == "legacy"
 	c.session.allowTextCommands = c.cfg.Capability == Simulation
-	if err = c.session.start(c.ctx); err != nil {
+	if err = c.session.startWithOptions(c.ctx, cfg.AllowOffline); err != nil {
 		c.cancel()
 		s.close()
 		if c.sim != nil {
@@ -210,14 +214,10 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		}
 		return nil, err
 	}
-	if cfg.ExpectedModel != "" || cfg.ExpectedFirmware != "" {
-		identity, e := c.Identity(c.ctx)
-		if e == nil && (identity["model"] != cfg.ExpectedModel || identity["version"] != cfg.ExpectedFirmware) {
-			e = errors.New("machine identity or firmware differs from saved profile; inspect using an explicit target and save a new profile")
-		}
-		if e != nil {
+	if (cfg.ExpectedModel != "" || cfg.ExpectedFirmware != "") && c.session.snapshot().Connected {
+		if err = c.verifyExpectedIdentity(c.ctx); err != nil {
 			c.Close()
-			return nil, e
+			return nil, err
 		}
 	}
 	c.wg.Add(1)
@@ -225,14 +225,32 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		defer c.wg.Done()
 		tick := time.NewTicker(cfg.PollInterval)
 		defer tick.Stop()
+		syncConnected := func() {
+			snap := c.session.snapshot()
+			if !snap.Connected || len(c.owner) != 0 {
+				return
+			}
+			if c.cfg.ExpectedModel != "" || c.cfg.ExpectedFirmware != "" {
+				c.mu.Lock()
+				verifiedGen := c.identityVerifiedGen
+				c.mu.Unlock()
+				if verifiedGen != snap.Generation {
+					if err := c.verifyExpectedIdentity(c.ctx); err != nil {
+						c.Events.Publish("status", c.Status())
+						return
+					}
+				}
+			}
+			_, _ = c.Refresh(c.ctx)
+		}
 		for {
 			select {
 			case <-c.ctx.Done():
 				return
+			case <-c.session.connectedNotify:
+				syncConnected()
 			case <-tick.C:
-				if len(c.owner) == 0 {
-					_, _ = c.Refresh(c.ctx)
-				}
+				syncConnected()
 			}
 		}
 	}()
@@ -296,6 +314,7 @@ func (c *Controller) canIndicate() bool {
 func (c *Controller) Status() Status {
 	c.mu.Lock()
 	err := c.fatal
+	mismatch := c.identityMismatch
 	c.mu.Unlock()
 	autonomy := AutonomyPropose
 	if p, e := c.Autonomy(); e == nil {
@@ -304,6 +323,9 @@ func (c *Controller) Status() Status {
 	s := Status{Snapshot: c.session.snapshot(), Target: c.store.target, Capability: c.cfg.Capability, Protocol: c.wireProtocol(), MotionEnabled: c.cfg.Capability == Simulation || c.canIndicate(), Autonomy: autonomy}
 	if err != nil {
 		s.StorageError = err.Error()
+	}
+	if mismatch != "" {
+		s.IdentityError = mismatch
 	}
 	return s
 }
@@ -379,9 +401,20 @@ const (
 func (c *Controller) authorize(op intent) error {
 	c.mu.Lock()
 	fatal := c.fatal
+	mismatch := c.identityMismatch
+	verifiedGen := c.identityVerifiedGen
 	c.mu.Unlock()
 	if fatal != nil && op != queryStatus && op != haltControl {
 		return fmt.Errorf("persistent store failed: %w", fatal)
+	}
+	if op > readConfiguration && op != haltControl && (c.cfg.ExpectedModel != "" || c.cfg.ExpectedFirmware != "") {
+		if mismatch != "" {
+			return errors.New(mismatch)
+		}
+		snap := c.session.snapshot()
+		if snap.Connected && verifiedGen != snap.Generation {
+			return errors.New("machine identity has not been verified on this connection yet")
+		}
 	}
 	if op >= listFirmware && op <= resetFirmware && (c.cfg.Capability == FirmwareMaintenance || c.cfg.Capability == Simulation) {
 		return nil
@@ -715,8 +748,32 @@ func (c *Controller) Identity(ctx context.Context) (map[string]string, error) {
 	}
 	c.identity = map[string]string{"model": out["model"], "version": out["version"]}
 	c.identityGeneration = generation
+	if c.cfg.ExpectedModel != "" || c.cfg.ExpectedFirmware != "" {
+		modelOK := c.cfg.ExpectedModel == "" || out["model"] == c.cfg.ExpectedModel
+		fwOK := c.cfg.ExpectedFirmware == "" || out["version"] == c.cfg.ExpectedFirmware
+		if modelOK && fwOK {
+			c.identityVerifiedGen = generation
+			c.identityMismatch = ""
+		} else {
+			c.identityMismatch = "machine identity or firmware differs from saved profile; inspect using an explicit target and save a new profile"
+			c.identityChanged = true
+			c.armedGeneration = 0
+		}
+	}
 	c.mu.Unlock()
 	return out, nil
+}
+
+func (c *Controller) verifyExpectedIdentity(ctx context.Context) error {
+	identity, err := c.Identity(ctx)
+	if err != nil {
+		return err
+	}
+	if (c.cfg.ExpectedModel != "" && identity["model"] != c.cfg.ExpectedModel) ||
+		(c.cfg.ExpectedFirmware != "" && identity["version"] != c.cfg.ExpectedFirmware) {
+		return errors.New("machine identity or firmware differs from saved profile; inspect using an explicit target and save a new profile")
+	}
+	return nil
 }
 func (c *Controller) Diagnostic(ctx context.Context) (string, error) {
 	ctx, cancel := c.timeout(ctx)
