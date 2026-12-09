@@ -946,6 +946,8 @@ func TestAPIRouteEdgeAndErrorBranches(t *testing.T) {
 	}{
 		{http.MethodPost, "/machining/manual/jog", "{bad"},
 		{http.MethodPost, "/machining/manual/jog", `{"axis":"X","distance_mm":1,"confirmed":true}`},
+		{http.MethodPost, "/machining/manual/jog/stream", "{bad"},
+		{http.MethodPost, "/machining/manual/jog/stream", `{"confirmed":false,"vx_mm_min":-300}`},
 		{http.MethodPost, "/machining/stock/replace", "{bad"},
 		{http.MethodPost, "/machining/stock/replace", `{"revision":1}`},
 		{http.MethodPost, "/machining/stock/review", "{bad"},

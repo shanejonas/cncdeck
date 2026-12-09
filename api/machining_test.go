@@ -275,3 +275,60 @@ func machiningCommand(command string) bool {
 	}
 	return false
 }
+
+func TestContinuousJogHTTP(t *testing.T) {
+	c, err := carvera.Open(context.Background(), carvera.Config{
+		Database:        t.TempDir() + "/state.db",
+		PollInterval:    200 * time.Millisecond,
+		SimulatorFaults: simulator.Faults{MotionDelay: 15 * time.Millisecond},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+	if _, err := c.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	h := Server{Machine: c}.Handler()
+
+	// Unconfirmed request rejected with 400.
+	w := doJSON(t, h, http.MethodPost, "/machining/manual/jog/stream", map[string]any{"confirmed": false, "vx_mm_min": -300})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed stream: got %d, want 400 (%s)", w.Code, w.Body.String())
+	}
+
+	// Start continuous jog and send a couple ramping heartbeats.
+	for _, vx := range []float64{-300, -900, -1400} {
+		w = doJSON(t, h, http.MethodPost, "/machining/manual/jog/stream", map[string]any{"confirmed": true, "vx_mm_min": vx})
+		if w.Code != http.StatusOK {
+			t.Fatalf("stream vx=%v: got %d (%s)", vx, w.Code, w.Body.String())
+		}
+		var st carvera.ContinuousJogStatus
+		if err := json.Unmarshal(w.Body.Bytes(), &st); err != nil {
+			t.Fatalf("decode stream status: %v", err)
+		}
+		if !st.Active {
+			t.Fatalf("expected active continuous jog, got %+v", st)
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+
+	// GET status reflects active session.
+	w = doJSON(t, h, http.MethodGet, "/machining/manual/jog/stream", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET stream: got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// Stop cleanly via POST /machining/manual/jog/stop.
+	w = doJSON(t, h, http.MethodPost, "/machining/manual/jog/stop", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST stop: got %d (%s)", w.Code, w.Body.String())
+	}
+	var stopped carvera.ContinuousJogStatus
+	if err := json.Unmarshal(w.Body.Bytes(), &stopped); err != nil {
+		t.Fatalf("decode stop status: %v", err)
+	}
+	if stopped.Active || stopped.Segments < 1 {
+		t.Fatalf("expected clean stop with >=1 segments, got %+v", stopped)
+	}
+}

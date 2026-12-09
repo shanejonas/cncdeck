@@ -191,6 +191,7 @@ func (s *Server) fault() Faults { s.mu.Lock(); defer s.mu.Unlock(); return s.fau
 type peer struct {
 	protocol         string
 	motionDone       chan struct{}
+	plannedPos       [3]float64
 	absolute         bool
 	modeStack        []bool
 	s                *Server

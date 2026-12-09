@@ -1112,6 +1112,32 @@ func buildPaths() map[string]any {
 		// ---------------------------------------------------------------------
 		// Machining
 		// ---------------------------------------------------------------------
+		"/machining/manual/jog/stream": map[string]any{
+			"get": op("Machining", "getContinuousJogStatus", "Get active continuous jog status",
+				"Returns the current streaming continuous jog session state, commanded/applied velocities, and soft-limit clamp status.",
+				nil, nil,
+				map[string]any{"200": jsonResponse("Continuous jog status", schemaRef("ContinuousJogStatus"))}),
+			"post": op("Machining", "streamContinuousJog", "Start or update streaming continuous jog",
+				"Starts or updates a velocity-streamed continuous jog session (X/Y up to 1800 mm/min, Z up to 600 mm/min) with soft-limit clamping and a 300 ms heartbeat deadman watchdog. Sending zero velocities cleanly stops motion.",
+				nil,
+				jsonRequestBody("Continuous jog velocity command", map[string]any{
+					"type":     "object",
+					"required": []string{"confirmed"},
+					"properties": map[string]any{
+						"confirmed": boolType(),
+						"vx_mm_min": numberType(),
+						"vy_mm_min": numberType(),
+						"vz_mm_min": numberType(),
+					},
+				}, true),
+				map[string]any{"200": jsonResponse("Continuous jog status", schemaRef("ContinuousJogStatus"))}),
+		},
+		"/machining/manual/jog/stop": map[string]any{
+			"post": op("Machining", "stopContinuousJog", "Stop streaming continuous jog",
+				"Cleanly stops any active continuous jog session, waits for the Smoothieware planner buffer (M400) to come to rest, and releases the controller motion lock.",
+				nil, nil,
+				map[string]any{"200": jsonResponse("Final continuous jog status", schemaRef("ContinuousJogStatus"))}),
+		},
 		"/machining/manual/{action}": map[string]any{
 			"post": op("Machining", "manualAction", "Execute a manual machining action",
 				"Runs a manual jog, homing cycle ($H), alarm clear ($X), or EXT output toggle (ext-on / ext-off).",
@@ -1825,6 +1851,20 @@ func buildSchemas() map[string]any {
 				"usage_seconds":        numberType(),
 				"job_count":            integerType(),
 				"updated_at":           map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"ContinuousJogStatus": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"active":             boolType(),
+				"session_id":         stringType(),
+				"commanded_mm_min":   arrayOf(numberType()),
+				"applied_mm_min":     arrayOf(numberType()),
+				"feed_mm_min":        numberType(),
+				"target_position_mm": arrayOf(numberType()),
+				"clamped_axes":       arrayOf(stringType()),
+				"segments_sent":      integerType(),
+				"stop_reason":        stringType(),
 			},
 		},
 		"ToolImportResult": map[string]any{

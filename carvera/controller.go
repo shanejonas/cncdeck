@@ -91,6 +91,7 @@ type Controller struct {
 	toolChangeEpoch      uint64
 	toolChangeTarget     int
 	machiningJob         bool
+	contJog              *continuousJogSession
 	targetLock           *os.File
 }
 type Status struct {
@@ -393,6 +394,7 @@ const (
 	setStockOrigin
 	loadCutter
 	manualCommand
+	continuousJogCommand
 	generalProbe
 	setOverride
 	mdiCommand
@@ -424,7 +426,7 @@ func (c *Controller) authorize(op intent) error {
 	}
 	if c.cfg.Capability == Machining {
 		switch op {
-		case playJob, pauseJob, resumeJob, abortJob, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand, generalProbe, setOverride, mdiCommand:
+		case playJob, pauseJob, resumeJob, abortJob, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand, continuousJogCommand, generalProbe, setOverride, mdiCommand:
 			return nil
 		}
 	}
@@ -580,6 +582,14 @@ func (c *Controller) dispatch(ctx context.Context, t *transaction, op intent, ar
 			if !manualJogSyntax.MatchString(arg) {
 				return errors.New("invalid machine control command")
 			}
+		}
+		f.Data = []byte(arg)
+	case continuousJogCommand:
+		if t == nil || !t.checkHalt {
+			return ErrForbidden
+		}
+		if !validContinuousJogCommand(arg) {
+			return errors.New("invalid continuous jog command")
 		}
 		f.Data = []byte(arg)
 	case stockSeek, setStockOrigin, loadCutter:

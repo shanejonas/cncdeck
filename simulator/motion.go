@@ -24,21 +24,25 @@ func (p *peer) diagnostic() {
 	_ = p.send(protocol.Diagnostic, []byte(fmt.Sprintf("{S:%d,10000|L:0,0|G:1,0,0,%d,0|E:0,0,0,0,0,%d|P:%d,%d|I:%d}\n", boolInt(rpm > 0), boolInt(ext), boolInt(!f.OpenCover), boolInt(f.ProbeInput), boolInt(f.CalibrationInput), boolInt(f.EmergencyStop))))
 }
 
-// This models acceptance, deferred completion and interruption, not physics.
+// This models acceptance, pipelined G53 G1 lookahead, deferred completion and interruption, not physics.
 func (p *peer) move(command string) {
 	p.s.mu.Lock()
-	if p.s.state != "Idle" || p.s.spindleRPM != 0 {
+	home := command == "$H"
+	chained := !home && !p.s.playing && p.s.state == "Run" && strings.HasPrefix(command, "G53 G1 ")
+	if (p.s.state != "Idle" && !chained) || p.s.spindleRPM != 0 {
 		p.s.mu.Unlock()
 		p.text("ERROR: motion refused\n")
 		return
 	}
-	home := command == "$H"
 	if !home && !p.s.homed {
 		p.s.mu.Unlock()
 		p.text("ERROR: home required\n")
 		return
 	}
 	pos := p.s.position
+	if chained {
+		pos = p.plannedPos
+	}
 	offset := p.s.wcsOffsets[p.s.activeWCS]
 	tlo := 0.0
 	if p.s.faults.ToolOffset != nil {
@@ -74,21 +78,32 @@ func (p *peer) move(command string) {
 			}
 		}
 	}
-	p.s.jobEpoch++
+	if !chained {
+		p.s.jobEpoch++
+	}
 	epoch := p.s.jobEpoch
 	p.s.state = "Run"
 	if home {
 		p.s.state = "Home"
 	}
-	p.s.mu.Unlock()
+	p.plannedPos = pos
+	prevDone := p.motionDone
 	done := make(chan struct{})
 	p.motionDone = done
+	p.s.mu.Unlock()
 	p.text("ok\n")
 	p.status()
 	p.tasks.Add(1)
 	go func() {
 		defer p.tasks.Done()
 		defer close(done)
+		if chained && prevDone != nil {
+			select {
+			case <-prevDone:
+			case <-p.ctx.Done():
+				return
+			}
+		}
 		select {
 		case <-p.ctx.Done():
 			return
@@ -101,14 +116,18 @@ func (p *peer) move(command string) {
 		}
 		p.s.position = pos
 		p.s.homed = true
-		p.s.state = "Idle"
+		if p.motionDone == done {
+			p.s.state = "Idle"
+		}
 		p.s.mu.Unlock()
 		p.status()
 	}()
 }
 
 func (p *peer) barrier() {
+	p.s.mu.Lock()
 	done := p.motionDone
+	p.s.mu.Unlock()
 	p.tasks.Add(1)
 	go func() {
 		defer p.tasks.Done()

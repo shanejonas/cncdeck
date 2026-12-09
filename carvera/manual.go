@@ -84,10 +84,23 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 			return Record{}, err
 		}
 		travel := profile.Axes[q.Axis]
-		maximum, feed := 0.0, 300.0
-		if travel.Maximum != nil {
-			maximum = *travel.Maximum
+		safeMin, safeMax, rawMin, rawMax, limitErr := jogAxisRange(q.Axis, travel)
+		if limitErr != nil {
+			return Record{}, limitErr
 		}
+		minLimit, maxLimit := safeMin, safeMax
+		if idx := strings.Index("XYZ", q.Axis); idx >= 0 && r.Status.Report != nil && len(r.Status.Report.Machine) > idx {
+			cur := r.Status.Report.Machine[idx]
+			// If already parked between safeMax and rawMax (e.g. after clearing a home-switch alarm),
+			// allow stepping away from the switch in the negative direction without trapping the axis.
+			if cur > safeMax && cur <= rawMax && q.Distance < 0 {
+				maxLimit = cur
+			}
+			if cur < safeMin && cur >= rawMin && q.Distance > 0 {
+				minLimit = cur
+			}
+		}
+		feed := 300.0
 		if q.Axis == "Z" {
 			feed = 120
 		}
@@ -96,7 +109,7 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 		}
 		plan, err = planFromStatus(MoveSpec{
 			Axis: q.Axis, Distance: q.Distance, Feed: feed, Units: "mm", CoordinateFrame: "machine",
-			Minimum: travel.Minimum, Maximum: &maximum,
+			Minimum: &minLimit, Maximum: &maxLimit,
 		}, r.Status)
 		if err != nil {
 			return Record{}, err

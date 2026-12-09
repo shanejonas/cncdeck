@@ -845,6 +845,19 @@ details.machine-probing { margin-top: 0; }
 .pendant-ovr-btns { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
 .pendant-ovr-btns button { min-height: 44px; font: 700 13px var(--mono); padding: 6px; }
 .pendant-gamepad-live { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 10px; }
+.pendant-gamepad-meter { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.pendant-speed-bar {
+  flex: 1 1 auto;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  appearance: none;
+  background: #101012;
+  border: 1px solid #363639;
+}
+.pendant-speed-bar::-webkit-progress-bar { background: #101012; border-radius: 999px; }
+.pendant-speed-bar::-webkit-progress-value { background: linear-gradient(90deg, #edc46a, #ff8a36); border-radius: 999px; transition: width .06s linear; }
+.pendant-speed-bar::-moz-progress-bar { background: linear-gradient(90deg, #edc46a, #ff8a36); border-radius: 999px; }
 
 @media(max-width:1050px) {
   .vac-layout, .tele-charts-grid, .tele-bottom-grid, .pendant-controls-grid { grid-template-columns: 1fr; }

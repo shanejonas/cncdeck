@@ -9,6 +9,21 @@ import (
 )
 
 func (s Server) machiningRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /machining/manual/jog/stream", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, s.Machine.ContinuousJogState(), nil)
+	})
+	mux.HandleFunc("POST /machining/manual/jog/stream", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.ContinuousJogRequest
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.ContinuousJog(r.Context(), q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /machining/manual/jog/stop", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, s.Machine.StopContinuousJog(r.Context()), nil)
+	})
 	mux.HandleFunc("POST /machining/manual/{action}", func(w http.ResponseWriter, r *http.Request) {
 		var q carvera.ManualRequest
 		if err := decode(w, r, &q); err != nil {

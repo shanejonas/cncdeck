@@ -1276,17 +1276,60 @@ def scenario_agent_pendant(pw) -> None:
             )
             expect(page.locator("#pendant-gamepad-badge")).to_have_text("Connected", timeout=5000)
 
-            # Engage L1 deadman (button 4) + stick left (axes[0] = -0.9) -> Jog X- into negative travel
+            # 1. Step zone: L1 deadman (button 4) + light left tilt (axes[0] = -0.4 held past 110 ms settle) -> discrete step Jog X-
             with page.expect_response(lambda r: r.url.endswith("/machining/manual/jog")) as pad_jog_info:
                 page.evaluate(
                     """() => {
                         window.__mockPad.buttons[4].pressed = true;
-                        window.__mockPad.axes[0] = -0.9;
+                        window.__mockPad.axes[0] = -0.4;
                     }"""
                 )
             assert pad_jog_info.value.request.post_data_json == {"confirmed": True, "axis": "X", "distance_mm": -5}
             assert pad_jog_info.value.status in (200, 202), f"Unexpected gamepad jog HTTP status: {pad_jog_info.value.status}"
             expect(page.locator("#pendant-deadman-pill")).to_contain_text("ENGAGED", timeout=5000)
+            expect(page.locator("#pendant-gamepad-mode")).to_contain_text("Step", timeout=5000)
+
+            # Return to center and wait for discrete step op to complete, then simulate realistic
+            # physical thumb sweep 0 -> -0.35 (35 ms) -> -0.72 -> must enter continuous WITHOUT firing a step!
+            page.evaluate("() => { window.__mockPad.axes[0] = 0; }")
+            page.wait_for_timeout(350)
+
+            cont_speeds = []
+            accidental_steps = []
+            def _capture_stream(req):
+                if req.url.endswith("/machining/manual/jog/stream") and req.method == "POST":
+                    try:
+                        cont_speeds.append(abs(float(req.post_data_json.get("vx_mm_min", 0))))
+                    except Exception:
+                        pass
+                elif req.url.endswith("/machining/manual/jog") and req.method == "POST":
+                    accidental_steps.append(req.post_data_json)
+            page.on("request", _capture_stream)
+
+            # Realistic thumb sweep through step zone (-0.35 for 35 ms) into continuous (-0.72)
+            with page.expect_response(lambda r: r.url.endswith("/machining/manual/jog/stream")) as low_cont:
+                page.evaluate("() => { window.__mockPad.axes[0] = -0.35; }")
+                page.wait_for_timeout(35)
+                page.evaluate("() => { window.__mockPad.axes[0] = -0.72; }")
+            assert low_cont.value.status == 200, f"Unexpected low continuous jog status: {low_cont.value.status}"
+            assert not accidental_steps, f"Fast sweep through step zone fired accidental step jog: {accidental_steps}"
+            expect(page.locator("#pendant-gamepad-mode")).to_contain_text("Continuous XY", timeout=5000)
+            low_vx = abs(float(low_cont.value.request.post_data_json["vx_mm_min"]))
+
+            # Ramp stick further (-0.96) -> markedly faster speed
+            page.wait_for_timeout(120)
+            with page.expect_response(lambda r: r.url.endswith("/machining/manual/jog/stream")) as high_cont:
+                page.evaluate("() => { window.__mockPad.axes[0] = -0.96; }")
+            assert high_cont.value.status == 200, f"Unexpected high continuous jog status: {high_cont.value.status}"
+            page.wait_for_timeout(180)
+            max_vx = max(cont_speeds) if cont_speeds else abs(float(high_cont.value.request.post_data_json["vx_mm_min"]))
+            assert max_vx > low_vx * 2.0, f"Expected stick deflection to ramp speed: low={low_vx}, max={max_vx}"
+            page.remove_listener("request", _capture_stream)
+
+            # Ease stick below exit threshold (0.3, inside step zone) -> clean /jog/stop without accidental step
+            with page.expect_response(lambda r: r.url.endswith("/machining/manual/jog/stop")) as stop_info:
+                page.evaluate("() => { window.__mockPad.axes[0] = -0.3; }")
+            assert stop_info.value.status == 200, f"Unexpected continuous jog stop status: {stop_info.value.status}"
 
             # Release deadman & stick, press B (button 1) -> instant HALT
             with page.expect_response(lambda r: r.url.endswith("/control/halt")) as halt_info:

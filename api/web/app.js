@@ -55,14 +55,125 @@ const chatterMonitor = createChatterMonitor({
     }).catch(() => {});
   },
 });
+let contJogInFlight = false;
+let contJogPending = null;
+let contJogActive = false;
+let contJogStopPromise = null;
+let contJogBusySince = 0;
+let lastContJogErrAt = 0;
+let stepJogInFlight = false;
+
+function trackManualCompletion(rec) {
+  if (!rec?.id) return;
+  const check = async () => {
+    if (!state.authenticated || state.manual?.id !== rec.id) return;
+    try {
+      const latest = await api('/operations/' + rec.id);
+      if (manualDone(latest)) {
+        if (state.manual?.id === rec.id) state.manual = null;
+        if (latest.state !== 'completed') showError(new Error(latest.error || latest.state));
+        state.status = await api('/status');
+        updateLive();
+        return;
+      }
+    } catch {
+      return;
+    }
+    setTimeout(check, 100);
+  };
+  setTimeout(check, 100);
+}
+
+function flushContinuousJog() {
+  if (contJogInFlight || !contJogPending || !contJogActive) return;
+  const vec = contJogPending;
+  contJogPending = null;
+  contJogInFlight = true;
+  api('/machining/manual/jog/stream', 'POST', {
+    confirmed: true,
+    vx_mm_min: Math.round(vec.vx * 10) / 10,
+    vy_mm_min: Math.round(vec.vy * 10) / 10,
+    vz_mm_min: Math.round(vec.vz * 10) / 10,
+  }).then(res => {
+    contJogInFlight = false;
+    contJogBusySince = 0;
+    gamepadController.reportStatus(res);
+    if (contJogActive && contJogPending) flushContinuousJog();
+  }).catch(err => {
+    contJogInFlight = false;
+    // If a just-issued step jog is still finishing (409 ErrBusy), silently retry
+    // on the next heartbeat for up to 2 s instead of aborting continuous mode.
+    if (err?.status === 409 && contJogActive) {
+      const now = Date.now();
+      if (!contJogBusySince) contJogBusySince = now;
+      if (now - contJogBusySince < 2000) {
+        if (contJogPending) setTimeout(flushContinuousJog, 60);
+        return;
+      }
+    }
+    contJogBusySince = 0;
+    contJogPending = null;
+    contJogActive = false;
+    gamepadController.abortContinuous(err?.message || 'Continuous jog refused');
+    const now = Date.now();
+    if (now - lastContJogErrAt > 1500) {
+      lastContJogErrAt = now;
+      showError(err);
+    }
+  });
+}
+
+function stopContinuousJogStream() {
+  contJogPending = null;
+  contJogBusySince = 0;
+  if (!contJogActive && !contJogInFlight) return contJogStopPromise;
+  contJogActive = false;
+  if (!state.authenticated) return null;
+  const p = api('/machining/manual/jog/stop', 'POST')
+    .then(async () => {
+      if (state.authenticated) {
+        state.status = await api('/status');
+        updateLive();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (contJogStopPromise === p) contJogStopPromise = null;
+    });
+  contJogStopPromise = p;
+  return p;
+}
+
 const gamepadController = createGamepadController({
   onJog(axis, dir) {
     if (!state.authenticated || state.busy || state.page !== 'pendant') return;
-    runAction(async () => {
-      state.manual = await api('/machining/manual/jog', 'POST', { confirmed: true, axis, distance_mm: state.jogStep * dir });
-    });
+    if (stepJogInFlight || state.manual) return;
+    stepJogInFlight = true;
+    (async () => {
+      try {
+        if (contJogStopPromise) await contJogStopPromise;
+        const rec = await api('/machining/manual/jog', 'POST', { confirmed: true, axis, distance_mm: state.jogStep * dir });
+        state.manual = rec;
+        trackManualCompletion(rec);
+      } catch (err) {
+        if (err?.status !== 409) showError(err);
+      } finally {
+        stepJogInFlight = false;
+      }
+    })();
+  },
+  onContinuousJog(vec) {
+    if (!state.authenticated || state.busy || state.page !== 'pendant') return;
+    contJogActive = true;
+    contJogPending = vec;
+    flushContinuousJog();
+  },
+  onContinuousStop() {
+    stopContinuousJogStream();
   },
   onHalt() {
+    contJogPending = null;
+    contJogActive = false;
     if (!state.authenticated) return;
     api('/control/halt', 'POST').then(async () => {
       state.status = await api('/status');
@@ -1395,10 +1506,10 @@ async function poll() {
       }
       if(state.page==='machine'&&!state.busy&&(oldMachine!==machineDisplayState()||oldVac!==JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active])))render();
     }
-    if(state.page==='pendant' && !state.busy){
+    if(state.page==='pendant' && !state.busy && !contJogActive){
       const oldPendant=JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]);
       await readPendant();
-      if(state.page==='pendant'&&!state.busy&&oldPendant!==JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]))render();
+      if(state.page==='pendant'&&!state.busy&&!contJogActive&&oldPendant!==JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]))render();
     }
     if(state.page==='files'&&machiningEnabled()&&!state.busy){
       await readJobs();

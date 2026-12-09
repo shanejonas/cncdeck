@@ -89,6 +89,8 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 
 		// Live Machining
 		"/machining/manual/{action}":        {"post"},
+		"/machining/manual/jog/stream":      {"get", "post"},
+		"/machining/manual/jog/stop":        {"post"},
 		"/machining/stock/probe":            {"post"},
 		"/machining/probe-routines/review":  {"post"},
 		"/machining/probe-routines/run":     {"post"},
