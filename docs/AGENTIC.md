@@ -159,7 +159,14 @@ cncdeck tool-library set 7 \
   --pitch 1.0 --pitch-min 0.5 --tip-angle 60 --single-form \
   --holder-diameter 16 --holder-length 25 --material carbide
 cncdeck tool-library delete 3
+cncdeck tool-library import tools.csv --mode merge --numbering by_kind --auto-assign
+cncdeck tool-library import "Makera O Flute Bits.tools" --mode merge --numbering by_kind --auto-assign
+cncdeck tool-library export --format json --out my-tools.json
+cncdeck tool-library export --format camtools --out my-tools.camtools
+cncdeck tool-library export --format csv --out my-tools.csv
 ```
+
+Bulk import (`POST /tool-library/import`, CLI `cncdeck tool-library import`, MCP `import_tool_library`) auto-detects **CNCdeck JSON**, **CamCraft `.camtools`**, **Fusion 360 `.tools`** (ZIP or JSON, converting inches to mm and Fusion half-angles `TA × 2`), and **CSV** (up to 4 MiB / 99 cutters). Supported numbering modes are `preserve`, `by_kind` (decade ranges `T1–T9` primary endmills, `T10–T19` >4 mm roughers/facemills, `T20–T29` ballnose, `T30–T39` chamfers/V-bits, `T40–T49` drills, `T50–T59` threadmills, `T60–T79` PCB/micro tools, `T80–T99` specialty), and `sequential`. Built-in probes (`T0`, `T999990`) are never deleted or overwritten by bulk imports.
 
 ## Multi-Tool Jobs and Arc/Helix Clearance
 

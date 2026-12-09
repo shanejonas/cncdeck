@@ -584,4 +584,136 @@ func TestAgenticHTTPMCPEndpoint(t *testing.T) {
 	if !strings.Contains(rpcOut.Result.Content[0].Text, `"simulator"`) {
 		t.Fatalf("expected simulator status, got: %s", rpcOut.Result.Content[0].Text)
 	}
+
+	// Call import_tool_library via MCP (dry_run and apply).
+	csvPayload := "number,name,kind,diameter_mm,stickout_mm\n15,MCP 4mm Endmill,endmill,4,22\n"
+	w = doJSON(t, h, http.MethodPost, "/mcp", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name": "import_tool_library",
+			"arguments": map[string]any{
+				"content":  csvPayload,
+				"filename": "mcp.csv",
+				"dry_run":  false,
+			},
+		},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /mcp tools/call import_tool_library: %d %s", w.Code, w.Body.String())
+	}
+	var rpcImportOut struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &rpcImportOut); err != nil || len(rpcImportOut.Result.Content) == 0 {
+		t.Fatalf("unexpected import_tool_library MCP response: %s", w.Body.String())
+	}
+	if !strings.Contains(rpcImportOut.Result.Content[0].Text, `"MCP 4mm Endmill"`) {
+		t.Fatalf("expected imported tool in MCP response: %s", rpcImportOut.Result.Content[0].Text)
+	}
+	if got, err := c.GetTool(15); err != nil || got.Name != "MCP 4mm Endmill" {
+		t.Fatalf("expected T15 persisted via MCP, got %+v err=%v", got, err)
+	}
+}
+
+func TestAgenticToolLibraryImportExportHTTP(t *testing.T) {
+	c := openTestSimController(t, simulator.Faults{})
+	h := (Server{Machine: c}).Handler()
+
+	// 1. Raw CSV upload via X-CNCdeck-Raw-Import header + query params (dry_run=true).
+	csvData := "number,name,kind,diameter_mm,flute_length_mm,stickout_mm,flutes,material\n" +
+		"1,3.175mm 2F Flat,endmill,3.175,12,22,2,carbide\n" +
+		"2,4mm Ballnose,ballnose,4,10,20,2,carbide\n"
+	req := httptest.NewRequest(http.MethodPost, "/tool-library/import?filename=shop.csv&mode=merge&dry_run=true", strings.NewReader(csvData))
+	req.Header.Set("Content-Type", "text/csv")
+	req.Header.Set("X-CNCdeck-Raw-Import", "1")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /tool-library/import dry-run: %d %s", w.Code, w.Body.String())
+	}
+	var res carvera.ToolImportResult
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.DryRun || res.Format != "csv" || res.Imported != 2 || res.Created != 2 {
+		t.Fatalf("unexpected dry-run result: %+v", res)
+	}
+	if _, err := c.GetTool(1); err == nil {
+		t.Fatal("dry-run import should not persist T1")
+	}
+
+	// 2. Apply CSV import via JSON ToolImportRequest body.
+	w = doJSON(t, h, http.MethodPost, "/tool-library/import", map[string]any{
+		"content":   csvData,
+		"filename":  "shop.csv",
+		"mode":      "merge",
+		"numbering": "preserve",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /tool-library/import JSON request: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.DryRun || res.Imported != 2 || res.Created != 2 {
+		t.Fatalf("unexpected import result: %+v", res)
+	}
+
+	// 3. Export in json, camtools, and csv formats and check headers.
+	for _, tc := range []struct {
+		query string
+		ct    string
+		fname string
+	}{
+		{"", "application/json", "cncdeck-tools.json"},
+		{"?format=json", "application/json", "cncdeck-tools.json"},
+		{"?format=camtools", "application/json", "cncdeck-tools.camtools"},
+		{"?format=csv", "text/csv; charset=utf-8", "cncdeck-tools.csv"},
+	} {
+		w = doJSON(t, h, http.MethodGet, "/tool-library/export"+tc.query, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET /tool-library/export%s: %d %s", tc.query, w.Code, w.Body.String())
+		}
+		if got := w.Header().Get("Content-Type"); got != tc.ct {
+			t.Fatalf("export%s Content-Type = %q, want %q", tc.query, got, tc.ct)
+		}
+		if got := w.Header().Get("Content-Disposition"); !strings.Contains(got, tc.fname) {
+			t.Fatalf("export%s Content-Disposition = %q, want filename %q", tc.query, got, tc.fname)
+		}
+	}
+
+	// 4. Direct raw Fusion 360 JSON posted with Content-Type: application/json and ?numbering=by_kind.
+	fusionBody := `{"data":[{"description":"M6 Single Form Thread Mill","type":"thread mill","unit":"mm","BMC":"carbide","geometry":{"DC":4.0,"LCF":12,"LB":24,"NOF":3,"TPN":0.5,"TPX":1.0,"NT":1,"thread-profile-angle":60}}]}`
+	req = httptest.NewRequest(http.MethodPost, "/tool-library/import?numbering=by_kind&mode=merge", strings.NewReader(fusionBody))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /tool-library/import direct fusion json: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Format != "fusion360-json" || res.Imported != 1 || len(res.Tools) != 1 || res.Tools[0].Number != 50 || !res.Tools[0].SingleForm {
+		t.Fatalf("unexpected fusion direct import result: %+v", res)
+	}
+
+	// 5. Invalid query param returns 400.
+	w = doJSON(t, h, http.MethodGet, "/tool-library/export?format=invalid", nil)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid export format, got %d", w.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/tool-library/import?dry_run=notabool", strings.NewReader(csvData))
+	req.Header.Set("X-CNCdeck-Raw-Import", "1")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid dry_run param, got %d", w.Code)
+	}
 }

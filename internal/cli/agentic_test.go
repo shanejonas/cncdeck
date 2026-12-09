@@ -203,6 +203,103 @@ func TestToolLibraryAndCribAliasCLI(t *testing.T) {
 	}
 }
 
+func TestToolLibraryImportExportCLI(t *testing.T) {
+	_, srv := startTestAPIServer(t)
+
+	csvFile := filepath.Join(t.TempDir(), "cutters.csv")
+	csvContent := "number,name,kind,diameter_mm,flute_length_mm,stickout_mm,flutes,material\n" +
+		"0,3.175mm Flat,endmill,3.175,12,22,2,carbide\n" +
+		"0,4mm Ballnose,ballnose,4.0,10,20,2,carbide\n"
+	if err := os.WriteFile(csvFile, []byte(csvContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run human output.
+	out, _, err := runCLI(t, false, "tool-library", "import", csvFile,
+		"--url", srv.URL,
+		"--mode", "merge",
+		"--numbering", "by_kind",
+		"--dry-run",
+	)
+	if err != nil {
+		t.Fatalf("tool-library import --dry-run failed: %v", err)
+	}
+	if !strings.Contains(out, "Tool library import (dry run)") || !strings.Contains(out, "3.175mm Flat") || !strings.Contains(out, "T20") {
+		t.Fatalf("unexpected dry-run CLI output:\n%s", out)
+	}
+
+	// Actual import in --json mode with --auto-assign and --start-number.
+	out, _, err = runCLI(t, true, "crib", "import", csvFile,
+		"--url", srv.URL,
+		"--mode", "merge",
+		"--numbering", "preserve",
+		"--auto-assign",
+		"--start-number", "5",
+	)
+	if err != nil {
+		t.Fatalf("crib import failed: %v", err)
+	}
+	var res carvera.ToolImportResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("unmarshal import result: %v\n%s", err, out)
+	}
+	if res.Imported != 2 || len(res.Tools) != 2 || res.Tools[0].Number != 5 || res.Tools[1].Number != 6 {
+		t.Fatalf("unexpected CLI import result: %+v", res)
+	}
+
+	// Export CSV directly to stdout.
+	csvOut, _, err := runCLI(t, false, "tool-library", "export", "--format", "csv", "--url", srv.URL)
+	if err != nil {
+		t.Fatalf("tool-library export --format csv failed: %v", err)
+	}
+	if !strings.Contains(csvOut, "number,name,kind,diameter_mm") || !strings.Contains(csvOut, "3.175mm Flat") {
+		t.Fatalf("unexpected CSV stdout export:\n%s", csvOut)
+	}
+
+	// Export camtools to file with --out.
+	outPath := filepath.Join(t.TempDir(), "shop.camtools")
+	out, _, err = runCLI(t, false, "tool-library", "export", "--format", "camtools", "--out", outPath, "--url", srv.URL)
+	if err != nil {
+		t.Fatalf("tool-library export --out failed: %v", err)
+	}
+	if !strings.Contains(out, "Tool library exported") || !strings.Contains(out, outPath) {
+		t.Fatalf("unexpected export --out summary:\n%s", out)
+	}
+	exportedBytes, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(exportedBytes), `"format": "camcraft-tools"`) || !strings.Contains(string(exportedBytes), "T5") {
+		t.Fatalf("unexpected exported camtools file:\n%s", string(exportedBytes))
+	}
+
+	// Verify --token override header on both import and export.
+	var lastAuth string
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(`{"format":"csv","mode":"merge","numbering":"preserve","dry_run":false,"imported":0,"created":0,"updated":0,"skipped":0,"deleted":0,"tools":[]}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"format":"cncdeck-tools","version":1,"tools":[]}`))
+	}))
+	defer authSrv.Close()
+
+	if _, _, err := runCLI(t, true, "tool-library", "import", csvFile, "--url", authSrv.URL, "--token", "secret-imp"); err != nil {
+		t.Fatalf("import --token failed: %v", err)
+	}
+	if lastAuth != "Bearer secret-imp" {
+		t.Fatalf("import Authorization = %q, want Bearer secret-imp", lastAuth)
+	}
+	if _, _, err := runCLI(t, false, "tool-library", "export", "--url", authSrv.URL, "--token", "secret-exp"); err != nil {
+		t.Fatalf("export --token failed: %v", err)
+	}
+	if lastAuth != "Bearer secret-exp" {
+		t.Fatalf("export Authorization = %q, want Bearer secret-exp", lastAuth)
+	}
+}
+
 func TestSetupSheetsCLI(t *testing.T) {
 	_, srv := startTestAPIServer(t)
 

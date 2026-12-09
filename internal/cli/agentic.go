@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -368,6 +369,118 @@ func (a *cli) toolLibraryCommand(args []string) error {
 			return errors.New("tool number must be an integer")
 		}
 		return a.apiRequest(*base, http.MethodDelete, "/tool-library/"+strconv.Itoa(num), nil, "", "tool-library-delete")
+
+	case "import":
+		f := a.flags("tool-library import")
+		base := f.String("url", "http://127.0.0.1:8080", "daemon URL")
+		token := f.String("token", "", "optional API bearer token (overrides CNCDECK_API_TOKEN)")
+		mode := f.String("mode", "merge", "import mode: merge, replace, or skip_existing")
+		numbering := f.String("numbering", "preserve", "numbering strategy: preserve, by_kind, or sequential")
+		autoAssign := f.Bool("auto-assign", false, "assign free 1–99 slots to missing or duplicate tool numbers")
+		startNumber := f.Int("start-number", 1, "starting tool number for sequential or auto-assigned slots (1–99)")
+		dryRun := f.Bool("dry-run", false, "preview import without modifying the tool library")
+		if err := parseFlags(f, rest); err != nil {
+			return err
+		}
+		if f.NArg() != 1 {
+			return errors.New("tool-library import requires FILE")
+		}
+		filePath := f.Arg(0)
+		const maxImportBytes = 4 << 20 // 4 MiB
+		file, err := os.Open(filePath)
+		if err != nil {
+			return err
+		}
+		raw, err := io.ReadAll(io.LimitReader(file, maxImportBytes+1))
+		_ = file.Close()
+		if err != nil {
+			return err
+		}
+		if len(raw) > maxImportBytes {
+			return fmt.Errorf("%s exceeds %d byte limit", filePath, maxImportBytes)
+		}
+
+		q := url.Values{}
+		q.Set("filename", filepath.Base(filePath))
+		if v := strings.TrimSpace(*mode); v != "" {
+			q.Set("mode", v)
+		}
+		if v := strings.TrimSpace(*numbering); v != "" {
+			q.Set("numbering", v)
+		}
+		if *autoAssign {
+			q.Set("auto_assign_numbers", "true")
+		}
+		if *startNumber != 1 {
+			q.Set("start_number", strconv.Itoa(*startNumber))
+		}
+		if *dryRun {
+			q.Set("dry_run", "true")
+		}
+		endpoint := "/tool-library/import?" + q.Encode()
+
+		req, err := http.NewRequest(http.MethodPost, strings.TrimRight(*base, "/")+endpoint, bytes.NewReader(raw))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("X-CNCdeck-Raw-Import", "1")
+		tok := strings.TrimSpace(*token)
+		if tok == "" {
+			tok = appconfig.APIToken()
+		}
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		httpClient := &http.Client{Timeout: 3 * time.Minute}
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return connectionError(*base, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+			return apiError(resp.StatusCode, b)
+		}
+		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		if err != nil {
+			return err
+		}
+		return a.printBytes("tool-library-import", respBytes)
+
+	case "export":
+		f := a.flags("tool-library export")
+		base := f.String("url", "http://127.0.0.1:8080", "daemon URL")
+		token := f.String("token", "", "optional API bearer token (overrides CNCDECK_API_TOKEN)")
+		format := f.String("format", "json", "export format: json, camtools, or csv")
+		outFile := f.String("out", "", "write exported tool library to FILE instead of stdout")
+		if err := parseFlags(f, rest); err != nil {
+			return err
+		}
+		if f.NArg() != 0 {
+			return errors.New("unexpected arguments")
+		}
+		fmtName := strings.TrimSpace(*format)
+		if fmtName == "" {
+			fmtName = "json"
+		}
+		endpoint := "/tool-library/export?format=" + url.QueryEscape(fmtName)
+		data, _, err := a.apiRequestRawWithToken(*base, *token, http.MethodGet, endpoint, nil, "")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(*outFile) != "" {
+			if err := os.WriteFile(*outFile, data, 0o644); err != nil {
+				return err
+			}
+			return a.print("tool-library-export", map[string]any{
+				"format": fmtName,
+				"out":    *outFile,
+				"bytes":  len(data),
+			})
+		}
+		_, err = a.stdout().Write(data)
+		return err
 
 	default:
 		return fmt.Errorf("unknown tool-library subcommand %q; use 'cncdeck tool-library --help'", sub)

@@ -810,6 +810,57 @@ func (s *Server) registerTools() {
 	)
 
 	s.addTool(
+		"import_tool_library",
+		"Bulk import tools into the CNCdeck tool library from Fusion 360 JSON, CamCraft .camtools JSON, CNCdeck JSON, or CSV text. Supports dry-run preview and leaves built-in probes T0 and T999990 untouched.",
+		objSchema(map[string]any{
+			"content": map[string]any{
+				"type":        "string",
+				"description": "Tool library file content (Fusion 360 JSON, CamCraft .camtools JSON, CNCdeck JSON, or CSV).",
+			},
+			"filename": map[string]any{
+				"type":        "string",
+				"description": "Optional source filename hint (for example tools.json, shop.camtools, or cutters.csv).",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"enum":        []string{"merge", "replace", "skip_existing"},
+				"description": "Import mode: merge (default), replace, or skip_existing.",
+			},
+			"numbering": map[string]any{
+				"type":        "string",
+				"enum":        []string{"preserve", "by_kind", "sequential"},
+				"description": "Slot numbering strategy: preserve (default), by_kind, or sequential.",
+			},
+			"auto_assign_numbers": map[string]any{
+				"type":        "boolean",
+				"description": "When true in preserve mode, assign free 1–99 slots to missing, out-of-range, or duplicate tool numbers.",
+			},
+			"start_number": map[string]any{
+				"type":        "integer",
+				"description": "Starting slot number (1–99) for sequential or auto-assigned numbering.",
+			},
+			"dry_run": map[string]any{
+				"type":        "boolean",
+				"description": "When true, validate and preview imported tools without modifying the persisted library.",
+			},
+		}, "content"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var req carvera.ToolImportRequest
+			if err := decodeArgs(raw, &req); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			res, err := s.ctrl.ImportTools(req)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(res)
+		},
+	)
+
+	s.addTool(
 		"save_setup_sheet",
 		"Create or update a multi-operation machining setup sheet.",
 		objSchema(map[string]any{

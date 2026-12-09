@@ -20,6 +20,100 @@ func (s Server) agenticRoutes(mux *http.ServeMux) {
 		v, err := s.Machine.ListTools()
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /tool-library/export", func(w http.ResponseWriter, r *http.Request) {
+		data, contentType, filename, err := s.Machine.ExportTools(r.URL.Query().Get("format"))
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("POST /tool-library/import", func(w http.ResponseWriter, r *http.Request) {
+		const maxImportBytes = 4 << 20 // 4 MiB
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxImportBytes))
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		q := r.URL.Query()
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if semi := strings.IndexByte(ct, ';'); semi >= 0 {
+			ct = strings.TrimSpace(ct[:semi])
+		}
+
+		isRaw := r.Header.Get("X-CNCdeck-Raw-Import") == "1" ||
+			q.Get("filename") != "" ||
+			(ct != "" && ct != "application/json")
+
+		var req carvera.ToolImportRequest
+		if !isRaw {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.DisallowUnknownFields()
+			var decoded carvera.ToolImportRequest
+			if err := dec.Decode(&decoded); err == nil {
+				var trailing any
+				if err := dec.Decode(&trailing); err == io.EOF {
+					req = decoded
+				} else if ct == "application/json" {
+					respond(w, nil, errors.New("expected exactly one JSON object"))
+					return
+				} else {
+					isRaw = true
+				}
+			} else if ct == "application/json" && !json.Valid(raw) {
+				respond(w, nil, err)
+				return
+			} else {
+				// Direct JSON tool library upload (e.g. .camtools, Fusion 360 JSON, CNCdeck export)
+				// or raw non-JSON file without Content-Type header.
+				isRaw = true
+			}
+		}
+
+		if isRaw {
+			req.Data = raw
+		}
+
+		if v := q.Get("filename"); v != "" && req.Filename == "" {
+			req.Filename = v
+		}
+		if v := q.Get("mode"); v != "" && req.Mode == "" {
+			req.Mode = v
+		}
+		if v := q.Get("numbering"); v != "" && req.Numbering == "" {
+			req.Numbering = v
+		}
+		if v := q.Get("auto_assign_numbers"); v != "" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				respond(w, nil, errors.New("auto_assign_numbers must be a boolean"))
+				return
+			}
+			req.AutoAssignNumbers = b
+		}
+		if v := q.Get("start_number"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				respond(w, nil, errors.New("start_number must be an integer"))
+				return
+			}
+			req.StartNumber = n
+		}
+		if v := q.Get("dry_run"); v != "" {
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				respond(w, nil, errors.New("dry_run must be a boolean"))
+				return
+			}
+			req.DryRun = b
+		}
+
+		res, err := s.Machine.ImportTools(req)
+		respond(w, res, err)
+	})
 	mux.HandleFunc("GET /tool-library/{number}", func(w http.ResponseWriter, r *http.Request) {
 		num, err := strconv.Atoi(r.PathValue("number"))
 		if err != nil {

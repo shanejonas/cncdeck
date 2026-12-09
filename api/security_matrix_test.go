@@ -127,6 +127,14 @@ func TestTokenAuthAcrossAllWaveRoutes(t *testing.T) {
 		}, false},
 		{"approvals-list", http.MethodGet, "/approvals", nil, false},
 		{"tool-library-list", http.MethodGet, "/tool-library", nil, false},
+		{"tool-library-export", http.MethodGet, "/tool-library/export", nil, false},
+		{"tool-library-import", http.MethodPost, "/tool-library/import", map[string]any{
+			"dry_run": true,
+			"tools": []map[string]any{{
+				"number": 1, "name": "Auth Check Endmill", "kind": "endmill",
+				"diameter_mm": 3.175, "stickout_mm": 19,
+			}},
+		}, false},
 		{"setup-sheets-list", http.MethodGet, "/setup-sheets", nil, false},
 
 		// Vacuum & telemetry

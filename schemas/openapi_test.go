@@ -74,6 +74,8 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 
 		// Tool Library, Autonomy, Approvals, Setup Sheets
 		"/tool-library":                       {"get"},
+		"/tool-library/export":                {"get"},
+		"/tool-library/import":                {"post"},
 		"/tool-library/{number}":              {"get", "put", "delete"},
 		"/autonomy":                           {"get", "put"},
 		"/autonomy/evaluate":                  {"post"},
@@ -179,6 +181,7 @@ func TestOpenAPIRequiredComponentsRefsAndUniqueOperationIDs(t *testing.T) {
 
 	requiredSchemas := []string{
 		"ToolDefinition",
+		"ToolImportResult",
 		"AutonomyPolicy",
 		"Proposal",
 		"CutSimResult",

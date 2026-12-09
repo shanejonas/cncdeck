@@ -36,7 +36,7 @@ const pages = {
   metrology:['Metrology & auto-leveling','Calibrate the 3D probe, measure stock skew, run first-article inspection, and warp G-code to Z height maps.'],
   pendant:['Shop-floor pendant','Touchscreen & gamepad cockpit for jogging, EXT vacuum, overrides, and live agent approvals.'],
 };
-const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,gcodeRotateDraft:{},gcodeRotateResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolImportResult:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,gcodeRotateDraft:{},gcodeRotateResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='';
@@ -1120,6 +1120,63 @@ document.addEventListener('click',event=>{
         notify(`Deleted T${num} from tool library.`);
       }
     }
+    if(action==='import-tool-library'){
+      const file=$('#tl-import-file')?.files?.[0];
+      if(!file) throw new Error('Choose a .json, .camtools, .tools, or .csv file first.');
+      const mode=$('#tl-import-mode')?.value||'merge';
+      const numbering=$('#tl-import-numbering')?.value||'preserve';
+      const autoAssign=$('#tl-import-auto-assign')?.checked ?? true;
+      state.toolImportAutoAssign=autoAssign;
+      if(mode==='replace' && !await confirmAction('Replace all cutters?','Existing cutters T1–T99 will be replaced by the imported file. Built-in probes T0 and T999990 are kept.')) return;
+      const params=new URLSearchParams({
+        filename:file.name||'tools',
+        mode,
+        numbering,
+        auto_assign_numbers:autoAssign?'true':'false',
+        dry_run:'false',
+      });
+      const res=await fetch('/tool-library/import?'+params.toString(),{
+        method:'POST',
+        headers:{...headers(),'X-CNCdeck-Raw-Import':'1','Content-Type':'application/octet-stream'},
+        body:file,
+        credentials:'omit',
+        redirect:'error',
+        signal:AbortSignal.timeout(120000),
+      });
+      if(res.status===401){showLogin();throw new Error('The API token was not accepted. Enter the token configured on the daemon.');}
+      const text=await res.text();
+      let data; try{data=JSON.parse(text);}catch{data=null;}
+      if(!res.ok){const error=new Error(data?.error||text.trim()||`Import failed (${res.status})`);error.status=res.status;throw error;}
+      state.toolImportResult=data;
+      state.toolImportOpen=true;
+      await readToolLibrary();
+      const imported=Number(data?.imported||0), created=Number(data?.created||0), updated=Number(data?.updated||0), skipped=Number(data?.skipped||0);
+      const parts=[`${created} created`,`${updated} updated`];
+      if(skipped>0) parts.push(`${skipped} skipped`);
+      notify(`Imported ${imported} tool${imported===1?'':'s'} (${parts.join(', ')}).`);
+    }
+    if(action==='export-tool-library'){
+      const format=b.dataset.format||'json';
+      const fallbackNames={json:'cncdeck-tools.json',camtools:'cncdeck-tools.camtools',csv:'cncdeck-tools.csv'};
+      const res=await fetch(`/tool-library/export?format=${encodeURIComponent(format)}`,{
+        headers:headers(),
+        credentials:'omit',
+        redirect:'error',
+        signal:AbortSignal.timeout(120000),
+      });
+      if(res.status===401){showLogin();throw new Error('The API token was not accepted. Enter the token configured on the daemon.');}
+      if(!res.ok){
+        const text=await res.text();
+        let data; try{data=JSON.parse(text);}catch{data=null;}
+        throw new Error(data?.error||text.trim()||`Export failed (${res.status})`);
+      }
+      const disp=res.headers.get('Content-Disposition')||'';
+      const match=disp.match(/filename="?([^";]+)"?/i);
+      const filename=match?.[1]||fallbackNames[format]||'cncdeck-tools.json';
+      const blob=await res.blob();
+      saveFile(filename,blob,blob.type||'application/octet-stream');
+      notify(`Exported ${filename}.`);
+    }
     if(action==='delete-setup-sheet'){
       const sheet=state.setupSheets.find(s=>s.id===b.dataset.id);
       if(await confirmAction('Delete setup sheet?',`Delete "${sheet?.name||b.dataset.id}" and its operation checklist?`)){
@@ -1195,10 +1252,16 @@ document.addEventListener('toggle',event=>{
   if(detail.id==='watchdog-config-details'){
     drafts.set('watchdog-config-details',detail.open);
   }
+  if(detail.id==='tool-import-panel'){
+    state.toolImportOpen=detail.open;
+  }
 },true);
 document.addEventListener('change',event=>{
   const t=event.target;
   if(chatterMonitor.handleInputOrChange(t,'change')) return;
+  if(t.id==='tl-import-auto-assign'){
+    state.toolImportAutoAssign=t.checked;
+  }
   if(t.id==='tl-kind'){
     const det=$('#tl-threadmill-details');
     if(det && ['threadmill','chamfer','vbit','drill'].includes(t.value)) det.open=true;

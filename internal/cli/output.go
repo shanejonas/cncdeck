@@ -731,6 +731,42 @@ func humanOutput(command string, v any) string {
 	case "tool-library-delete":
 		h.line("Tool library entry deleted")
 		h.row("Deleted", m["deleted"])
+	case "tool-library-import":
+		if m["dry_run"] == true {
+			h.line("Tool library import (dry run)")
+		} else {
+			h.line("Tool library import")
+		}
+		h.row("Format", m["format"])
+		h.row("Mode", m["mode"])
+		h.row("Numbering", m["numbering"])
+		h.row("Imported", m["imported"])
+		h.row("Created", m["created"])
+		h.row("Updated", m["updated"])
+		h.row("Skipped", m["skipped"])
+		h.row("Deleted", m["deleted"])
+		h.notes("Warnings", m["warnings"])
+		if tools := array(m["tools"]); len(tools) > 0 {
+			var rows [][]string
+			for _, item := range tools {
+				t := object(item)
+				rows = append(rows, []string{
+					"T" + value(t["number"]),
+					value(t["name"]),
+					value(t["kind"]),
+					value(t["diameter_mm"]),
+					value(t["stickout_mm"]),
+					value(t["flutes"]),
+				})
+			}
+			h.line("")
+			h.table([]string{"TOOL", "NAME", "KIND", "DIAMETER (mm)", "STICKOUT (mm)", "FLUTES"}, rows)
+		}
+	case "tool-library-export":
+		h.line("Tool library exported")
+		h.row("Format", m["format"])
+		h.row("File", m["out"])
+		h.row("Bytes", m["bytes"])
 	case "setup-sheets-list":
 		h.line("Setup sheets")
 		var rows [][]string
@@ -1362,7 +1398,7 @@ Usage: cncdeck [--json] COMMAND [options]
   tools, tlo          Tool length offsets and probe/setter observations
   tool-check          Compare --tool and optional --tlo expectations
   probe-check         Check --tool and --probe-type without probing movement
-  tool-library        list | show | set | delete (alias: crib)
+  tool-library        list | show | set | delete | import | export (alias: crib)
   autonomy            show | set agent autonomy policy
   approvals           list | show | approve | reject agent action proposals
   setup-sheets        list | show | save | delete | op
@@ -1420,7 +1456,7 @@ HTTP API responses keep their structured format regardless of CLI output mode.
 			"firmware":     "check       Query pending updates (--source community|official)\ndownload    Download a release into the local cache\ninstall ID  Install a cached release in firmware maintenance mode\noperations  Show installation history\nverify ID   Reinspect an uncertain installation without replay\n",
 			"autonomy":     "show         Show current agent autonomy policy\nset          Update policy (--level LEVEL [--max-jog MM] [--allow-feed-override=bool] [--allow-mdi=bool])\n",
 			"approvals":    "list         List approval proposals (--state STATE)\nshow ID      Show proposal details\napprove ID   Approve and execute a pending proposal (--by NAME --note TEXT)\nreject ID    Reject a pending proposal (--by NAME --note TEXT)\n",
-			"tool-library": "list          List all tool definitions in the library\nshow NUMBER   Show one tool definition (0, 1–99, or 999990)\nset NUMBER    Create or update a tool (--name --kind --diameter --stickout ...)\ndelete NUMBER Delete a cutter from the library (1–99)\n",
+			"tool-library": "list          List all tool definitions in the library\nshow NUMBER   Show one tool definition (0, 1–99, or 999990)\nset NUMBER    Create or update a tool (--name --kind --diameter --stickout ...)\ndelete NUMBER Delete a cutter from the library (1–99)\nimport FILE   Bulk import tools from Fusion 360 .tools/.json, CamCraft .camtools, CNCdeck JSON, or CSV\nexport        Export tools (--format json|camtools|csv [--out FILE])\n",
 			"setup-sheets": "list              List multi-operation setup sheets\nshow ID           Show one setup sheet and its operations\nsave FILE.json    Create or update a setup sheet from JSON\ndelete ID         Delete a setup sheet\nop SHEET OP       Update an operation (--status STATUS [--job ID] [--notes TEXT])\n",
 			"machining":    "setup                               Show latest stock, G54, and tool-change setup state\njog --axis X|Y|Z --distance MM --confirm [--key KEY]  Run a machine-coordinate jog\nhome --confirm [--key KEY]          Run the firmware homing cycle\nclear-alarm --confirm [--key KEY]   Unlock the controller after E-stop release\next --on|--off --confirm [--key KEY] Toggle the Carvera EXT output\ntool prepare TOOL --confirm         Start native tool change or length calibration\ntool calibrate TOOL --confirm       Measure active tool length offset\ntool confirm                        Confirm manual tool installation and continue\nstock review --revision N [--y-buffer MM]  Review stock probing plan\nstock probe --review ID --confirm   Run reviewed stock probing sequence\nstock set-origin --measurement ID --confirm  Write and verify G54 origin\nstock replace --revision N          Invalidate stock measurements for new stock\nprobe review FILE.json              Review a general probing routine spec\nprobe run --review ID --confirm     Run a reviewed general probing routine\noverride --feed PCT | --spindle PCT Set live feed (10–200%) or spindle (50–150%) override\nmdi --confirm [--allow-spindle] CMD Execute a single validated G-code line\njob review JOB_ID                   Review a prepared job against live setup\njob start --review ID --confirm [--key KEY] JOB_ID  Start a reviewed job\n",
 			"vacuum":       "status                              Show EXT relay state, firmware auto_ext_out, policy, and cooldown\non [--key KEY]                      Turn EXT SSR output on\noff [--key KEY]                     Turn EXT SSR output off\npolicy [--auto-ext=bool] [--cooldown SEC] [--pause-on-tool-change=bool] [--power PCT]  Update EXT vacuum policy\n",

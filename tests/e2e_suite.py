@@ -1026,6 +1026,7 @@ def scenario_metrology_tools_sheets(pw) -> None:
             # 1. #tools: expected tool/TLO check + constant input failure + T3 flat endmill + T8 single-form threadmill + edit/delete
             page.goto(f"{base}/#tools")
             expect(page.get_by_role("heading", name="Tool library (Crib)")).to_be_visible()
+            expect(page.locator(".tool-library-panel table")).to_contain_text("Wired Z Probe")
 
             page.get_by_label("Expected tool", exact=True).fill("1")
             page.get_by_label("Expected TLO (mm, optional)").fill("0")
@@ -1076,6 +1077,45 @@ def scenario_metrology_tools_sheets(pw) -> None:
             page.locator("#confirm-yes").click()
             expect(page.locator("main")).not_to_contain_text("1/8 in 2F Flat Endmill")
             expect(page.locator("main")).to_contain_text("M6x1 Single-Form Threadmill")
+
+            # Bulk import 3 tools from CSV with by_kind decade numbering, then export JSON
+            page.locator("#tool-import-panel > summary").click()
+            expect(page.locator("#tl-import-file")).to_be_visible()
+            csv_payload = (
+                "number,name,kind,diameter_mm,flute_length_mm,stickout_mm,flutes,holder_diameter_mm,holder_length_mm,material\n"
+                ",3.175mm 2F Flat Endmill,endmill,3.175,12,22,2,16,30,carbide\n"
+                ",3mm 2F Ballnose,ballnose,3,12,22,2,16,30,carbide\n"
+                ",4.2mm Carbide Drill,drill,4.2,24,35,2,16,30,carbide\n"
+            ).encode("utf-8")
+            page.locator("#tl-import-file").set_input_files(
+                {"name": "shop-crib.csv", "mimeType": "text/csv", "buffer": csv_payload}
+            )
+            page.locator("#tl-import-numbering").select_option("by_kind")
+            page.locator('[data-action="import-tool-library"]').click()
+            expect(page.locator("#tl-import-result")).to_contain_text("Imported 3 tools", timeout=8000)
+
+            tool_table = page.locator(".tool-library-panel table")
+            expect(tool_table).to_contain_text("3.175mm 2F Flat Endmill")
+            expect(tool_table).to_contain_text("3mm 2F Ballnose")
+            expect(tool_table).to_contain_text("4.2mm Carbide Drill")
+
+            with page.expect_download() as tools_dl:
+                page.locator('[data-action="export-tool-library"][data-format="json"]').click()
+            assert tools_dl.value.suggested_filename == "cncdeck-tools.json"
+            exported_raw = json.loads(Path(tools_dl.value.path()).read_text())
+            exported_tools = exported_raw if isinstance(exported_raw, list) else exported_raw.get("tools", [])
+            by_name = {t["name"]: t for t in exported_tools}
+            assert "3.175mm 2F Flat Endmill" in by_name, exported_tools
+            assert "3mm 2F Ballnose" in by_name, exported_tools
+            assert "4.2mm Carbide Drill" in by_name, exported_tools
+            n_endmill = by_name["3.175mm 2F Flat Endmill"]["number"]
+            n_ballnose = by_name["3mm 2F Ballnose"]["number"]
+            n_drill = by_name["4.2mm Carbide Drill"]["number"]
+            assert n_endmill == 1, f"Expected <=4mm endmill at T1, got T{n_endmill}"
+            assert n_ballnose == 20 and n_drill == 40, (n_ballnose, n_drill)
+            expect(tool_table.locator("tr", has_text="3.175mm 2F Flat Endmill")).to_contain_text(f"T{n_endmill}")
+            expect(tool_table.locator("tr", has_text="3mm 2F Ballnose")).to_contain_text(f"T{n_ballnose}")
+            expect(tool_table.locator("tr", has_text="4.2mm Carbide Drill")).to_contain_text(f"T{n_drill}")
 
             # 2. #setup-sheets: create multi-op setup sheet and verify persistence across reload
             page.locator('nav a[href="#setup-sheets"]').click()

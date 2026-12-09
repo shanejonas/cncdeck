@@ -162,6 +162,40 @@ function toolEditorForm(draft) {
   </form>`;
 }
 
+const IMPORT_FORMAT_LABELS = {
+  'cncdeck-json': 'CNCdeck JSON',
+  'camcraft-tools': 'CamCraft .camtools',
+  fusion360: 'Fusion 360 .tools',
+  'fusion360-tools': 'Fusion 360 .tools',
+  'fusion360-json': 'Fusion 360 .tools',
+  'fusion360-zip': 'Fusion 360 .tools',
+  csv: 'CSV',
+};
+
+function toolImportResultBox(result) {
+  if (!result) return '';
+  const formatLabel = IMPORT_FORMAT_LABELS[result.format] || result.format || 'file';
+  const imported = Number(result.imported || 0);
+  const created = Number(result.created || 0);
+  const updated = Number(result.updated || 0);
+  const skipped = Number(result.skipped || 0);
+  const deleted = Number(result.deleted || 0);
+  const counts = [`${created} created`, `${updated} updated`, `${skipped} skipped`];
+  if (deleted > 0) counts.push(`${deleted} deleted`);
+  const warnings = Array.isArray(result.warnings) ? result.warnings : [];
+  const warningHtml = warnings.length
+    ? `<ul class="bullet-list">${warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>`
+    : '';
+  return `<div id="tl-import-result" class="result tl-import-result${warnings.length ? ' has-warnings' : ''}">
+    <div class="tl-import-result-head">
+      <strong>Imported ${esc(imported)} tool${imported === 1 ? '' : 's'}</strong>
+      <span class="badge neutral">${esc(formatLabel)}</span>
+    </div>
+    <p class="fine tl-import-counts">${esc(counts.join(' · '))}</p>
+    ${warningHtml}
+  </div>`;
+}
+
 export function toolLibraryPanel(state, {fmt, date}) {
   const tools = state.toolLibrary || [];
   const rows = tools.map(t => {
@@ -197,6 +231,47 @@ export function toolLibraryPanel(state, {fmt, date}) {
     </tr>`;
   }).join('');
 
+  const importOpen = !!state.toolImportOpen || !!state.toolImportResult;
+  const autoAssign = state.toolImportAutoAssign !== false;
+  const importPanel = `<details id="tool-import-panel" class="tl-import-panel"${importOpen ? ' open' : ''}>
+    <summary>Import &amp; export tools (JSON, .camtools, Fusion 360 .tools, CSV)</summary>
+    <div class="tl-import-body">
+      <div class="form-grid three">
+        <div>
+          <label for="tl-import-file">Tool library file</label>
+          <input id="tl-import-file" type="file" accept=".json,.camtools,.tools,.csv">
+        </div>
+        <div>
+          <label for="tl-import-mode">Import mode</label>
+          <select id="tl-import-mode">
+            <option value="merge">Merge (update matching numbers)</option>
+            <option value="skip_existing">Skip existing numbers</option>
+            <option value="replace">Replace all cutters (T1–T99)</option>
+          </select>
+        </div>
+        <div>
+          <label for="tl-import-numbering">Tool numbering</label>
+          <select id="tl-import-numbering">
+            <option value="preserve">Keep file tool numbers</option>
+            <option value="by_kind">Organize by kind (T1–T99 decades)</option>
+            <option value="sequential">Sequential from #1</option>
+          </select>
+        </div>
+      </div>
+      <label class="inline-check">
+        <input id="tl-import-auto-assign" type="checkbox"${autoAssign ? ' checked' : ''}>
+        <span>Auto-assign missing or duplicate numbers</span>
+      </label>
+      <div class="actions tl-import-actions">
+        <button type="button" data-action="import-tool-library">Import file</button>
+        <button type="button" class="secondary" data-action="export-tool-library" data-format="json">Export JSON</button>
+        <button type="button" class="secondary" data-action="export-tool-library" data-format="camtools">Export .camtools</button>
+        <button type="button" class="secondary" data-action="export-tool-library" data-format="csv">Export CSV</button>
+      </div>
+      ${toolImportResultBox(state.toolImportResult)}
+    </div>
+  </details>`;
+
   const tableHtml = tools.length
     ? `<div class="table-wrap"><table>
         <thead><tr><th>Tool</th><th>Name &amp; kind</th><th>Cutter</th><th>Holder</th><th>Last TLO</th><th>Usage</th><th>Actions</th></tr></thead>
@@ -210,6 +285,7 @@ export function toolLibraryPanel(state, {fmt, date}) {
       <button type="button" data-action="new-tool-def">Add tool</button>
     </div>
     <p>Stored cutter and probe geometry feeds automatic job review clearance envelopes and records TLO history.</p>
+    ${importPanel}
     ${toolEditorForm(state.toolDraft)}
     ${tableHtml}
   </section>`;

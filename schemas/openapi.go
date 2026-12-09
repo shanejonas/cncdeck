@@ -903,6 +903,59 @@ func buildPaths() map[string]any {
 				nil, nil,
 				map[string]any{"200": jsonResponse("Tool library entries", arrayOf(schemaRef("ToolDefinition")))}),
 		},
+		"/tool-library/export": map[string]any{
+			"get": op("Tool Library", "exportToolLibrary", "Export the CNCdeck tool library",
+				"Exports the tool library in CNCdeck JSON (default), CamCraft .camtools JSON, or RFC 4180 CSV format.",
+				[]map[string]any{
+					queryParam("format", "Export format (default json)", false, map[string]any{
+						"type": "string",
+						"enum": []string{"json", "camtools", "csv"},
+					}),
+				},
+				nil,
+				map[string]any{
+					"200": map[string]any{
+						"description": "Exported tool library document",
+						"content": map[string]any{
+							"application/json": map[string]any{
+								"schema": freeObject(),
+							},
+							"text/csv": map[string]any{
+								"schema": stringType(),
+							},
+						},
+					},
+				}),
+		},
+		"/tool-library/import": map[string]any{
+			"post": op("Tool Library", "importToolLibrary", "Bulk import tools into the CNCdeck tool library",
+				"Imports cutters from Fusion 360 .tools ZIP archives, Fusion 360 JSON, CamCraft .camtools JSON, CNCdeck JSON, or CSV (up to 4 MiB). Supports dry-run preview and merge, replace, or skip_existing modes while leaving built-in probes T0 and T999990 untouched.",
+				[]map[string]any{
+					headerParam("X-CNCdeck-Raw-Import", "Set to 1 to treat the request body as raw file bytes", false, stringType()),
+					queryParam("filename", "Optional source filename hint; when set, request body is treated as raw file bytes", false, stringType()),
+					queryParam("mode", "Import mode: merge (default), replace, or skip_existing", false, map[string]any{
+						"type": "string",
+						"enum": []string{"merge", "replace", "skip_existing"},
+					}),
+					queryParam("numbering", "Slot numbering strategy: preserve (default), by_kind, or sequential", false, map[string]any{
+						"type": "string",
+						"enum": []string{"preserve", "by_kind", "sequential"},
+					}),
+					queryParam("auto_assign_numbers", "Assign free 1–99 slots to missing or duplicate tool numbers when numbering=preserve", false, boolType()),
+					queryParam("start_number", "Starting slot number (1–99) for sequential or auto-assigned numbering", false, integerType()),
+					queryParam("dry_run", "When true, validate and preview the import without persisting changes", false, boolType()),
+				},
+				map[string]any{
+					"description": "JSON ToolImportRequest payload or raw .tools ZIP, .camtools, .json, or .csv file bytes (up to 4 MiB)",
+					"required":    true,
+					"content": map[string]any{
+						"application/json":         map[string]any{"schema": freeObject()},
+						"application/octet-stream": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
+						"text/csv":                 map[string]any{"schema": stringType()},
+					},
+				},
+				map[string]any{"200": jsonResponse("Tool import result or dry-run preview", schemaRef("ToolImportResult"))}),
+		},
 		"/tool-library/{number}": map[string]any{
 			"get": op("Tool Library", "getToolDefinition", "Get a tool definition by number",
 				"Returns a single tool library entry (0 = wired Z probe, 1–99 = cutters, 999990 = 3D probe).",
@@ -1771,6 +1824,24 @@ func buildSchemas() map[string]any {
 				"usage_seconds":        numberType(),
 				"job_count":            integerType(),
 				"updated_at":           map[string]any{"type": "string", "format": "date-time"},
+			},
+		},
+		"ToolImportResult": map[string]any{
+			"type":        "object",
+			"description": "Result or dry-run preview of a bulk tool library import.",
+			"required":    []string{"format", "mode", "numbering", "dry_run", "imported", "created", "updated", "skipped", "deleted", "tools"},
+			"properties": map[string]any{
+				"format":    stringType(),
+				"mode":      map[string]any{"type": "string", "enum": []string{"merge", "replace", "skip_existing"}},
+				"numbering": map[string]any{"type": "string", "enum": []string{"preserve", "by_kind", "sequential"}},
+				"dry_run":   boolType(),
+				"imported":  integerType(),
+				"created":   integerType(),
+				"updated":   integerType(),
+				"skipped":   integerType(),
+				"deleted":   integerType(),
+				"warnings":  arrayOf(stringType()),
+				"tools":     arrayOf(schemaRef("ToolDefinition")),
 			},
 		},
 		"AutonomyPolicy": map[string]any{
