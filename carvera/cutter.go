@@ -107,15 +107,19 @@ func (c *Controller) changeCutter(ctx context.Context, before ToolInspection, to
 	last := ""
 	startDeadline := time.Now().Add(10 * time.Second)
 	for {
+		pollWait := 250 * time.Millisecond
+		if last == "Tool" {
+			pollWait = 500 * time.Millisecond
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(pollWait):
 		}
 		if c.haltEpoch.Load() != epoch {
 			return nil, ErrHalted
 		}
-		status, err := c.Refresh(ctx)
+		status, err := c.toolChangeRefresh(ctx, g, epoch)
 		if err != nil {
 			return nil, err
 		}
@@ -157,6 +161,21 @@ func (c *Controller) changeCutter(ctx context.Context, before ToolInspection, to
 			last = r.State
 		}
 	}
+}
+
+func (c *Controller) toolChangeRefresh(ctx context.Context, generation, epoch uint64) (Status, error) {
+	waitLimit := max(15*time.Second, c.cfg.Timeout)
+	pollCtx, cancel := context.WithTimeout(ctx, waitLimit)
+	defer cancel()
+	retryEvery := min(1500*time.Millisecond, waitLimit/3)
+	err := c.session.transaction(pollCtx, func(t *transaction) error {
+		c.trackHalt(t)
+		if t.generation != generation || t.haltEpoch != epoch {
+			return ErrDisconnected
+		}
+		return c.queryStatusWithRetry(t, retryEvery)
+	})
+	return c.Status(), err
 }
 
 func (c *Controller) ConfirmCutter(ctx context.Context, confirmed bool) (map[string]bool, error) {

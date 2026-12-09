@@ -52,7 +52,7 @@ export function toolProgress(cutter, allowHalt = true) {
     const target = cutter.result.tool;
     const probe = isProbeTool(target);
     const name = target===0?'the wired probe':target===999990?'the 3D probe':'T'+target;
-    return `<p role="status">Install ${name}.</p><div class="actions"><button data-action="finish-cutter">${probe?'Probe installed':'Cutter installed'}</button>${halt}</div>`;
+    return `<p role="status">Install ${name}, then confirm below or press the button on the mill.</p><div class="actions"><button data-action="finish-cutter">${probe?'Probe installed':'Cutter installed'}</button>${halt}</div>`;
   }
   if (cutter?.state === 'running') return `<p role="status">Preparing tool…</p>${halt}`;
   return '';

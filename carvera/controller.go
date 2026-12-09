@@ -680,22 +680,45 @@ func (c *Controller) fresh(t *transaction) error {
 		}
 	}
 }
-func (c *Controller) Refresh(ctx context.Context) (Status, error) {
-	ctx, cancel := c.timeout(ctx)
-	defer cancel()
-	err := c.session.transaction(ctx, func(t *transaction) error {
-		if err := c.dispatch(ctx, t, queryStatus, ""); err != nil {
-			return err
-		}
-		for {
-			f, e := t.next()
-			if e != nil {
-				return e
+func (c *Controller) queryStatusWithRetry(t *transaction, retryEvery time.Duration) error {
+	if err := c.dispatch(t.ctx, t, queryStatus, ""); err != nil {
+		return err
+	}
+	var retry <-chan time.Time
+	if retryEvery > 0 {
+		ticker := time.NewTicker(retryEvery)
+		defer ticker.Stop()
+		retry = ticker.C
+	}
+	for {
+		select {
+		case <-t.stop:
+			return ErrHalted
+		case <-t.ctx.Done():
+			return t.ctx.Err()
+		case <-retry:
+			if err := c.dispatch(t.ctx, t, queryStatus, ""); err != nil {
+				return err
 			}
-			if f.Type == protocol.Status {
+		case r := <-t.replies:
+			if r.err != nil {
+				return r.err
+			}
+			if r.frame.Type == protocol.Status {
 				return nil
 			}
 		}
+	}
+}
+func (c *Controller) Refresh(ctx context.Context) (Status, error) {
+	ctx, cancel := c.timeout(ctx)
+	defer cancel()
+	retryEvery := time.Duration(0)
+	if c.cfg.Timeout >= 2*time.Second {
+		retryEvery = min(1500*time.Millisecond, c.cfg.Timeout/2)
+	}
+	err := c.session.transaction(ctx, func(t *transaction) error {
+		return c.queryStatusWithRetry(t, retryEvery)
 	})
 	status := c.Status()
 	if err == nil && status.Report != nil && !status.Stale {
