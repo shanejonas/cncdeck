@@ -2,18 +2,23 @@
 """Formal UI interaction-graph & UX-tenet verifier for CNCdeck ("Lean-lite for UI").
 
 Checks:
-  1. Single-Owner Invariant (Tenet 2): every capability belongs to at most one UI node.
+  1. Single-Owner Invariant (Tenet 2): every capability belongs to at most one UI node,
+     and every owned data-action lives in its single owning module (no non-form UI copies).
   2. Reachability & Journey Integrity (Tenet 3): every node is reachable from entry_node;
      every journey follows valid graph edges within its tab-switch budget.
-  3. Click & Ceremony Budget (Tenet 4): routine actions require <= 1 click and 0 confirmations.
-  4. Automation-First Invariant (Tenet 1): no action requests manual input for facts already
-     produced upstream in the same journey.
-  5. Codebase Ground-Truth Form Ownership: every <form id="..."> in api/web/ must be
-     registered in docs/ui-graph.json (detects unmapped or duplicate forms automatically).
+  3. Click & Ceremony Budget (Tenet 4): routine actions require <= 1 click and 0 confirmations,
+     cross-checked mechanically against confirmAction() call sites in api/web/app.js.
+  4. Automation-First Invariant (Tenet 1): every uses_facts references a real produces_facts;
+     no action requests manual input for facts already produced upstream in the same journey;
+     banned manual probe/tool override fields cannot be re-introduced.
+  5. Codebase Ground-Truth Form Ownership: every <form> in api/web/ (including forms without
+     an id) must be registered in docs/ui-graph.json (detects unmapped or duplicate forms).
+     Legacy duplicate debt fails by default unless --allow-debt is explicitly passed.
   6. First-Person Attestation Linter (Tenet 5): flags first-person operator copy in UI strings.
   7. Terminology & Legacy-Field Linter (Tenet 7): flags ambiguous or deprecated labels.
-  8. Optional --live Playwright audit: checks selectors, horizontal overflow, mid-word
-     single-char table/button wrapping, and form control labels across 1440x900 and 1024x768.
+  8. Optional --live Playwright audit: asserts selector visibility (including dynamically
+     opened forms), zero horizontal overflow, zero unlabeled visible controls, and zero
+     unintentionally wrapped buttons across 1440x900 and 1024x768.
 """
 from __future__ import annotations
 
@@ -35,17 +40,33 @@ WEB_DIR = ROOT / "api" / "web"
 
 # Patterns scanned inside UI template strings / HTML copy in api/web/.
 FIRST_PERSON_RE = re.compile(
-    r"(?:['\"`>][^'\"`<]{0,120}\bI\s+(?:am|have|can|checked|confirm|will|verified)\b[^'\"`<]{0,80})"
+    r"(?:['\"`>][^'\"`<]{0,120}\b(?:"
+    r"I\s+(?:am|have|can|checked|confirm|will|verified|see|installed)"
+    r"|I['’](?:m|ve|ll|d)"
+    r")\b[^'\"`<]{0,80})"
 )
+
 BANNED_TERMINOLOGY: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bHeight Y\b"), 'Use "Length Y" instead of "Height Y" (Tenet 7)'),
+    (re.compile(r"\bStock X/Y/Z\s*\(mm\)"), 'Use "Width X / Length Y / Height Z (mm)" (Tenet 7)'),
+    (re.compile(r"\[\s*['\"]Length['\"]\s*,\s*['\"]Width['\"]\s*,\s*['\"]Height['\"]\s*\]"), 'Use ["Width X", "Length Y", "Height Z"] instead of inverted ["Length","Width","Height"] (Tenet 7)'),
+    (re.compile(r"<(?:label|span[^>]*class=\"[^\"]*badge[^\"]*\")[^>]*>[^<]*G10 L2 R"), 'Avoid raw "G10 L2 R" inside labels/badges; use plain-English "Apply rotation to WCS" (Tenet 7)'),
     (re.compile(r"Apply\s+(?:<code>)?G10 L2 R(?:</code>)?\s+directly to WCS"), 'Use "Apply rotation to WCS" (Tenet 7)'),
     (re.compile(r"\bReview approach\b"), 'Use "Begin approach" (Tenet 4)'),
     (re.compile(r"\bReview jaw probe\b"), 'Use "Begin jaw probe" (Tenet 4)'),
+    (re.compile(r"\bCalibrate cutter\b"), 'Use "Measure TLO" (Tenet 7)'),
+    (re.compile(r"\bCalibrate TLO\b"), 'Use "Measure TLO" (Tenet 7)'),
+    (re.compile(r"\bE-stop\b"), 'Use consistent "E-Stop" capitalization (Tenet 7)'),
     (re.compile(r"\bws-polarity\b"), "Unused probe polarity field must remain deleted (Tenet 1)"),
     (re.compile(r">Input wiring<"), "Unused probe input wiring field must remain deleted (Tenet 1)"),
     (re.compile(r">3D Relief:<"), 'Use "3D Z scale:" with vertical-exaggeration tooltip (Tenet 7)'),
+    (re.compile(r"\bws-probe-kind\b"), "Manual probe kind selector must remain deleted — derive from Tool Library T999990 (Tenet 1)"),
+    (re.compile(r'data-path="probe\.(?:tip_diameter_mm|stem_diameter_mm|body_diameter_mm|stylus_length_mm|body_length_mm)"'), "Manual probe dimension fields in workspace must remain deleted — derive from T999990 (Tenet 1)"),
+    (re.compile(r"\bws-tool-diameter\b"), "Manual workspace tool diameter override must remain deleted — derive from Tool Library (Tenet 1)"),
 ]
+
+PROBE_CAL_RE = re.compile(r"3D\s+[Pp]robe\s+[Cc]alibration")
+PROBE_CAL_ALLOWED_FILES = {"api/web/tool-library.js", "api/web/metrology.js", "api/web/app.js"}
 
 
 def load_graph() -> dict:
@@ -64,6 +85,7 @@ def check_graph_invariants(graph: dict) -> tuple[list[str], list[str]]:
 
     # 1. Single-Owner Capability Invariant (Tenet 2)
     cap_owner: dict[str, str] = {}
+    all_produced_facts: set[str] = set()
     for nid, node in nodes.items():
         for cap in node.get("capabilities", []):
             if cap in cap_owner:
@@ -72,6 +94,18 @@ def check_graph_invariants(graph: dict) -> tuple[list[str], list[str]]:
                 )
             else:
                 cap_owner[cap] = nid
+        for act in node.get("actions", []):
+            for fact in act.get("produces_facts", []):
+                all_produced_facts.add(fact)
+
+    # Validate every uses_facts references an actual produces_facts (G3)
+    for nid, node in nodes.items():
+        for act in node.get("actions", []):
+            for fact in act.get("uses_facts", []):
+                if fact not in all_produced_facts:
+                    errors.append(
+                        f"[T1:Fact-Wiring] {nid}.{act['id']} uses_facts {fact!r} which is never declared in produces_facts"
+                    )
 
     # 2. Reachability from entry_node (Tenet 3)
     visited = {entry}
@@ -150,11 +184,57 @@ def check_graph_invariants(graph: dict) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
-def scan_codebase_ground_truth(graph: dict, strict_debt: bool = False) -> tuple[list[str], list[str], dict]:
+def check_confirm_action_consistency(graph: dict) -> list[str]:
+    """Cross-check confirmations:0 actions with handler_id against confirmAction() calls in app.js (G2)."""
+    errors: list[str] = []
+    app_js = WEB_DIR / "app.js"
+    if not app_js.is_file():
+        return errors
+    text = app_js.read_text(encoding="utf-8")
+
+    # Collect routine actions declaring handler_id and confirmations == 0
+    zero_conf_handlers: list[tuple[str, str, str | None]] = []
+    for nid, node in graph["nodes"].items():
+        for act in node.get("actions", []):
+            hid = act.get("handler_id")
+            if hid and int(act.get("confirmations", 0)) == 0:
+                zero_conf_handlers.append((f"{nid}.{act['id']}", hid, act.get("allow_conditional_confirm")))
+
+    for act_name, hid, cond_guard in zero_conf_handlers:
+        # Match form handler block `if(form.id==='<hid>')` or action block `action==='<hid>'` / `command==='<short>'`
+        patterns = [
+            re.compile(rf"form\.id\s*===\s*['\"]{re.escape(hid)}['\"](.{{0,700}})", re.S),
+            re.compile(rf"action\s*===\s*['\"]{re.escape(hid)}['\"](.{{0,500}})", re.S),
+        ]
+        if hid.startswith("manual-"):
+            short = hid.slice if hasattr(hid, "slice") else hid[len("manual-"):]
+            patterns.append(re.compile(rf"command\s*===\s*['\"]{re.escape(short)}['\"](.{{0,300}})", re.S))
+
+        for pat in patterns:
+            m = pat.search(text)
+            if not m:
+                continue
+            snippet = m.group(1)
+            # Stop at next `if(` or `else if(` branch boundary to avoid bleed across handlers
+            next_branch = re.search(r"\b(?:else\s+)?if\s*\(\s*(?:form\.id|action|command)\s*===", snippet)
+            if next_branch:
+                snippet = snippet[:next_branch.start()]
+            if "confirmAction(" in snippet:
+                if cond_guard and re.search(rf"{re.escape(cond_guard)}\s*&&\s*!\s*await\s+confirmAction\(", snippet):
+                    continue
+                errors.append(
+                    f"[T4:Modal-Mismatch] {act_name} (handler {hid!r}) declares confirmations=0 in docs/ui-graph.json "
+                    f"but invokes confirmAction() in api/web/app.js"
+                )
+    return errors
+
+
+def scan_codebase_ground_truth(graph: dict, strict_debt: bool = True) -> tuple[list[str], list[str], dict]:
     errors: list[str] = []
     warnings: list[str] = []
 
     canonical_forms: dict[str, str] = {}
+    dynamic_form_classes: dict[str, str] = {}
     for nid, node in graph["nodes"].items():
         for fid in node.get("forms", []):
             if fid in canonical_forms:
@@ -163,32 +243,95 @@ def scan_codebase_ground_truth(graph: dict, strict_debt: bool = False) -> tuple[
                 )
             else:
                 canonical_forms[fid] = nid
+        for cls in node.get("dynamic_form_classes", []):
+            if cls in dynamic_form_classes:
+                errors.append(
+                    f"[T2:Form-Owner] dynamic form class .{cls} claimed by both {dynamic_form_classes[cls]!r} and {nid!r}"
+                )
+            else:
+                dynamic_form_classes[cls] = nid
 
     tracked_dups = {
         (d["file"], d["form_id"]): d for d in graph.get("tracked_legacy_duplicates", [])
     }
+    action_owners: dict[str, str] = graph.get("action_owners", {})
+    global_shared_actions: set[str] = set(graph.get("global_shared_actions", []))
 
     found_forms: list[tuple[str, int, str]] = []
-    form_re = re.compile(r'<form\b[^>]*?(?<![-\w])id="([^"]+)"')
+    found_dynamic_forms: set[str] = set()
+    found_all_ids: set[str] = set()
+    action_files: dict[str, set[str]] = collections.defaultdict(set)
+
+    form_tag_re = re.compile(r"<form\b([^>]*)>")
+    id_attr_re = re.compile(r'(?<![-\w])id="([^"]+)"')
+    class_attr_re = re.compile(r'(?<![-\w])class="([^"]+)"')
+    method_dialog_re = re.compile(r'(?<![-\w])method="dialog"')
+    data_action_re = re.compile(r'data-action="([^"]+)"')
+
+    # Scan <form ...> across full file text so multiline tags cannot bypass ownership checks
     for path in sorted(WEB_DIR.iterdir()):
         if path.suffix not in {".html", ".js"}:
             continue
         rel = path.relative_to(ROOT).as_posix()
         text = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            for m in form_re.finditer(line):
-                found_forms.append((rel, lineno, m.group(1)))
+        for m in id_attr_re.finditer(text):
+            found_all_ids.add(m.group(1))
+        for m in data_action_re.finditer(text):
+            action_files[m.group(1)].add(rel)
 
-            # Tenet 5: First-person UI copy scan (skip JS comments)
+        for fm in form_tag_re.finditer(text):
+            attrs = fm.group(1)
+            lineno = text.count("\n", 0, fm.start()) + 1
+            if method_dialog_re.search(attrs):
+                continue
+            im = id_attr_re.search(attrs)
+            if im:
+                found_forms.append((rel, lineno, im.group(1)))
+            else:
+                cm = class_attr_re.search(attrs)
+                classes = cm.group(1).split() if cm else []
+                matched_dyn = [c for c in classes if c in dynamic_form_classes]
+                if matched_dyn:
+                    found_dynamic_forms.update(matched_dyn)
+                else:
+                    errors.append(
+                        f"[T2:Idless-Form] {rel}:{lineno} <form{attrs}> has no id and is not registered in dynamic_form_classes"
+                    )
+
+        for lineno, line in enumerate(text.splitlines(), 1):
+            # Tenet 5 & 7 copy scans (skip JS comments)
             stripped = line.lstrip()
             if not stripped.startswith("//") and not stripped.startswith("*"):
                 if FIRST_PERSON_RE.search(line):
                     errors.append(f"[T5:First-Person] {rel}:{lineno}: {stripped[:120]}")
 
-                # Tenet 7: Banned/ambiguous terminology scan
                 for pat, msg in BANNED_TERMINOLOGY:
                     if pat.search(line):
                         errors.append(f"[T7:Terminology] {rel}:{lineno}: {msg}")
+
+                if rel not in PROBE_CAL_ALLOWED_FILES and PROBE_CAL_RE.search(line):
+                    errors.append(
+                        f"[T2:Probe-Cal-Owner] {rel}:{lineno}: 3D Probe calibration copy/entrypoint belongs only on #tools"
+                    )
+
+    # Check action_owners & non-form UI duplication across api/web/ (G1)
+    for act, owner_file in action_owners.items():
+        files = action_files.get(act, set())
+        extra = sorted(f for f in files if f != owner_file)
+        if extra:
+            errors.append(
+                f"[T2:Action-Owner] data-action={act!r} owned by {owner_file} also appears in {', '.join(extra)}"
+            )
+        if not files:
+            errors.append(
+                f"[Graph-Drift] action_owners entry {act!r} ({owner_file}) not found in api/web/"
+            )
+    for act, files in sorted(action_files.items()):
+        if len(files) > 1 and act not in global_shared_actions and act not in action_owners:
+            errors.append(
+                f"[T2:Unregistered-Shared-Action] data-action={act!r} appears in multiple files {sorted(files)}; "
+                f"deduplicate or register in global_shared_actions"
+            )
 
     # Cross-check found forms against canonical graph & tracked debt
     seen_form_counts: dict[str, list[tuple[str, int]]] = collections.defaultdict(list)
@@ -213,20 +356,31 @@ def scan_codebase_ground_truth(graph: dict, strict_debt: bool = False) -> tuple[
                 f"[T2:Unmapped-Form] {rel}:{lineno} <form id=\"{fid}\"> is not registered in docs/ui-graph.json"
             )
 
-    # Check if any tracked legacy duplicate has been cleaned up (stale debt entry)
+    # Verify tracked_legacy_duplicates canonical_form targets exist and flag stale entries (G4)
     found_pairs = {(rel, fid) for rel, _, fid in found_forms}
-    for key in tracked_dups:
+    for key, info in tracked_dups.items():
         if key not in found_pairs:
-            warnings.append(
+            errors.append(
                 f"[Cleanup-Ready] tracked_legacy_duplicates entry {key[0]} #{key[1]} no longer exists — remove from docs/ui-graph.json"
             )
+        for m in re.finditer(r"#([A-Za-z0-9_-]+)", info.get("canonical_form", "")):
+            ref_id = m.group(1)
+            if ref_id not in found_all_ids:
+                errors.append(
+                    f"[Graph-Drift] tracked_legacy_duplicates references missing canonical element #{ref_id}"
+                )
 
-    # Verify every canonical form actually exists in code
+    # Verify every canonical form and dynamic form class actually exists in code
     found_ids = {fid for _, _, fid in found_forms}
     for fid, nid in canonical_forms.items():
         if fid not in found_ids:
             errors.append(
                 f"[Graph-Drift] canonical form #{fid} (node {nid!r}) not found in api/web/"
+            )
+    for cls, nid in dynamic_form_classes.items():
+        if cls not in found_dynamic_forms:
+            errors.append(
+                f"[Graph-Drift] dynamic form class .{cls} (node {nid!r}) not found in api/web/"
             )
 
     # Cross-file duplicate form IDs not accounted for by tracked_dups
@@ -236,11 +390,15 @@ def scan_codebase_ground_truth(graph: dict, strict_debt: bool = False) -> tuple[
             loc_str = ", ".join(f"{r}:{ln}" for r, ln in non_tracked)
             errors.append(f"[T2:Duplicate-ID] form id #{fid} appears multiple times: {loc_str}")
 
+    # Cross-check confirmAction() consistency (G2)
+    errors.extend(check_confirm_action_consistency(graph))
+
     stats = {
         "nodes": len(graph["nodes"]),
         "capabilities": sum(len(n.get("capabilities", [])) for n in graph["nodes"].values()),
-        "canonical_forms": len(canonical_forms),
-        "found_forms": len(found_forms),
+        "canonical_forms": len(canonical_forms) + len(dynamic_form_classes),
+        "found_forms": len(found_forms) + len(found_dynamic_forms),
+        "action_owners": len(action_owners),
         "tracked_legacy_duplicates": len(tracked_dups),
         "journeys": len(graph.get("journeys", [])),
     }
@@ -261,7 +419,7 @@ def render_mermaid(graph: dict) -> str:
         for nid, node in items:
             safe_id = re.sub(r"[^a-zA-Z0-9_]", "_", nid)
             caps = len(node.get("capabilities", []))
-            forms = len(node.get("forms", []))
+            forms = len(node.get("forms", [])) + len(node.get("dynamic_form_classes", []))
             label = f"{node['label']} ({caps} caps, {forms} forms)".replace('"', "'")
             lines.append(f'    {safe_id}["{label}"]')
         lines.append("  end")
@@ -277,6 +435,33 @@ def render_mermaid(graph: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _audit_page_dom(page) -> dict:
+    return page.evaluate("""() => {
+        const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const unlabeled = [];
+        for (const el of document.querySelectorAll('input, select, textarea')) {
+            if (el.type === 'hidden' || el.closest('[hidden]') || el.offsetParent === null) continue;
+            const id = el.id;
+            const hasFor = id && document.querySelector(`label[for="${CSS.escape(id)}"]`);
+            const inLabel = !!el.closest('label');
+            const hasAria = el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby');
+            if (!hasFor && !inLabel && !hasAria) {
+                unlabeled.push(el.tagName.toLowerCase() + (id ? '#' + id : (el.name ? '[name=' + el.name + ']' : '')));
+            }
+        }
+        const wrappedButtons = [];
+        for (const b of document.querySelectorAll('button')) {
+            if (b.closest('[hidden]') || b.offsetParent === null) continue;
+            const r = b.getBoundingClientRect();
+            const txt = (b.textContent || '').trim();
+            if (r.height > 54 && txt.length > 0 && txt.length < 28 && !b.closest('#pendant-cockpit') && !b.classList.contains('run-halt-btn')) {
+                wrappedButtons.push({text: txt, h: Math.round(r.height), w: Math.round(r.width)});
+            }
+        }
+        return {docOverflow, unlabeled, wrappedButtons};
+    }""")
+
+
 def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
     from playwright.sync_api import sync_playwright
 
@@ -289,6 +474,22 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
     chrome = os.environ.get("CNCDECK_TEST_BROWSER")
     if not chrome and pathlib.Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome").is_file():
         chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+    # Extra interactive states & <details> panels to open and audit for unlabeled inputs / overflow (G6)
+    node_open_triggers: dict[str, list[tuple[str, str]]] = {
+        "pendant": [("mdi-details", "#pendant-mdi-details > summary")],
+        "run": [("watchdog-details", "#watchdog-config-details > summary")],
+        "inspect.sheets": [("new-setup-sheet", '[data-action="new-setup-sheet"]')],
+        "tools.crib": [
+            ("tool-import", "#tool-import-panel > summary"),
+            ("probe-cal", '[data-action="toggle-probe-cal"]'),
+            ("new-tool", '[data-action="new-tool-def"]'),
+        ],
+        "prepare.sim": [
+            ("tab-transform", 'button[data-sim-tab="transform"]'),
+            ("tab-op2", 'button[data-sim-tab="op2"]'),
+        ],
+    }
 
     with tempfile.TemporaryDirectory(prefix="cncdeck-ui-audit-") as tmp:
         tmp_path = pathlib.Path(tmp)
@@ -348,45 +549,34 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
                                 page.wait_for_timeout(250)
                         sel = node.get("selector")
                         if sel:
-                            if page.locator(sel).count() == 0:
-                                errors.append(f"[Live-DOM {width}x{height}] node {nid!r} selector {sel!r} missing on {route}")
-                        # Check horizontal overflow & unlabeled visible inputs
-                        audit = page.evaluate("""() => {
-                            const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
-                            const unlabeled = [];
-                            for (const el of document.querySelectorAll('input, select, textarea')) {
-                                if (el.type === 'hidden' || el.closest('[hidden]') || el.offsetParent === null) continue;
-                                const id = el.id;
-                                const hasFor = id && document.querySelector(`label[for="${CSS.escape(id)}"]`);
-                                const inLabel = !!el.closest('label');
-                                const hasAria = el.hasAttribute('aria-label') || el.hasAttribute('aria-labelledby');
-                                if (!hasFor && !inLabel && !hasAria) {
-                                    unlabeled.push(el.tagName.toLowerCase() + (id ? '#' + id : (el.name ? '[name=' + el.name + ']' : '')));
-                                }
-                            }
-                            const wrappedButtons = [];
-                            for (const b of document.querySelectorAll('button')) {
-                                if (b.closest('[hidden]') || b.offsetParent === null) continue;
-                                const r = b.getBoundingClientRect();
-                                const txt = (b.textContent || '').trim();
-                                if (r.height > 54 && txt.length > 0 && txt.length < 28 && !b.closest('#pendant-cockpit')) {
-                                    wrappedButtons.push({text: txt, h: Math.round(r.height), w: Math.round(r.width)});
-                                }
-                            }
-                            return {docOverflow, unlabeled, wrappedButtons};
-                        }""")
-                        if audit["docOverflow"] > 2:
-                            errors.append(
-                                f"[Live-Overflow {width}x{height}] {nid} ({route}) horizontal overflow by {audit['docOverflow']}px"
-                            )
-                        for item in audit["unlabeled"]:
-                            warnings.append(
-                                f"[Live-A11y {width}x{height}] {nid} ({route}) unlabeled control: {item}"
-                            )
-                        for wb in audit["wrappedButtons"]:
-                            warnings.append(
-                                f"[Live-Wrap {width}x{height}] {nid} ({route}) tall/wrapped button {wb['text']!r} ({wb['w']}x{wb['h']}px)"
-                            )
+                            loc = page.locator(sel)
+                            if loc.count() == 0 or not loc.first.is_visible():
+                                errors.append(f"[Live-DOM {width}x{height}] node {nid!r} selector {sel!r} not visible on {route}")
+
+                        def record_audit(label: str) -> None:
+                            audit = _audit_page_dom(page)
+                            if audit["docOverflow"] > 2:
+                                errors.append(
+                                    f"[Live-Overflow {width}x{height}] {label} horizontal overflow by {audit['docOverflow']}px"
+                                )
+                            for item in audit["unlabeled"]:
+                                errors.append(
+                                    f"[Live-A11y {width}x{height}] {label} unlabeled control: {item}"
+                                )
+                            for wb in audit["wrappedButtons"]:
+                                errors.append(
+                                    f"[Live-Wrap {width}x{height}] {label} tall/wrapped button {wb['text']!r} ({wb['w']}x{wb['h']}px)"
+                                )
+
+                        record_audit(f"{nid} ({route})")
+
+                        for trig_name, trig_sel in node_open_triggers.get(nid, []):
+                            tbtn = page.locator(trig_sel)
+                            if tbtn.count() > 0 and tbtn.first.is_visible():
+                                tbtn.first.click()
+                                page.wait_for_timeout(250)
+                                record_audit(f"{nid}+{trig_name} ({route})")
+
                     if page_errors:
                         errors.append(f"[Live-JS {width}x{height}] uncaught errors: {page_errors}")
                     page.close()
@@ -402,15 +592,18 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Verify CNCdeck UI interaction graph and UX tenets.")
-    ap.add_argument("--audit", action="store_true", help="Print full audit summary including tracked legacy duplicates.")
-    ap.add_argument("--strict-debt", action="store_true", help="Fail if any tracked legacy duplicate forms remain.")
+    ap.add_argument("--audit", action="store_true", help="Print full audit summary including warnings.")
+    ap.add_argument("--strict-debt", action="store_true", default=True, help="Fail if any tracked legacy duplicate forms remain (default).")
+    ap.add_argument("--allow-debt", action="store_true", help="Downgrade tracked legacy duplicate forms to warnings.")
     ap.add_argument("--live", action="store_true", help="Run live Playwright DOM/overflow/a11y audit at 1440x900 and 1024x768.")
     ap.add_argument("--mermaid", type=pathlib.Path, help="Write Mermaid interaction graph to path.")
     args = ap.parse_args()
 
+    strict_debt = False if args.allow_debt else args.strict_debt
+
     graph = load_graph()
     errors, warnings = check_graph_invariants(graph)
-    code_errors, code_warnings, stats = scan_codebase_ground_truth(graph, strict_debt=args.strict_debt)
+    code_errors, code_warnings, stats = scan_codebase_ground_truth(graph, strict_debt=strict_debt)
     errors.extend(code_errors)
     warnings.extend(code_warnings)
 
@@ -425,12 +618,12 @@ def main() -> int:
 
     print(
         f"UI graph check: {stats['nodes']} nodes · {stats['capabilities']} canonical capabilities · "
-        f"{stats['canonical_forms']} canonical forms · {stats['journeys']} journeys · "
-        f"{stats['tracked_legacy_duplicates']} tracked legacy duplicates"
+        f"{stats['canonical_forms']} canonical forms · {stats['action_owners']} owned actions · "
+        f"{stats['journeys']} journeys · {stats['tracked_legacy_duplicates']} tracked legacy duplicates"
     )
     if args.audit or warnings:
         if warnings:
-            print(f"\nWarnings / Tracked UX Debt ({len(warnings)}):")
+            print(f"\nWarnings ({len(warnings)}):")
             for w in warnings:
                 print(f"  - {w}")
     if errors:

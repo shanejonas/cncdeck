@@ -21,10 +21,13 @@ export function createScene(host, fixtures) {
   const labelLayer=document.createElement('div');labelLayer.className='ws-jaw-labels';host.append(labelLayer);
   let jawLabels=[];
   function positionLabels(){
+    const hideAll=!!modelGroup||surfaceGridPreviewGroup.children.length>0||surfaceMapGroup.children.length>0||host.clientWidth<520;
+    labelLayer.hidden=hideAll;
+    if(hideAll)return;
     const occupied=[];
     for(const {element,position} of jawLabels){
       const p=position.clone().project(camera);
-      element.hidden=!!modelGroup||p.z < -1||p.z > 1||Math.abs(p.x)>1||Math.abs(p.y)>1;
+      element.hidden=p.z < -1||p.z > 1||Math.abs(p.x)>1||Math.abs(p.y)>1;
       if(element.hidden)continue;
       const x=(p.x+1)*host.clientWidth/2;let y=(1-p.y)*host.clientHeight/2;
       for(const previous of occupied)if(Math.abs(x-previous.x)<140&&Math.abs(y-previous.y)<30)y=previous.y-32;
@@ -50,8 +53,12 @@ export function createScene(host, fixtures) {
   function drawVise(v){const j=v.jaws;if(!j)return;fixtures.components.forEach((p,i)=>{const kind=i<2?'fixed':'adjustable',mount=j[kind],g=new THREE.Group();g.position.set(...mount.pose.position);g.rotation.z=mount.pose.yaw_degrees*Math.PI/180;world.add(g);const shift=i<2?-fixtures.components[1].min[1]:-fixtures.components[3].max[1],m=viseModel?.meshes[i];if(m){const geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.Float32BufferAttribute(m.positions,3));geo.setIndex(m.indices);geo.computeVertexNormals();const mesh=new THREE.Mesh(geo,mat(kind==='fixed'?(i%2?0xd3a37b:0xb76a32):(i%2?0xa9bbc8:0x728fa7)));mesh.position.y=shift;g.add(mesh)}else if(i%2&&j.insert_profile){const c=fixtures.smooth_insert,sign=kind==='fixed'?1:-1,depth=p.max[1]-p.min[1],width=p.max[0]-p.min[0],floor=c.top_height_mm-c.size_mm[2];box(g,[width,depth,floor-p.min[2]],[0,sign*depth/2,(floor+p.min[2])/2],kind==='fixed'?0xd3a37b:0xa9bbc8);box(g,[width,c.contact_inset_mm,c.support_height_mm-floor],[0,sign*c.contact_inset_mm/2,(floor+c.support_height_mm)/2],kind==='fixed'?0xd3a37b:0xa9bbc8);const rear=c.contact_inset_mm+c.size_mm[1];box(g,[width,depth-rear,p.max[2]-floor],[0,sign*(rear+depth)/2,(floor+p.max[2])/2],kind==='fixed'?0xd3a37b:0xa9bbc8)}else box(g,p.max.map((n,k)=>n-p.min[k]),p.min.map((n,k)=>(n+p.max[k])/2+(k===1?shift:0)),kind==='fixed'?(i%2?0xd3a37b:0xb76a32):(i%2?0xa9bbc8:0x728fa7));});
     if(j.insert_profile){const c=fixtures.smooth_insert;for(const kind of ['fixed','adjustable']){const mount=j[kind],group=new THREE.Group();group.position.set(...mount.pose.position);group.rotation.z=mount.pose.yaw_degrees*Math.PI/180;world.add(group);const bar=new THREE.Group();bar.position.set(0,(kind==='fixed'?1:-1)*c.fixed_offset_mm[1],c.top_height_mm);if(kind==='adjustable')bar.rotation.z=Math.PI;group.add(bar);if(insertModel){for(const m of insertModel.meshes){const geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.Float32BufferAttribute(m.positions,3));geo.setIndex(m.indices);geo.computeVertexNormals();bar.add(new THREE.Mesh(geo,mat(0x44484b,.7,.35)))}}else{box(bar,c.size_mm,[0,0,-c.size_mm[2]/2],0x44484b);for(const x of c.mount_centers_x_mm)screw(bar,x,0,-1,2.7)}}}
     for(const kind of ['fixed','adjustable']){
-      const component=fixtures.components[kind==='fixed'?1:3],mount=j[kind],shift=kind==='fixed'?-component.min[1]:-component.max[1];
-      const position=new THREE.Vector3(0,(component.min[1]+component.max[1])/2+shift,component.max[2]+8);
+      const component=fixtures.components[kind==='fixed'?1:3],mount=j[kind];
+      const depth=component.max[1]-component.min[1];
+      const width=component.max[0]-component.min[0];
+      const outerY=kind==='fixed'?(depth+14):(-depth-16);
+      const offsetX=kind==='fixed'?(-width*0.28):(-width*0.38);
+      const position=new THREE.Vector3(offsetX,outerY,component.max[2]+6);
       position.applyAxisAngle(new THREE.Vector3(0,0,1),mount.pose.yaw_degrees*Math.PI/180).add(new THREE.Vector3(...mount.pose.position));
       const element=document.createElement('span');element.className='ws-jaw-label ws-jaw-'+kind;element.dataset.jawKind=kind;element.dataset.viseId=v.id;
       element.textContent=(setup.vises.length>1?v.id+' · ':'')+(kind==='fixed'?'Fixed jaw':'Adjustable jaw');labelLayer.append(element);jawLabels.push({element,position});
@@ -629,13 +636,13 @@ export function createScene(host, fixtures) {
   }
   function surfaceElevationColor(t,outColor){
     const stops=[
-      [0.00,[30,58,138]],
-      [0.33,[13,148,136]],
-      [0.67,[245,158,11]],
-      [1.00,[239,68,68]],
+      [0.00,[52,110,224]],
+      [0.33,[24,192,172]],
+      [0.67,[252,182,42]],
+      [1.00,[250,96,96]],
     ];
     const clamped=Number.isFinite(t)?Math.max(0,Math.min(1,t)):0.5;
-    let r=239,g=68,b=68;
+    let r=250,g=96,b=96;
     for(let i=0;i<stops.length-1;i++){
       const [t0,c0]=stops[i],[t1,c1]=stops[i+1];
       if(clamped>=t0&&clamped<=t1){
@@ -747,13 +754,58 @@ export function createScene(host, fixtures) {
 
     const meshMat=new THREE.MeshStandardMaterial({
       vertexColors:true,
-      roughness:0.45,
-      metalness:0.1,
+      roughness:0.35,
+      metalness:0.05,
       side:THREE.DoubleSide,
       transparent:true,
-      opacity:0.92,
+      opacity:0.95,
     });
     const mesh=new THREE.Mesh(geo,meshMat);
+
+    // Translucent vertical perimeter skirts from stockTopZ up to relief edges for unmistakable 3D height reading.
+    const skirtPositions=[];
+    const skirtColors=[];
+    const skirtBaseZ=topZ+0.05;
+    const pushSkirtStrip=edgeIndices=>{
+      for(let k=0;k<edgeIndices.length-1;k++){
+        const i0=edgeIndices[k],i1=edgeIndices[k+1];
+        const x0=positions[i0*3],y0=positions[i0*3+1],z0=positions[i0*3+2];
+        const x1=positions[i1*3],y1=positions[i1*3+1],z1=positions[i1*3+2];
+        const r0=colors[i0*3],g0=colors[i0*3+1],b0=colors[i0*3+2];
+        const r1=colors[i1*3],g1=colors[i1*3+1],b1=colors[i1*3+2];
+        skirtPositions.push(
+          x0,y0,skirtBaseZ, x1,y1,skirtBaseZ, x1,y1,z1,
+          x0,y0,skirtBaseZ, x1,y1,z1, x0,y0,z0
+        );
+        skirtColors.push(
+          r0*0.65,g0*0.65,b0*0.65, r1*0.65,g1*0.65,b1*0.65, r1,g1,b1,
+          r0*0.65,g0*0.65,b0*0.65, r1,g1,b1, r0,g0,b0
+        );
+      }
+    };
+    const southEdge=[],northEdge=[],westEdge=[],eastEdge=[];
+    for(let col=0;col<nx;col++){
+      southEdge.push(col);
+      northEdge.push((ny-1)*nx+col);
+    }
+    for(let row=0;row<ny;row++){
+      westEdge.push(row*nx);
+      eastEdge.push(row*nx+(nx-1));
+    }
+    pushSkirtStrip(southEdge);
+    pushSkirtStrip(northEdge);
+    pushSkirtStrip(westEdge);
+    pushSkirtStrip(eastEdge);
+    const skirtGeo=new THREE.BufferGeometry();
+    skirtGeo.setAttribute('position',new THREE.Float32BufferAttribute(skirtPositions,3));
+    skirtGeo.setAttribute('color',new THREE.Float32BufferAttribute(skirtColors,3));
+    const skirtMat=new THREE.MeshBasicMaterial({
+      vertexColors:true,
+      transparent:true,
+      opacity:0.46,
+      side:THREE.DoubleSide,
+    });
+    const skirtMesh=new THREE.Mesh(skirtGeo,skirtMat);
 
     // Crisp grid wireframe over displaced vertices at z + 0.08 so surface slope reads clearly.
     const lineSegCount=ny*(nx-1)+nx*(ny-1);
@@ -776,11 +828,11 @@ export function createScene(host, fixtures) {
     }
     const wireGeo=new THREE.BufferGeometry();
     wireGeo.setAttribute('position',new THREE.BufferAttribute(wirePos,3));
-    const wireMat=new THREE.LineBasicMaterial({color:0xf8fafc,transparent:true,opacity:0.42});
+    const wireMat=new THREE.LineBasicMaterial({color:0xf8fafc,transparent:true,opacity:0.52});
     const wire=new THREE.LineSegments(wireGeo,wireMat);
 
     const overlay=new THREE.Group();
-    overlay.add(mesh,wire);
+    overlay.add(mesh,skirtMesh,wire);
     surfaceMapGroup.add(overlay);
     if(camera)render();
   }
@@ -788,7 +840,7 @@ export function createScene(host, fixtures) {
     clear(surfaceGridPreviewGroup);
     if(camera)render();
   }
-  function renderSurfaceGridPreview(spec,visible=true){
+  function renderSurfaceGridPreview(spec,visible=true,opts={}){
     clear(surfaceGridPreviewGroup);
     if(!visible||!spec||!setup){if(camera)render();return;}
     const nx=Math.max(2,Math.min(25,Math.round(Number(spec.nx)||0)));
@@ -802,14 +854,21 @@ export function createScene(host, fixtures) {
     const wOrigin=setup.work_origin?.position;
     const baseX=aabb?aabb.minX:(Array.isArray(wOrigin)?wOrigin[0]:0);
     const baseY=aabb?aabb.minY:(Array.isArray(wOrigin)?wOrigin[1]:0);
-    const zPlane=(aabb?aabb.topZ:(setup.plate?.size?.[2]??17.8))+0.85;
+    const zPlane=(aabb?aabb.topZ:(setup.plate?.size?.[2]??17.8))+1.2;
     const dx=wx/(nx-1),dy=hy/(ny-1);
     const pathPts=[];
-    const insideMat=new THREE.MeshBasicMaterial({color:0x38bdf8,side:THREE.DoubleSide,depthTest:false});
-    const outsideMat=new THREE.MeshBasicMaterial({color:0xff4d4d,side:THREE.DoubleSide,depthTest:false});
+    const outsidePts=[];
+    const insideColor=opts.wcsProbed===false?0xf59e0b:0x38bdf8;
+    const insideMat=new THREE.MeshBasicMaterial({color:insideColor,depthTest:false});
+    const haloMat=new THREE.MeshBasicMaterial({color:0x091015,transparent:true,opacity:0.88,side:THREE.DoubleSide,depthTest:false});
+    const outsideMat=new THREE.MeshBasicMaterial({color:0xff3b3b,depthTest:false});
+    const outsideRingMat=new THREE.MeshBasicMaterial({color:0xff3b3b,side:THREE.DoubleSide,depthTest:false});
     const startMat=new THREE.MeshBasicMaterial({color:0xff8a36,side:THREE.DoubleSide,depthTest:false});
-    const dotGeo=new THREE.CircleGeometry(1.5,14);
-    const ringGeo=new THREE.RingGeometry(2.2,3.1,20);
+    const insideGeo=new THREE.SphereGeometry(2.2,16,12);
+    const haloGeo=new THREE.RingGeometry(2.6,3.6,20);
+    const outsideGeo=new THREE.SphereGeometry(3.2,16,12);
+    const outsideRingGeo=new THREE.RingGeometry(4.0,5.2,24);
+    const startRingGeo=new THREE.RingGeometry(3.5,4.6,24);
     for(let row=0;row<ny;row++){
       const py=baseY+oy+row*dy;
       const forward=row%2===0;
@@ -818,20 +877,69 @@ export function createScene(host, fixtures) {
         const px=baseX+ox+col*dx;
         pathPts.push(new THREE.Vector3(px,py,zPlane));
         const inStock=!aabb||pointInsideStockXY(px,py,aabb);
-        const dot=new THREE.Mesh(dotGeo,inStock?insideMat:outsideMat);
-        dot.position.set(px,py,zPlane+0.1);
-        surfaceGridPreviewGroup.add(dot);
+        if(inStock){
+          const halo=new THREE.Mesh(haloGeo,haloMat);
+          halo.position.set(px,py,zPlane-0.1);
+          halo.renderOrder=14;
+          surfaceGridPreviewGroup.add(halo);
+          const dot=new THREE.Mesh(insideGeo,insideMat);
+          dot.position.set(px,py,zPlane+0.2);
+          dot.renderOrder=16;
+          surfaceGridPreviewGroup.add(dot);
+        }else{
+          outsidePts.push([px,py]);
+          const dot=new THREE.Mesh(outsideGeo,outsideMat);
+          dot.position.set(px,py,zPlane+0.3);
+          dot.renderOrder=17;
+          surfaceGridPreviewGroup.add(dot);
+          const outerRing=new THREE.Mesh(outsideRingGeo,outsideRingMat);
+          outerRing.position.set(px,py,zPlane+0.25);
+          outerRing.renderOrder=16;
+          surfaceGridPreviewGroup.add(outerRing);
+        }
         if(row===0&&col===0){
-          const ring=new THREE.Mesh(ringGeo,startMat);
-          ring.position.set(px,py,zPlane+0.15);
+          const ring=new THREE.Mesh(startRingGeo,startMat);
+          ring.position.set(px,py,zPlane+0.35);
+          ring.renderOrder=18;
           surfaceGridPreviewGroup.add(ring);
         }
       }
     }
+    if(outsidePts.length){
+      let oMinX=Infinity,oMaxX=-Infinity,oMinY=Infinity,oMaxY=-Infinity;
+      for(const [oxp,oyp] of outsidePts){
+        if(oxp<oMinX)oMinX=oxp;
+        if(oxp>oMaxX)oMaxX=oxp;
+        if(oyp<oMinY)oMinY=oyp;
+        if(oyp>oMaxY)oMaxY=oyp;
+      }
+      const pad=4.5;
+      const rx0=oMinX-pad,rx1=oMaxX+pad,ry0=oMinY-pad,ry1=oMaxY+pad;
+      const stripGeo=new THREE.PlaneGeometry(Math.max(4,rx1-rx0),Math.max(4,ry1-ry0));
+      const stripMat=new THREE.MeshBasicMaterial({color:0xff3b3b,transparent:true,opacity:0.16,side:THREE.DoubleSide,depthTest:false});
+      const strip=new THREE.Mesh(stripGeo,stripMat);
+      strip.position.set((rx0+rx1)*0.5,(ry0+ry1)*0.5,zPlane-0.2);
+      strip.renderOrder=12;
+      surfaceGridPreviewGroup.add(strip);
+      const borderPts=[
+        new THREE.Vector3(rx0,ry0,zPlane-0.15),
+        new THREE.Vector3(rx1,ry0,zPlane-0.15),
+        new THREE.Vector3(rx1,ry1,zPlane-0.15),
+        new THREE.Vector3(rx0,ry1,zPlane-0.15),
+      ];
+      const borderGeo=new THREE.BufferGeometry().setFromPoints(borderPts);
+      const borderMat=new THREE.LineBasicMaterial({color:0xff3b3b,transparent:true,opacity:0.88,depthTest:false});
+      const border=new THREE.LineLoop(borderGeo,borderMat);
+      border.renderOrder=13;
+      surfaceGridPreviewGroup.add(border);
+    }
     if(pathPts.length>=2){
+      const pathColor=opts.wcsProbed===false?0xf59e0b:0x38bdf8;
       const pGeo=new THREE.BufferGeometry().setFromPoints(pathPts);
-      const pMat=new THREE.LineBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.75,depthTest:false});
-      surfaceGridPreviewGroup.add(new THREE.Line(pGeo,pMat));
+      const pMat=new THREE.LineBasicMaterial({color:pathColor,transparent:true,opacity:0.9,depthTest:false});
+      const pathLine=new THREE.Line(pGeo,pMat);
+      pathLine.renderOrder=15;
+      surfaceGridPreviewGroup.add(pathLine);
     }
     if(camera)render();
   }

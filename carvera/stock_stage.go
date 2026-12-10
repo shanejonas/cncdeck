@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"cncdeck/simulator"
 	"cncdeck/workspace"
 )
 
@@ -44,6 +45,10 @@ func (c *Controller) modeledStockMachineBounds(start workspace.Vec3, tlo, radius
 		return out, err
 	}
 
+	if profile == nil && c.cfg.Capability == Simulation {
+		simProf := defaultSimulatorProfile(nil)
+		profile = &simProf
+	}
 	var plate workspace.Pose
 	transitZ := start[2]
 	if profile != nil {
@@ -63,8 +68,8 @@ func (c *Controller) modeledStockMachineBounds(start workspace.Vec3, tlo, radius
 	}
 
 	yaw := plate.Yaw + s.Stock.Pose.Yaw
-	if math.Abs(yaw-math.Round(yaw/90)*90) > 0.01 {
-		return out, errors.New("auto-stage requires modeled stock aligned with machine X and Y")
+	if math.Abs(yaw-math.Round(yaw/90)*90) > 1.0 {
+		return out, errors.New("auto-stage requires modeled stock within 1° of machine X and Y")
 	}
 
 	latest, err := c.LatestJawReading(v.ID)
@@ -109,6 +114,13 @@ func (c *Controller) modeledStockMachineBounds(start workspace.Vec3, tlo, radius
 	out.TransitZ = transitZ
 	if radius <= 0 {
 		radius = 1.0
+	}
+	if c.sim != nil {
+		c.sim.SetProbeBox(&simulator.ProbeBox{
+			Min: [2]float64{out.Lo[0], out.Lo[1]},
+			Max: [2]float64{out.Hi[0], out.Hi[1]},
+			Top: out.NominalTopZ,
+		})
 	}
 	return out, nil
 }

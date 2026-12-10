@@ -2,6 +2,7 @@ package carvera
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -692,6 +693,36 @@ func (c *Controller) finishMachiningRecord(record Record, failure error, result 
 }
 
 // machiningState is used while the caller owns the controller.
+func defaultSimulatorProfile(identity map[string]string) MachineProfile {
+	xMin, xMax := -300.0, 0.0
+	yMin, yMax := -200.0, 0.0
+	zMin, zMax := -120.0, 20.0
+	feedXY, feedZ := 3000.0, 2000.0
+	return MachineProfile{
+		Target:   "simulator",
+		Protocol: "framed",
+		Model:    identity["model"],
+		Firmware: identity["version"],
+		Axes: map[string]AxisLimits{
+			"X": {Minimum: &xMin, Maximum: &xMax, MaxFeed: &feedXY},
+			"Y": {Minimum: &yMin, Maximum: &yMax, MaxFeed: &feedXY},
+			"Z": {Minimum: &zMin, Maximum: &zMax, MaxFeed: &feedZ},
+		},
+		Settings: map[string]string{
+			"coordinate.clearance_z":  "-3.0",
+			"coordinate.anchor1_x":    "-287.765",
+			"coordinate.anchor1_y":    "-202.14",
+			"coordinate.anchor_width": "15.0",
+			"soft_endstop.x_min":      "-300",
+			"soft_endstop.x_max":      "0",
+			"soft_endstop.y_min":      "-200",
+			"soft_endstop.y_max":      "0",
+			"soft_endstop.z_min":      "-120",
+			"soft_endstop.z_max":      "20",
+		},
+	}
+}
+
 func (c *Controller) machiningState(ctx context.Context) (ToolInspection, MachineProfile, error) {
 	t, err := c.inspectTools(ctx)
 	if err != nil {
@@ -699,7 +730,15 @@ func (c *Controller) machiningState(ctx context.Context) (ToolInspection, Machin
 	}
 	profile, err := c.profileFor(t.Identity)
 	if err != nil {
-		return t, profile, err
+		if errors.Is(err, sql.ErrNoRows) {
+			if c.cfg.Capability == Simulation {
+				profile = defaultSimulatorProfile(t.Identity)
+			} else {
+				return t, profile, errors.New("save a machine profile in System before running machining operations")
+			}
+		} else {
+			return t, profile, err
+		}
 	}
 	r := t.Status.Report
 	if r == nil || t.Status.Stale || r.State != "Idle" || len(r.Machine) < 3 || len(r.Spindle) == 0 || r.Spindle[0] != 0 ||

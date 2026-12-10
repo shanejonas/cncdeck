@@ -74,6 +74,11 @@ Update [docs/ui-graph.json](../../../docs/ui-graph.json) alongside the storyboar
 ## 6. Verification & Adversarial Critique Checklist
 
 After any UI change:
-1. Run `python3 scripts/verify-ui-graph.py --live` (or full `./scripts/validate-offline.sh`) to verify graph invariants, wording rules, DOM selector parity, and zero horizontal overflow / bad wrapping.
+1. Run `python3 scripts/verify-ui-graph.py --live` (or full `./scripts/validate-offline.sh`) to verify graph invariants, wording rules, DOM selector visibility, and zero horizontal overflow / unlabeled controls / wrapped buttons.
 2. Run `uv run --with playwright python3 tests/ux_storyboard.py` and visually inspect the captured `1440×900` and `1024×768` screenshots.
-3. For major workflow changes, launch a fresh **Cold-Start Operator** subagent (with no knowledge of the implementation, given only `docs/UX_TENETS.md`, a shop goal, and the live simulator URL) plus a **3-Lens Critique** (Shop Operator, Information Architect, Visual Craft) to surface blind spots before hardware testing.
+3. For any substantial UI change (new screens, multi-panel refactors, or workflow restructuring), run the full **4-Lens Comprehensive Review** before declaring work complete:
+   - **Lens 1**: `scripts/verify-ui-graph.py --live` (0 errors, 0 warnings).
+   - **Lens 2 (Interaction Architect)**: Fresh read-only audit of code, `docs/ui-graph.json`, and `docs/UX_TENETS.md` for duplication, ceremony leaks, stale state, and broken handoffs.
+   - **Lens 3 (Cold-Start Operator)**: Fresh Playwright run against a clean simulator DB (no pre-seeded profile) walking the full operator journey end-to-end.
+   - **Lens 4 (Visual Craft & Shop-Tablet)**: Pixel-by-pixel inspection of all `tests/ux_storyboard.py` desktop (`1440×900`) and tablet (`1024×768`) frames.
+   Fix every P0 and P1 finding and re-run the affected lenses until the review comes back clean with zero P0/P1 issues.

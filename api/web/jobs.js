@@ -105,11 +105,20 @@ function probedOriginInfo(setup) {
   return null;
 }
 
+function formatCutterError(msg) {
+  const text = String(msg || '').trim();
+  if (!text) return '';
+  if (/^(?:the )?tool length(?: offset)? (?:was )?not verified\.?$/i.test(text)) {
+    return 'Tool length offset not verified';
+  }
+  return text[0].toUpperCase() + text.slice(1);
+}
+
 export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null) {
   const measurement=setup?.measurement;
   const probed = !origin ? probedOriginInfo(setup) : null;
   const saved=!!origin || !!probed;
-  const setNow=!origin && setup?.can_apply_origin && measurement?.result?.plan.revision===setup?.workspace_revision;
+  const connected = !!status?.connected && !status?.stale;
   const tool=status?.report?.tool?.[0];
   const needs=prepared?.required_tools?.length===1 ? prepared.required_tools[0] : null;
   const cutterReady=tool>=1 && tool<=99 && Number.isFinite(status?.report?.tool?.[1]);
@@ -118,7 +127,7 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
   const toolAttr=shouldPrepare?`data-tool-number="${needs}"`:'';
   const toolState=toolProgress(setup?.cutter, true, toolLibrary);
   const measuring=['running','tool_change_wait'].includes(setup?.cutter?.state);
-  const cutterActions=toolState||`<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Calibrate cutter</button>`:''}</div>`;
+  const cutterActions=toolState||`<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Measure TLO</button>`:''}</div>`;
   const frame=origin
     ? `<strong>${esc(xyz(origin.result.g54))}</strong><span class="job-subline">Source: SMW ModVise stock probe (G54)</span>`
     : probed
@@ -130,16 +139,20 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
   const stock=origin&&spans.length?`<span class="job-subline">Stock ${spans.join(' · ')} mm</span>`:'';
   const skewBadge = setup?.stock_angle?.angle_degrees != null
     ? `<span class="job-subline">Skew: ${Number(setup.stock_angle.angle_degrees).toFixed(3)}°</span>` : '';
+  const cutterErr = formatCutterError(setup?.cutter?.error);
   return `<section class="panel job-setup"><h2>Setup readiness</h2>
     <div class="job-setup-row"><div><h3>Work origin (${esc(probed?.wcs || 'G54')})</h3>${frame}${stock}${skewBadge}</div>
-      <a class="button ${saved?'secondary':''}" href="#setup">${saved?'Setup & stock':setNow?'Set G54':'Locate stock'}</a>
+      <a class="button ${saved?'secondary':''}" href="${saved?'#setup':'#setup?tab=probe'}">${saved?'Setup &amp; stock':'Locate stock'}</a>
     </div>
     <div class="job-setup-row job-setup-tool">
-      <div><h3>Active tool</h3><strong>${esc(toolName(tool, toolLibrary))}</strong>${Number.isFinite(status?.report?.tool?.[1])?`<span class="job-subline">TLO ${fmt(status.report.tool[1])} mm</span>`:''}
+      <div><h3>Active tool</h3><strong>${esc(toolName(tool, toolLibrary))}</strong>${Number.isFinite(status?.report?.tool?.[1])?`<span class="job-subline">TLO <span class="nowrap">${fmt(status.report.tool[1])} mm</span></span>`:''}
       ${!measuring && shouldPrepare?`<span class="job-subline">${esc(jobName(prepared))} uses ${esc(toolShortLabel(needs, toolLibrary))}</span>`:''}</div>
       ${cutterActions}
     </div>
-    ${setup?.cutter?.error?`<p class="job-error" role="alert">${esc(setup.cutter.error)}</p>`:''}
+    ${cutterErr?`<p class="job-error" role="alert">${esc(cutterErr)}</p>`:''}
+    <div class="job-setup-halt">
+      <button type="button" class="danger run-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>Halt</button>
+    </div>
   </section>`;
 }
 

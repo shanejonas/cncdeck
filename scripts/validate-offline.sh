@@ -97,13 +97,13 @@ if hits:
 print("Plain-language audit passed across all tracked source and documentation files.")
 PY
 
-step "7/8" "Verifying UI interaction graph and UX tenets (scripts/verify-ui-graph.py)"
-python3 scripts/verify-ui-graph.py
-
-step "8/8" "Running unified Playwright E2E suite (tests/e2e_suite.py)"
+step "7/8" "Verifying UI interaction graph, UX tenets, and live DOM invariants (scripts/verify-ui-graph.py --live)"
 if [[ -z "${CNCDECK_TEST_BROWSER:-}" && -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
   export CNCDECK_TEST_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 fi
+uv run --with playwright python3 scripts/verify-ui-graph.py --live
+
+step "8/8" "Running unified Playwright E2E suite (tests/e2e_suite.py)"
 uv run --with playwright python3 tests/e2e_suite.py "$@"
 
 printf '\nALL 8 OFFLINE VALIDATION STEPS PASSED.\n'

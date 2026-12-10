@@ -58,7 +58,7 @@ function pendingApprovalsBanner(approvals) {
 }
 
 function checkPill(label, value, yes = 'OK', no = 'Attention', goodValue = true) {
-  const cls = value == null ? 'neutral' : value === goodValue ? '' : 'warn';
+  const cls = value == null ? 'neutral' : value === goodValue ? 'good' : 'warn';
   const txt = value == null ? 'Unknown' : value ? yes : no;
   return `<span class="badge ${cls}">${esc(label)}: ${esc(txt)}</span>`;
 }
@@ -83,6 +83,8 @@ export function pendantView(state, { fmt, date }) {
   const validTool = isProbeTool(activeToolNum) || (activeToolNum >= 1 && activeToolNum <= 99);
   const feedNow = Number.isFinite(r?.feed?.[2]) ? Math.round(r.feed[2]) : null;
   const spindleNow = Number.isFinite(r?.spindle?.[2]) ? Math.round(r.spindle[2]) : null;
+  const feedSlider = state.overrideSliders?.feed ?? (feedNow ?? 100);
+  const spindleSlider = state.overrideSliders?.spindle ?? (spindleNow ?? 100);
   const overrideAvail = connected && ['Idle', 'Run', 'Pause', 'Hold'].includes(r?.state);
   const hasControls = ['machining', 'simulator'].includes(s?.capability);
   const wcs = state.machining?.active_wcs || r?.fields?.WCS || 'G54';
@@ -146,7 +148,7 @@ export function pendantView(state, { fmt, date }) {
 
     <section class="pendant-emergency-strip${isAlarm ? ' has-alarm' : ''}" aria-label="Emergency controls">
       <button type="button" class="danger pendant-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>
-        <span>⯃</span> HALT
+        <svg class="halt-icon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><polygon points="6,1 14,1 19,6 19,14 14,19 6,19 1,14 1,6" fill="currentColor"/></svg> HALT
       </button>
       ${holdButton}
       <button type="button" class="secondary pendant-util-btn" data-action="manual-home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
@@ -159,7 +161,7 @@ export function pendantView(state, { fmt, date }) {
         <div>
           <small>ACTIVE TOOL</small>
           <strong id="active-tool" class="mono">${esc(toolName(activeToolNum, state.toolLibrary))}</strong>
-          <span class="fine mono">TLO <span id="active-tlo">${fmt(r?.tool?.[1])}</span> mm</span>
+          <span class="fine mono nowrap">TLO <span id="active-tlo">${fmt(r?.tool?.[1])}</span> mm</span>
         </div>
         <div><small>SPINDLE</small><strong class="mono"><span id="rpm">${fmt(r?.spindle?.[0], 0)}</span> RPM</strong></div>
         <div><small>FEED OVR</small><strong id="override-feed-live" class="mono">${feedNow != null ? feedNow + '%' : '—'}</strong></div>
@@ -174,7 +176,7 @@ export function pendantView(state, { fmt, date }) {
         </div>
         ${hasControls ? `<div class="actions">
           <button type="button" class="secondary" data-action="select-machine-tool" ${isIdle ? '' : 'disabled'}>Change tool</button>
-          ${validTool ? `<button type="button" class="quiet" data-action="calibrate-machine-tool" ${isIdle ? '' : 'disabled'}>${isProbeTool(activeToolNum) ? 'Calibrate probe' : 'Calibrate TLO'}</button>` : ''}
+          ${validTool ? `<button type="button" class="quiet" data-action="calibrate-machine-tool" ${isIdle ? '' : 'disabled'}>${isProbeTool(activeToolNum) ? 'Calibrate probe' : 'Measure TLO'}</button>` : ''}
         </div>` : ''}
       </div>
       ${cutterProgress ? `<div class="section-space">${cutterProgress}</div>` : ''}
@@ -184,7 +186,6 @@ export function pendantView(state, { fmt, date }) {
       <section class="panel pendant-jog-panel" aria-label="Touch jog controls">
         <div class="panel-head">
           <h2>Jog Pad</h2>
-          <span class="badge neutral">Step: <strong id="pendant-step-readout">${esc(state.jogStep)} mm</strong></span>
         </div>
         <fieldset class="pendant-step-bar">
           <legend class="sr-only">Jog step size</legend>
@@ -219,17 +220,32 @@ export function pendantView(state, { fmt, date }) {
         <section class="panel pendant-ovr-panel" aria-label="Quick overrides">
           <h2>Quick Overrides</h2>
           <div class="pendant-ovr-group">
-            <span class="pendant-ovr-label">Feed</span>
-            <div class="pendant-ovr-btns">
-              ${[50, 75, 100, 125].map(pct => `<button type="button" class="${feedNow === pct ? '' : 'secondary'}" data-action="set-feed-override" data-percent="${pct}" ${overrideAvail ? '' : 'disabled'}>${pct}%</button>`).join('')}
+            <span class="pendant-ovr-label">Feed (M220)</span>
+            <div class="pendant-ovr-btns pendant-ovr-btns-5">
+              ${[50, 75, 100, 125, 150].map(pct => `<button type="button" class="${feedNow === pct ? '' : 'secondary'}" data-action="set-feed-override" data-percent="${pct}" ${overrideAvail ? '' : 'disabled'}>${pct}%</button>`).join('')}
             </div>
           </div>
           <div class="pendant-ovr-group">
-            <span class="pendant-ovr-label">Spindle</span>
-            <div class="pendant-ovr-btns">
+            <span class="pendant-ovr-label">Spindle (M223)</span>
+            <div class="pendant-ovr-btns pendant-ovr-btns-3">
               ${[75, 100, 125].map(pct => `<button type="button" class="${spindleNow === pct ? '' : 'secondary'}" data-action="set-spindle-override" data-percent="${pct}" ${overrideAvail ? '' : 'disabled'}>${pct}%</button>`).join('')}
             </div>
           </div>
+          <details id="pendant-fine-sliders" class="pendant-ovr-details">
+            <summary>Fine sliders</summary>
+            <div class="pendant-ovr-sliders">
+              <div class="override-slider-row">
+                <input id="override-feed-slider" type="range" min="10" max="200" step="5" value="${esc(feedSlider)}" aria-label="Custom feed override percent" ${overrideAvail ? '' : 'disabled'}>
+                <span id="override-feed-slider-val" class="mono override-slider-val">${esc(feedSlider)}%</span>
+                <button type="button" class="secondary" data-action="apply-feed-slider" ${overrideAvail ? '' : 'disabled'}>Apply feed</button>
+              </div>
+              <div class="override-slider-row">
+                <input id="override-spindle-slider" type="range" min="50" max="150" step="5" value="${esc(spindleSlider)}" aria-label="Custom spindle override percent" ${overrideAvail ? '' : 'disabled'}>
+                <span id="override-spindle-slider-val" class="mono override-slider-val">${esc(spindleSlider)}%</span>
+                <button type="button" class="secondary" data-action="apply-spindle-slider" ${overrideAvail ? '' : 'disabled'}>Apply spindle</button>
+              </div>
+            </div>
+          </details>
         </section>
 
         <section class="panel pendant-gamepad-panel" aria-label="USB and Bluetooth Gamepad">
@@ -257,7 +273,7 @@ export function pendantView(state, { fmt, date }) {
         <div class="pendant-mdi-body section-space">
           <form id="mdi-form" class="mdi-form">
             <div class="mdi-input-row">
-              <input id="mdi-command" name="command" type="text" placeholder="e.g. G54, G0 Z10, M3 S10000" autocomplete="off" ${isIdle ? '' : 'disabled'}>
+              <input id="mdi-command" name="command" type="text" aria-label="MDI G-code command" placeholder="e.g. G54, G0 Z10, M3 S10000" autocomplete="off" ${isIdle ? '' : 'disabled'}>
               <button type="submit" class="secondary" ${isIdle ? '' : 'disabled'}>Send MDI</button>
             </div>
             <label class="inline-check">

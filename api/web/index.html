@@ -14,34 +14,34 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <aside class="sidebar">
-    <a class="brand" href="#pendant" aria-label="CNCdeck home"><span class="brand-mark">C</span><span>CNCdeck</span></a>
+    <a class="brand" href="#pendant" aria-label="CNCdeck home" title="CNCdeck"><span class="brand-mark">C</span><span class="brand-text">CNCdeck</span></a>
     <nav aria-label="Primary navigation">
       <div class="nav-group-label">Control</div>
-      <a href="#pendant" data-page="pendant"><span aria-hidden="true">⊞</span>Control &amp; pendant</a>
+      <a href="#pendant" data-page="pendant" title="Control &amp; pendant"><span class="nav-icon" aria-hidden="true">⊞</span><span class="nav-label">Control &amp; pendant</span></a>
       <div class="nav-group-label">Job workflow</div>
-      <a href="#setup" data-page="setup"><span aria-hidden="true">◇</span>Setup &amp; stock</a>
-      <a href="#prepare" data-page="prepare"><span aria-hidden="true">◈</span>Prepare &amp; simulate</a>
-      <a href="#run" data-page="run"><span aria-hidden="true">▶</span>Run &amp; monitor</a>
-      <a href="#inspect" data-page="inspect"><span aria-hidden="true">◎</span>Inspect &amp; ops</a>
+      <a href="#setup" data-page="setup" title="Setup &amp; stock"><span class="nav-icon" aria-hidden="true">◇</span><span class="nav-label">Setup &amp; stock</span></a>
+      <a href="#prepare" data-page="prepare" title="Prepare &amp; simulate"><span class="nav-icon" aria-hidden="true">◈</span><span class="nav-label">Prepare &amp; simulate</span></a>
+      <a href="#run" data-page="run" title="Run &amp; monitor"><span class="nav-icon" aria-hidden="true">▶</span><span class="nav-label">Run &amp; monitor</span></a>
+      <a href="#inspect" data-page="inspect" title="Inspect &amp; ops"><span class="nav-icon" aria-hidden="true">◎</span><span class="nav-label">Inspect &amp; ops</span></a>
       <div class="nav-group-label">Library &amp; system</div>
-      <a href="#tools" data-page="tools"><span aria-hidden="true">↧</span>Tool library</a>
-      <a href="#agent" data-page="agent"><span aria-hidden="true">✦</span>Agent &amp; approvals <span id="approval-badge" class="nav-badge" hidden>0</span></a>
-      <a href="#system" data-page="system"><span aria-hidden="true">≡</span>System</a>
+      <a href="#tools" data-page="tools" title="Tool library"><span class="nav-icon" aria-hidden="true">↧</span><span class="nav-label">Tool library</span></a>
+      <a href="#agent" data-page="agent" title="Agent &amp; approvals"><span class="nav-icon" aria-hidden="true">✦</span><span class="nav-label">Agent &amp; approvals</span> <span id="approval-badge" class="nav-badge" hidden>0</span></a>
+      <a href="#system" data-page="system" title="System"><span class="nav-icon" aria-hidden="true">≡</span><span class="nav-label">System</span></a>
     </nav>
-    <div class="sidebar-bottom"><span id="connection-dot" class="dot"></span><div><strong id="connection-label">Connecting</strong><small id="connection-target">Waiting for the daemon</small></div></div>
+    <div class="sidebar-bottom"><span id="connection-dot" class="dot"></span><div><strong id="connection-label">Connecting…</strong><small id="connection-target">Waiting for the daemon</small></div></div>
     <button id="lock" class="quiet" hidden>Forget API token</button>
   </aside>
   <main id="main" tabindex="-1">
     <header class="topbar">
       <div>
-        <div class="eyebrow"><span id="machine-eyebrow">CNCDECK</span> / <span id="access-label">CONNECTING</span></div>
+        <div class="eyebrow"><span id="machine-eyebrow">CNCDECK</span><span id="eyebrow-sep"> / </span><span id="access-label">CONNECTING</span></div>
         <h1 id="page-title">Control &amp; pendant</h1>
         <p id="page-description">Live machine status, jogging, overrides, and quick controls.</p>
       </div>
       <div class="top-actions">
         <button id="topbar-approvals-btn" type="button" class="secondary topbar-approval-btn" data-action="open-approval-drawer" hidden>Approvals (<span id="topbar-approvals-count">0</span>)</button>
         <a id="autonomy-pill" class="badge neutral autonomy-pill" href="#agent" hidden></a>
-        <span id="state-badge" class="badge">Unknown</span>
+        <span id="state-badge" class="badge neutral">Connecting…</span>
         <button id="refresh" class="secondary">Refresh</button>
       </div>
     </header>
@@ -69,6 +69,7 @@
     <p id="job-review-error" class="job-review-error" role="alert" hidden></p>
     <div class="actions">
       <button type="button" class="secondary" id="job-review-close">Close</button>
+      <a class="button" id="job-review-fix" href="#setup?tab=probe" hidden>Open Setup &amp; stock →</a>
       <button type="button" id="job-review-start" hidden disabled>Start job</button>
     </div>
   </dialog>

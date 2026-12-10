@@ -177,7 +177,7 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 # 7. Tool library with T999990 Probe Calibration open
                 page.goto(f"{base}/#tools", wait_until="domcontentloaded")
                 page.wait_for_selector('[data-action="toggle-probe-cal"]')
-                page.locator('[data-action="toggle-probe-cal"]').click()
+                page.locator('[data-action="toggle-probe-cal"]').first.click()
                 page.wait_for_selector("#probe-cal-form")
                 page.wait_for_timeout(350)
                 snap("07-tools-probe-cal-1440.png", "Tool library · Crib + T999990 3D Probe Calibration")

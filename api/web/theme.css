@@ -8,7 +8,7 @@ button.quiet,.button.quiet{background:transparent!important;color:#b4b0aa!import
 button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline-color:#ffad6d!important}
 nav a:hover{background:#202023!important;color:#f3f0eb!important}nav a[aria-current=page]{background:#2c1d13!important;color:#ff9b52!important;box-shadow:inset 2px 0 #ff8a36!important}
 .dot.live{background:#ff8a36!important;box-shadow:0 0 0 4px #ff8a361a!important}
-.badge{background:#2a1c13!important;border-color:#765032!important;color:#ffac70!important}.badge.neutral{background:#202023!important;border-color:#363639!important;color:#b4b0aa!important}.badge.warn{background:#282216!important;color:#edc46a!important;border-color:#65532d!important}.badge.bad{background:#341d1b!important;border-color:#68332e!important;color:#ff8480!important}
+.badge{background:#2a1c13!important;border-color:#765032!important;color:#ffac70!important}.badge.good{background:#12251d!important;border-color:#266047!important;color:#64e3a4!important}.badge.neutral{background:#202023!important;border-color:#363639!important;color:#b4b0aa!important}.badge.warn{background:#282216!important;color:#edc46a!important;border-color:#65532d!important}.badge.bad{background:#341d1b!important;border-color:#68332e!important;color:#ff8480!important}
 .panel{background:linear-gradient(140deg,#1b1b1e,#141416)!important}.metric,.axis,pre,code,.step-list li{background:#111113!important;border-color:#363639!important;color:#d5d1ca!important}.metric-value,.empty strong{color:#f3f0eb!important}
 label{color:#d2cec8!important}input,select,textarea{background:#101012!important;color:#f3f0eb!important;border-color:#45454a!important}input[type=checkbox]{accent-color:#ff8a36!important}
 .result,.ws-note.good{background:#2a1c13!important;color:#edcdb5!important;border-color:#ff8a36!important}.checks li,td,th,footer{border-color:#363639!important}footer{color:#aaa59f!important}
@@ -21,5 +21,6 @@ label{color:#d2cec8!important}input,select,textarea{background:#101012!important
 .setup-op-card.status-in_progress{border-left-color:#edc46a!important}
 .setup-op-card.status-completed{border-left-color:#ff8a36!important}
 nav a .nav-badge{background:#ff8a36!important;color:#211006!important}
-.vac-live-box,.vac-policy-form,.tele-chart-card,.tele-alerts-list li,.metro-fai-report,.pendant-axis-card,.pendant-step-pill span,.ws-cutsim-kpi,.ws-playback-bar,.ws-wh-item,.ws-cutsim-warn-list li,.ws-optipath-card,.ws-op2-card,.vision-card,.tl-advanced-details{background:#111113!important;border-color:#363639!important}
+.vac-live-box,.vac-policy-form,.tele-chart-card,.tele-alerts-list li,.metro-fai-report,.pendant-axis-card,.pendant-step-pill span,.ws-cutsim-kpi,.ws-playback-bar,.ws-wh-item,.ws-cutsim-warn-list li,.ws-optipath-card,.ws-op2-card,.vision-card,.tl-advanced-details,.sheet-crib-grid,.sheet-crib-chip{background:#111113!important;border-color:#363639!important}
+.pendant-step-pill input:checked + span{background:#2c1d13!important;border-color:#ff8a36!important;color:#ffbc88!important}
 .vac-on-badge{background:#342012!important;border-color:#ff8a36!important;color:#ffad70!important}

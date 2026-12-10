@@ -89,6 +89,7 @@ type Server struct {
 	files           map[string][]byte
 	firmwareImages  map[string][2]string
 	dirs            map[string]bool
+	dynamicProbeBox *ProbeBox
 	state           string
 	progress        int
 	playing         bool
@@ -113,7 +114,7 @@ func StartProtocol(wireProtocol string, f Faults) (*Server, error) {
 	if f.JawStart != nil {
 		s.position = *f.JawStart
 	}
-	s.files["/sd/config.txt"] = []byte("# simulator configuration\nwifi.password test-secret\nsoft_endstop.x_min -300\nsoft_endstop.x_max 0\nsoft_endstop.y_min -200\nsoft_endstop.y_max 0\nsoft_endstop.z_min -120\nsoft_endstop.z_max 20\nalpha_max_rate 3000\nstop_on_cover_open false\n")
+	s.files["/sd/config.txt"] = []byte("# simulator configuration\nwifi.password test-secret\nsoft_endstop.x_min -300\nsoft_endstop.x_max 0\nsoft_endstop.y_min -200\nsoft_endstop.y_max 0\nsoft_endstop.z_min -120\nsoft_endstop.z_max 20\nalpha_max_rate 3000\nstop_on_cover_open false\ncoordinate.clearance_z -3.0\ncoordinate.anchor1_x -287.765\ncoordinate.anchor1_y -202.14\ncoordinate.anchor_width 15.0\n")
 	if f.ConfigText != "" {
 		s.files["/sd/config.txt"] = []byte(f.ConfigText)
 	}
@@ -1161,6 +1162,19 @@ func (p *peer) play(name string) {
 		}
 	}()
 }
+// SetProbeBox updates the simulator's dynamic rectangular workpiece target
+// when no explicit static ProbeTargets.Box was configured.
+func (s *Server) SetProbeBox(box *ProbeBox) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if box == nil {
+		s.dynamicProbeBox = nil
+		return
+	}
+	cp := *box
+	s.dynamicProbeBox = &cp
+}
+
 func (p *peer) probe(cmd string) {
 	f := p.s.fault()
 	if f.Probe == "disconnect" {
@@ -1184,6 +1198,7 @@ func (p *peer) probe(cmd string) {
 		}
 		p.s.mu.Lock()
 		alarm := p.s.state == "Alarm"
+		dynBox := p.s.dynamicProbeBox
 		p.s.mu.Unlock()
 		if alarm {
 			return
@@ -1195,7 +1210,13 @@ func (p *peer) probe(cmd string) {
 			p.text("[PRB:0,0,5:0]\n")
 		default:
 			if f.ProbeTargets != nil {
-				p.targetProbe(cmd, *f.ProbeTargets)
+				targets := *f.ProbeTargets
+				if targets.Box == nil && dynBox != nil {
+					cp := *dynBox
+					targets.Box = &cp
+					targets.SurfaceZ = nil
+				}
+				p.targetProbe(cmd, targets)
 				break
 			}
 			if f.StockFixture != nil {

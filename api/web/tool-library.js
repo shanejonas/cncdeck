@@ -68,6 +68,13 @@ function formatCutTime(seconds) {
   return `${hrs}h ${mins % 60}m`;
 }
 
+function formatDiameter(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  const s3 = n.toFixed(3);
+  return s3.endsWith('0') ? n.toFixed(2) : s3;
+}
+
 function toolLabel(number) {
   if (number === 0) return 'T0 · Wired Z Probe';
   if (number === 999990) return 'T999990 · 3D Touch Probe';
@@ -228,7 +235,7 @@ function toolImportResultBox(result, isPreview = false) {
           <td class="mono"><strong>T${esc(t.number)}</strong></td>
           <td>${esc(t.name)}</td>
           <td>${esc(kindLabel(t.kind))}</td>
-          <td class="mono">Ø${Number(t.diameter_mm || 0).toFixed(2)} mm</td>
+          <td class="mono">Ø${formatDiameter(t.diameter_mm || 0)} mm</td>
           <td class="mono">${Number(t.stickout_mm || 0).toFixed(1)} mm</td>
         </tr>`).join('')}</tbody>
       </table>${result.tools.length > 40 ? `<p class="fine">Showing first 40 of ${result.tools.length} parsed tools.</p>` : ''}</div>`
@@ -265,7 +272,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
     const tlo = t.last_measured_tlo_mm != null
       ? `<span class="mono">${fmt(t.last_measured_tlo_mm, 3)} mm</span>${t.last_calibrated_at ? `<span class="job-subline">${esc(date(t.last_calibrated_at))}</span>` : ''}`
       : '<span class="fine">Uncalibrated</span>';
-    const geometry = `Ø${fmt(t.diameter_mm, 2)} · L${fmt(t.stickout_mm, 1)} mm` +
+    const geometry = `Ø${formatDiameter(t.diameter_mm)} · L${fmt(t.stickout_mm, 1)} mm` +
       (t.flutes ? ` · ${t.flutes}F` : '') +
       (t.corner_radius_mm > 0 ? ` · R${fmt(t.corner_radius_mm, 2)}` : '') +
       (t.pitch_mm > 0 ? ` · P${t.pitch_min_mm > 0 ? fmt(t.pitch_min_mm, 2) + '–' : ''}${fmt(t.pitch_mm, 2)}` : '') +
@@ -275,7 +282,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
     const holder = `Ø${fmt(t.holder_diameter_mm, 1)} × ${fmt(t.holder_length_mm, 1)} mm`;
     const usage = `${formatCutTime(t.usage_seconds)} · ${t.job_count || 0} jobs`;
     return `<tr>
-      <td class="mono"><strong>${esc(toolLabel(t.number))}</strong>${isInstalled ? ' <span class="badge">Loaded</span>' : ''}</td>
+      <td class="mono"><strong>T${esc(t.number)}</strong>${isInstalled ? ' <span class="badge good">Loaded</span>' : ''}</td>
       <td>
         <strong>${esc(t.name)}</strong>
         <span class="job-subline">${esc(kindLabel(t.kind))}${t.material ? ' · ' + esc(t.material) : ''}</span>
@@ -287,7 +294,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
       <td class="mono">${esc(usage)}</td>
       <td>
         <div class="actions">
-          ${idleConnected && !isInstalled ? `<button type="button" class="secondary" data-action="select-machine-tool" data-tool-number="${esc(t.number)}">Load</button>` : ''}
+          ${idleConnected && !isInstalled ? `<button type="button" class="secondary" data-action="load-tool-direct" data-tool-number="${esc(t.number)}">Load</button>` : ''}
           ${is3DProbe ? `<button type="button" class="secondary" data-action="toggle-probe-cal">${state.probeCalOpen ? 'Hide calibration' : 'Calibrate'}</button>` : ''}
           <button type="button" class="secondary" data-action="edit-tool-def" data-tool-number="${esc(t.number)}">Edit</button>
           ${canDelete ? `<button type="button" class="danger" data-action="delete-tool-def" data-tool-number="${esc(t.number)}">Delete</button>` : ''}
@@ -298,6 +305,9 @@ export function toolLibraryPanel(state, { fmt, date }) {
 
   const importOpen = !!state.toolImportOpen || !!state.toolImportResult || !!state.toolImportPreview;
   const autoAssign = state.toolImportAutoAssign !== false;
+  const cachedImportFile = state.toolImportFile
+    ? `<p class="fine tl-import-cached">Cached file ready: <strong class="mono">${esc(state.toolImportFile.name)}</strong></p>`
+    : '';
   const importPanel = `<details id="tool-import-panel" class="tl-import-panel"${importOpen ? ' open' : ''}>
     <summary>Import &amp; export tools (JSON, .camtools, Fusion 360 .tools, CSV)</summary>
     <div class="tl-import-body">
@@ -327,6 +337,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
         <input id="tl-import-auto-assign" type="checkbox"${autoAssign ? ' checked' : ''}>
         <span>Auto-assign missing or duplicate numbers</span>
       </label>
+      ${cachedImportFile}
       <div class="actions tl-import-actions">
         <button type="button" class="secondary" data-action="preview-import-tool-library">Preview import (dry run)</button>
         <button type="button" data-action="import-tool-library">Import file</button>
@@ -341,7 +352,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
   const filterBar = `<div class="tl-filter-bar">
     <input id="tl-search" type="search" value="${esc(query)}" placeholder="Search T#, name, diameter, coating…" aria-label="Filter tool library">
     <div class="tl-filter-pills" role="group" aria-label="Filter tools by category">
-      ${TOOL_FILTERS.map(([id, label]) => `<button type="button" class="${filter === id ? '' : 'secondary'}" data-action="set-tool-filter" data-filter="${esc(id)}">${esc(label)}</button>`).join('')}
+      ${TOOL_FILTERS.map(([id, label]) => `<button type="button" class="${filter === id ? 'tl-filter-active' : 'secondary'}" aria-pressed="${filter === id ? 'true' : 'false'}" data-action="set-tool-filter" data-filter="${esc(id)}">${esc(label)}</button>`).join('')}
     </div>
   </div>`;
 
@@ -360,7 +371,10 @@ export function toolLibraryPanel(state, { fmt, date }) {
         <h2>Tool library (Crib)</h2>
         <span class="fine">${allTools.length} stored tools · hydrates tool changes, cut simulation, setup sheets, and chatter FFT</span>
       </div>
-      <button type="button" data-action="new-tool-def">Add tool</button>
+      <div class="actions">
+        <button type="button" class="secondary" data-action="toggle-probe-cal">${state.probeCalOpen ? 'Hide 3D probe calibration' : '3D Probe calibration'}</button>
+        <button type="button" data-action="new-tool-def">Add tool</button>
+      </div>
     </div>
     ${importPanel}
     ${toolEditorForm(state.toolDraft)}

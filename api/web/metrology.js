@@ -3,12 +3,6 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 }[c]));
 
 const WCS_OPTIONS = ['G54', 'G55', 'G56', 'G57', 'G58', 'G59'];
-const EDGES = [
-  ['front_y', 'Front edge (−Y, probe +Y along X)'],
-  ['back_y', 'Back edge (+Y, probe −Y along X)'],
-  ['left_x', 'Left edge (−X, probe +X along Y)'],
-  ['right_x', 'Right edge (+X, probe −X along Y)'],
-];
 
 export const SAMPLE_FAI_FEATURES_JSON = JSON.stringify([
   {
@@ -77,15 +71,6 @@ export function elevationColorRGB(t) {
   return [239, 68, 68];
 }
 
-function srgbLinear(channel) {
-  const v = channel / 255;
-  return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
-}
-
-function relativeLuminance(r, g, b) {
-  return 0.2126 * srgbLinear(r) + 0.7152 * srgbLinear(g) + 0.0722 * srgbLinear(b);
-}
-
 function marchingSquaresContours(zGrid, nx, ny, minZ, rawSpan, padL, padT, cellW, cellH) {
   if (!(rawSpan > 1e-4) || nx < 2 || ny < 2) return [];
   const levels = [0.167, 0.333, 0.5, 0.667, 0.833];
@@ -97,7 +82,7 @@ function marchingSquaresContours(zGrid, nx, ny, minZ, rawSpan, padL, padT, cellW
   };
   const pushSeg = (p1, p2) => {
     segments.push(
-      `<line x1="${p1[0].toFixed(1)}" y1="${p1[1].toFixed(1)}" x2="${p2[0].toFixed(1)}" y2="${p2[1].toFixed(1)}" stroke="#f8fafc" stroke-opacity="0.5" stroke-width="1.05" stroke-linecap="round"/>`
+      `<line x1="${p1[0].toFixed(1)}" y1="${p1[1].toFixed(1)}" x2="${p2[0].toFixed(1)}" y2="${p2[1].toFixed(1)}" stroke="#f8fafc" stroke-opacity="0.42" stroke-width="1" stroke-linecap="round"/>`
     );
   };
 
@@ -245,7 +230,7 @@ export function surfaceHeatmapSVG(grid, opts = {}) {
   const rects = [];
   const labels = [];
   const showCellValues = nx <= 8 && ny <= 8;
-  const labelFontSize = cellW < 34 || cellH < 20 ? 7.5 : 9;
+  const labelFontSize = 11;
 
   for (let row = 0; row < ny; row++) {
     const zRow = grid.z_mm[row] || [];
@@ -267,9 +252,13 @@ export function surfaceHeatmapSVG(grid, opts = {}) {
         `<rect class="hm-cell" data-hm-cell="1" data-row="${row}" data-col="${col}" data-x="${physX.toFixed(2)}" data-y="${physY.toFixed(2)}" data-z="${zStr}" data-delta="${deltaStr}" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${(cellW + 0.4).toFixed(1)}" height="${(cellH + 0.4).toFixed(1)}" fill="rgb(${r},${g},${b})" stroke="#0b0b0d" stroke-width="0.8"/>`
       );
       if (showCellValues && finiteZ) {
-        const textFill = relativeLuminance(r, g, b) < 0.42 ? '#f8fafc' : '#09110d';
+        const displayVal = z.toFixed(3);
+        const cx = x + cellW / 2;
+        const cy = y + cellH / 2;
+        const pillW = Math.min(Math.max(cellW - 3, 28), Math.max(40, displayVal.length * 6.8 + 8));
+        const pillH = Math.min(Math.max(cellH - 3, 14), 17);
         labels.push(
-          `<text x="${(x + cellW / 2).toFixed(1)}" y="${(y + cellH / 2 + labelFontSize * 0.34).toFixed(1)}" text-anchor="middle" fill="${textFill}" font-size="${labelFontSize}" font-weight="700" font-family="monospace" pointer-events="none">${z.toFixed(3)}</text>`
+          `<g pointer-events="none"><rect x="${(cx - pillW / 2).toFixed(1)}" y="${(cy - pillH / 2).toFixed(1)}" width="${pillW.toFixed(1)}" height="${pillH.toFixed(1)}" rx="3" fill="#0b0b0d" fill-opacity="0.72"/><text x="${cx.toFixed(1)}" y="${(cy + 3.8).toFixed(1)}" text-anchor="middle" fill="#f8fafc" font-size="${labelFontSize}" font-weight="700" font-family="monospace">${displayVal}</text></g>`
         );
       }
     }
@@ -327,14 +316,14 @@ export function surfaceHeatmapSVG(grid, opts = {}) {
       ${programOverlay}
       ${labels.join('')}
       <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="#46464a" stroke-width="1" pointer-events="none"/>
-      <text x="${padL}" y="${H - 12}" fill="#b4b0aa" font-size="10" font-family="monospace">X ${xStart.toFixed(1)}</text>
-      <text x="${padL + plotW}" y="${H - 12}" text-anchor="end" fill="#b4b0aa" font-size="10" font-family="monospace">X ${xEnd.toFixed(1)} mm</text>
-      <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#b4b0aa" font-size="10" font-family="monospace">${yStart.toFixed(0)}</text>
-      <text x="${padL - 6}" y="${padT + 9}" text-anchor="end" fill="#b4b0aa" font-size="10" font-family="monospace">${yEnd.toFixed(0)}</text>
+      <text x="${padL}" y="${H - 10}" fill="#c8c3bc" font-size="11" font-family="monospace">X ${xStart.toFixed(1)}</text>
+      <text x="${padL + plotW}" y="${H - 10}" text-anchor="end" fill="#c8c3bc" font-size="11" font-family="monospace">X ${xEnd.toFixed(1)} mm</text>
+      <text x="${padL - 6}" y="${padT + plotH}" text-anchor="end" fill="#c8c3bc" font-size="11" font-family="monospace">${yStart.toFixed(0)}</text>
+      <text x="${padL - 6}" y="${padT + 10}" text-anchor="end" fill="#c8c3bc" font-size="11" font-family="monospace">${yEnd.toFixed(0)}</text>
       <rect x="${barX}" y="${padT}" width="${barW}" height="${plotH}" rx="2" fill="url(#${gradId})" stroke="#46464a" stroke-width="0.8"/>
-      <text x="${barX + barW + 6}" y="${padT + 9}" fill="#f3f0eb" font-size="9.5" font-family="monospace">${maxZ.toFixed(3)}</text>
-      <text x="${barX + barW + 6}" y="${padT + plotH / 2 + 3}" fill="#b4b0aa" font-size="9.5" font-family="monospace">${((minZ + maxZ) / 2).toFixed(3)}</text>
-      <text x="${barX + barW + 6}" y="${padT + plotH}" fill="#f3f0eb" font-size="9.5" font-family="monospace">${minZ.toFixed(3)}</text>
+      <text x="${barX + barW + 6}" y="${padT + 10}" fill="#f3f0eb" font-size="11" font-family="monospace">${maxZ.toFixed(3)}</text>
+      <text x="${barX + barW + 6}" y="${padT + plotH / 2 + 4}" fill="#c8c3bc" font-size="11" font-family="monospace">${((minZ + maxZ) / 2).toFixed(3)}</text>
+      <text x="${barX + barW + 6}" y="${padT + plotH}" fill="#f3f0eb" font-size="11" font-family="monospace">${minZ.toFixed(3)}</text>
     </svg>
     <div class="metro-heatmap-readout mono" data-heatmap-readout data-default-text="${esc(defaultReadout)}">${esc(defaultReadout)}</div>
     ${coveragePill}
@@ -533,6 +522,10 @@ export function stockEdgeDiagramSVG(edge = 'front_y') {
 export function probeCalibrationCard(state, { fmt, date }, opts = {}) {
   const cal = state.probeCalibration;
   const idle = state.status?.connected && !state.status?.stale && state.status?.report?.state === 'Idle';
+  const probe3d = (state.toolLibrary || []).find(t => Number(t.number) === 999990);
+  const nominalBall = Number.isFinite(Number(probe3d?.diameter_mm)) && Number(probe3d.diameter_mm) > 0
+    ? Number(probe3d.diameter_mm).toFixed(2)
+    : '2.00';
 
   const summary = cal ? `<div class="metro-kpi-grid">
     <div class="metric"><div class="metric-label">Calibrated Ball Ø</div><div class="metric-value">${fmt(cal.calibrated_ball_diameter_mm, 4)}<span class="metric-unit">mm</span></div></div>
@@ -540,17 +533,18 @@ export function probeCalibrationCard(state, { fmt, date }, opts = {}) {
     <div class="metric"><div class="metric-label">X / Y Runout</div><div class="metric-value">${fmt(cal.x_runout_offset_mm, 4)} / ${fmt(cal.y_runout_offset_mm, 4)}<span class="metric-unit">mm</span></div></div>
   </div>
   <p class="fine">Reference: <strong>${esc(cal.reference_kind || 'manual')}</strong> · Measured span ${fmt(cal.measured_span_x_mm, 3)} × ${fmt(cal.measured_span_y_mm, 3)} mm · Calibrated ${esc(date(cal.calibrated_at))}</p>`
-    : '<div class="empty"><strong>No saved 3D probe calibration</strong>Run a ring bore or gauge block cycle below to measure effective ball diameter and stylus runout.</div>';
+    : '<div class="empty compact">No saved 3D probe calibration yet — run a ring bore or gauge block cycle below to measure effective ball Ø and stylus runout.</div>';
 
   return `<section class="panel" aria-labelledby="metro-cal-title">
     <div class="panel-head">
       <h2 id="metro-cal-title">3D Probe Calibration (T999990)</h2>
       <div class="actions">
-        <span class="badge ${cal ? '' : 'neutral'}">${cal ? 'Calibrated' : 'Uncalibrated'}</span>
+        <span class="badge ${cal ? 'good' : 'neutral'}">${cal ? 'Calibrated' : 'Uncalibrated'}</span>
         ${opts.closable ? '<button type="button" class="quiet" data-action="close-probe-cal">Close</button>' : ''}
       </div>
     </div>
     ${summary}
+    <p class="fine">Position the 3D probe stylus centered inside the ring bore or ~5 mm above the gauge block before running.</p>
     <form id="probe-cal-form" class="section-space">
       <div class="form-grid three">
         <div>
@@ -568,161 +562,37 @@ export function probeCalibrationCard(state, { fmt, date }, opts = {}) {
           <label for="cal-known-y">Known Y (mm)</label>
           <input id="cal-known-y" name="known_y_mm" type="number" min="5" max="150" step="0.001" value="25.000" required>
         </div>
-        <div>
-          <label for="cal-nominal-ball">Nominal ball Ø (mm)</label>
-          <input id="cal-nominal-ball" name="nominal_ball_diameter_mm" type="number" min="0.5" max="10" step="0.01" value="2.00" required>
-        </div>
-        <div>
-          <label for="cal-depth">Probe depth (mm)</label>
-          <input id="cal-depth" name="probe_depth_mm" type="number" min="1" max="30" step="0.5" value="4" required>
-        </div>
-        <div>
-          <label for="cal-search">Search distance (mm)</label>
-          <input id="cal-search" name="search_mm" type="number" min="1" max="50" step="0.5" value="16" required>
-        </div>
-        <div>
-          <label for="cal-clearance">Clearance (mm)</label>
-          <input id="cal-clearance" name="clearance_mm" type="number" min="1" max="50" step="0.5" value="5" required>
-        </div>
-        <div>
-          <label for="cal-feed">Feed (mm/min)</label>
-          <input id="cal-feed" name="feed_mm_min" type="number" min="10" max="300" step="5" value="30" required>
-        </div>
       </div>
-      <div class="actions">
+      <details class="probe-cal-advanced">
+        <summary>Advanced options</summary>
+        <div class="form-grid three">
+          <div>
+            <label for="cal-nominal-ball">Nominal ball Ø (mm)</label>
+            <input id="cal-nominal-ball" name="nominal_ball_diameter_mm" type="number" min="0.5" max="10" step="0.01" value="${esc(nominalBall)}" required>
+          </div>
+          <div>
+            <label for="cal-depth">Probe depth (mm)</label>
+            <input id="cal-depth" name="probe_depth_mm" type="number" min="1" max="30" step="0.5" value="4" required>
+          </div>
+          <div>
+            <label for="cal-search">Search distance (mm)</label>
+            <input id="cal-search" name="search_mm" type="number" min="1" max="50" step="0.5" value="16" required>
+          </div>
+          <div>
+            <label for="cal-clearance">Clearance (mm)</label>
+            <input id="cal-clearance" name="clearance_mm" type="number" min="1" max="50" step="0.5" value="5" required>
+          </div>
+          <div>
+            <label for="cal-feed">Feed (mm/min)</label>
+            <input id="cal-feed" name="feed_mm_min" type="number" min="10" max="300" step="5" value="30" required>
+          </div>
+        </div>
+      </details>
+      <div class="actions section-space">
         <button type="submit" ${idle ? '' : 'disabled'}>Run probe calibration</button>
       </div>
     </form>
   </section>`;
-}
-
-function stockAngleCard(state, { fmt, date }) {
-  const idle = state.status?.connected && !state.status?.stale && state.status?.report?.state === 'Idle';
-  const res = state.stockAngleResult;
-  const resultBox = res ? `<div class="result section-space">
-    <div class="panel-head">
-      <strong>Measured skew: <span class="mono">${res.angle_degrees >= 0 ? '+' : ''}${fmt(res.angle_degrees, 4)}°</span></strong>
-      <span class="badge ${res.applied ? '' : 'warn'}">${res.applied ? 'Applied to ' + esc(res.wcs) : 'Measured only'}</span>
-    </div>
-    <dl class="kv">
-      <dt>Edge / WCS</dt><dd class="mono">${esc(res.edge)} · ${esc(res.wcs)}</dd>
-      <dt>Point 1</dt><dd class="mono">${(res.point1_machine_mm || []).map(v => fmt(v, 3)).join(', ')} mm</dd>
-      <dt>Point 2</dt><dd class="mono">${(res.point2_machine_mm || []).map(v => fmt(v, 3)).join(', ')} mm</dd>
-      ${res.rotation_command ? `<dt>WCS command</dt><dd class="mono"><code>${esc(res.rotation_command)}</code></dd>` : ''}
-    </dl>
-    ${res.note ? `<p class="fine">${esc(res.note)}</p>` : ''}
-    <p class="fine">Measured ${esc(date(res.measured_at))}</p>
-  </div>` : '';
-
-  return `<section class="panel" aria-labelledby="metro-angle-title">
-    <div class="panel-head">
-      <h2 id="metro-angle-title">Skewed-Stock Rotation</h2>
-      <span class="badge neutral">G10 L2 R</span>
-    </div>
-    <p>Probe two points along a stock edge to measure part skew and optionally write WCS coordinate rotation.</p>
-    <form id="stock-angle-form">
-      <div class="form-grid">
-        <div>
-          <label for="angle-wcs">WCS</label>
-          <select id="angle-wcs" name="wcs">
-            ${WCS_OPTIONS.map(w => `<option value="${w}">${w}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label for="angle-edge">Probed edge</label>
-          <select id="angle-edge" name="edge">
-            ${EDGES.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
-          </select>
-        </div>
-        <div>
-          <label for="angle-span">Span between contacts (mm)</label>
-          <input id="angle-span" name="span_mm" type="number" min="5" max="250" step="1" value="50" required>
-        </div>
-        <div>
-          <label for="angle-search">Search distance (mm)</label>
-          <input id="angle-search" name="search_mm" type="number" min="1" max="50" step="0.5" value="12" required>
-        </div>
-        <div>
-          <label for="angle-feed">Feed (mm/min)</label>
-          <input id="angle-feed" name="feed_mm_min" type="number" min="10" max="300" step="5" value="40" required>
-        </div>
-        <div class="probe-origin-toggle">
-          <label class="inline-check">
-            <input id="angle-apply" name="apply_rotation" type="checkbox">
-            <span>Apply <code>G10 L2 R</code> rotation to WCS</span>
-          </label>
-        </div>
-      </div>
-      <div class="actions">
-        <button type="submit" ${idle ? '' : 'disabled'}>Measure stock angle</button>
-      </div>
-    </form>
-    ${resultBox}
-    ${hostRotateSection(state, { fmt })}
-  </section>`;
-}
-
-function hostRotateSection(state, { fmt }) {
-  const measuredAngle = state.stockAngleResult?.angle_degrees;
-  const draft = state.gcodeRotateDraft || {};
-  const angleVal = draft.angle_degrees !== undefined
-    ? draft.angle_degrees
-    : (Number.isFinite(measuredAngle) ? Number(measuredAngle.toFixed(4)) : 1.5);
-  const originX = draft.origin_x ?? 0;
-  const originY = draft.origin_y ?? 0;
-  const gcodeText = draft.gcode ?? '';
-  const rot = state.gcodeRotateResult;
-  const rep = rot?.report;
-
-  const output = rot ? `<div class="result section-space">
-    <div class="panel-head">
-      <strong>Rotated G-code ready (${rep?.angle_degrees >= 0 ? '+' : ''}${fmt(rep?.angle_degrees, 4)}°)</strong>
-      <div class="actions">
-        <button type="button" class="secondary" data-action="copy-rotated-gcode">Copy G-code</button>
-        <button type="button" class="secondary" data-action="download-rotated-gcode">Download rotated .nc</button>
-      </div>
-    </div>
-    <dl class="kv">
-      <dt>Origin XY</dt><dd class="mono">${(rep?.origin_xy_mm || [originX, originY]).map(v => fmt(v, 3)).join(', ')} mm</dd>
-      <dt>Moves rotated</dt><dd class="mono">${esc(rep?.rotated_moves ?? 0)}</dd>
-      <dt>G17 arcs rotated</dt><dd class="mono">${esc(rep?.rotated_arcs ?? 0)}</dd>
-      <dt>G53 skipped</dt><dd class="mono">${esc(rep?.skipped_machine_moves ?? 0)}</dd>
-    </dl>
-    ${rep?.notes?.length ? `<ul class="bullet-list">${rep.notes.slice(0, 6).map(n => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
-    <details><summary>Preview rotated G-code</summary><pre>${esc((rot.program || '').slice(0, 8000))}</pre></details>
-  </div>` : '';
-
-  return `<div class="metro-host-rotate section-space">
-    <div class="panel-head">
-      <h3>Rotate G-code XY (Host-Side)</h3>
-      ${Number.isFinite(measuredAngle) ? `<button type="button" class="quiet" data-action="use-measured-skew">Use measured ${measuredAngle >= 0 ? '+' : ''}${fmt(measuredAngle, 3)}°</button>` : '<span class="badge neutral">Carvera G10 L2 R fallback</span>'}
-    </div>
-    <p class="fine">Rotates XY work moves and G17 I/J arc centers on the host when Smoothieware firmware does not support G10 L2 R rotation.</p>
-    <form id="gcode-rotate-form">
-      <div class="form-grid three">
-        <div>
-          <label for="rotate-angle-deg">Angle (° CCW)</label>
-          <input id="rotate-angle-deg" name="angle_degrees" type="number" min="-360" max="360" step="any" value="${esc(angleVal)}" required>
-        </div>
-        <div>
-          <label for="rotate-origin-x">Origin X (mm)</label>
-          <input id="rotate-origin-x" name="origin_x" type="number" step="any" value="${esc(originX)}" required>
-        </div>
-        <div>
-          <label for="rotate-origin-y">Origin Y (mm)</label>
-          <input id="rotate-origin-y" name="origin_y" type="number" step="any" value="${esc(originY)}" required>
-        </div>
-      </div>
-      <div class="field">
-        <label for="rotate-program">G-code to rotate</label>
-        <textarea id="rotate-program" name="gcode" rows="4" spellcheck="false" placeholder="G21 G90 G17 G54&#10;G0 X10 Y10 Z5&#10;G1 Z-1 F120&#10;G1 X50 Y10 F400&#10;G2 X50 Y30 I0 J10 F350&#10;M30" required>${esc(gcodeText)}</textarea>
-      </div>
-      <div class="actions">
-        <button type="submit" class="secondary">Rotate G-code XY</button>
-      </div>
-    </form>
-    ${output}
-  </div>`;
 }
 
 const FAI_KINDS = [
@@ -730,7 +600,7 @@ const FAI_KINDS = [
   ['boss_width', 'Boss width (outside)'],
   ['pocket_width', 'Pocket / slot width (inside)'],
   ['web_width', 'Web width (outside)'],
-  ['z_height', 'Z surface height'],
+  ['surface_z', 'Z surface height'],
 ];
 
 export function buildFaiProbeSpecFromRow(kind, nominal, wcs, axis) {
@@ -809,7 +679,7 @@ function faiCard(state, { fmt, date }) {
         }).join('')}</tbody>
       </table></div>
     </div>
-  `).join('') : '<div class="empty"><strong>No FAI reports yet</strong>Build features visually below and run a first-article inspection to verify machined bores, bosses, webs, and pockets.</div>';
+  `).join('') : '<div class="empty compact">No FAI reports yet — define features below and run a first-article inspection to verify machined bores, bosses, webs, and pockets.</div>';
 
   const parsedFeatures = parseFaiDraftList(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON);
   const visualRows = Array.isArray(parsedFeatures)
@@ -825,16 +695,16 @@ function faiCard(state, { fmt, date }) {
               <button type="button" class="quiet" data-action="fai-remove-feature" data-index="${idx}" ${parsedFeatures.length <= 1 ? 'disabled' : ''}>Remove</button>
             </div>
             <div class="form-grid three">
-              <div><label>Name</label><input type="text" data-fai-field="name" value="${esc(f.name || '')}" required></div>
-              <div><label>Kind</label><select data-fai-field="kind">${FAI_KINDS.map(([id, label]) => `<option value="${id}" ${kind === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></div>
-              <div><label>WCS</label><select data-fai-field="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
+              <div><label for="fai-f-${idx}-name">Name</label><input id="fai-f-${idx}-name" type="text" data-fai-field="name" value="${esc(f.name || '')}" required></div>
+              <div><label for="fai-f-${idx}-kind">Kind</label><select id="fai-f-${idx}-kind" data-fai-field="kind">${FAI_KINDS.map(([id, label]) => `<option value="${id}" ${kind === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></div>
+              <div><label for="fai-f-${idx}-wcs">WCS</label><select id="fai-f-${idx}-wcs" data-fai-field="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
             </div>
             <div class="form-grid three">
-              <div><label>Nominal (mm)</label><input type="number" step="0.001" data-fai-field="nominal_mm" value="${esc(f.nominal_mm ?? 20)}"></div>
-              <div><label>+Tol (mm)</label><input type="number" min="0" step="0.001" data-fai-field="tolerance_plus_mm" value="${esc(f.tolerance_plus_mm ?? 0.05)}"></div>
-              <div><label>−Tol (mm)</label><input type="number" min="0" step="0.001" data-fai-field="tolerance_minus_mm" value="${esc(f.tolerance_minus_mm ?? 0.05)}"></div>
+              <div><label for="fai-f-${idx}-nominal">Nominal (mm)</label><input id="fai-f-${idx}-nominal" type="number" step="0.001" data-fai-field="nominal_mm" value="${esc(f.nominal_mm ?? 20)}"></div>
+              <div><label for="fai-f-${idx}-tolp">+Tol (mm)</label><input id="fai-f-${idx}-tolp" type="number" min="0" step="0.001" data-fai-field="tolerance_plus_mm" value="${esc(f.tolerance_plus_mm ?? 0.05)}"></div>
+              <div><label for="fai-f-${idx}-tolm">−Tol (mm)</label><input id="fai-f-${idx}-tolm" type="number" min="0" step="0.001" data-fai-field="tolerance_minus_mm" value="${esc(f.tolerance_minus_mm ?? 0.05)}"></div>
             </div>
-            ${needsAxis ? `<div class="form-grid"><div><label>Axis</label><select data-fai-field="axis"><option value="X" ${axis === 'X' ? 'selected' : ''}>X axis</option><option value="Y" ${axis === 'Y' ? 'selected' : ''}>Y axis</option></select></div></div>` : ''}
+            ${needsAxis ? `<div class="form-grid"><div><label for="fai-f-${idx}-axis">Axis</label><select id="fai-f-${idx}-axis" data-fai-field="axis"><option value="X" ${axis === 'X' ? 'selected' : ''}>X axis</option><option value="Y" ${axis === 'Y' ? 'selected' : ''}>Y axis</option></select></div></div>` : ''}
           </div>`;
         }).join('')}
         <div class="actions">
@@ -850,195 +720,37 @@ function faiCard(state, { fmt, date }) {
       <span class="badge neutral">${reports.length} reports</span>
     </div>
     ${reportsMarkup}
-    <details class="section-space" id="fai-runner-details" ${reports.length === 0 ? 'open' : ''}>
-      <summary>Run a new First-Article Inspection plan</summary>
-      <form id="fai-run-form" class="section-space">
-        <div class="form-grid">
-          <div>
-            <label for="fai-name">Inspection plan name</label>
-            <input id="fai-name" name="name" type="text" value="Motor Mount First Article" required>
-          </div>
-          <div>
-            <label for="fai-part-number">Part number (optional)</label>
-            <input id="fai-part-number" name="part_number" type="text" placeholder="e.g. MM-204-REV-B">
-          </div>
-        </div>
-        ${visualRows}
-        <details class="section-space" id="fai-json-details">
-          <summary>Advanced: edit raw features JSON</summary>
-          <div class="field">
-            <label for="fai-features-json">Features JSON array</label>
-            <textarea id="fai-features-json" name="features_json" rows="8" spellcheck="false" required>${esc(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON)}</textarea>
-          </div>
-        </details>
-        <div class="actions section-space">
-          <button type="submit" ${idle ? '' : 'disabled'}>Run FAI inspection</button>
-        </div>
-      </form>
-    </details>
-  </section>`;
-}
-
-function surfaceMapCard(state, { fmt, date }) {
-  const idle = state.status?.connected && !state.status?.stale && state.status?.report?.state === 'Idle';
-  const maps = Array.isArray(state.surfaceMaps) ? state.surfaceMaps : [];
-  const selectedId = state.selectedSurfaceMapId && maps.some(m => m.id === state.selectedSurfaceMapId)
-    ? state.selectedSurfaceMapId
-    : maps[0]?.id || '';
-  const selectedMap = maps.find(m => m.id === selectedId) || null;
-  const review = state.surfaceMapReview;
-  const warp = state.surfaceWarpResult;
-
-  const reviewBox = review ? `<div class="probe-review-box section-space">
-    <div class="panel-head">
-      <h3>Reviewed surface map plan</h3>
-      <span class="badge warn">Expires ${esc(date(review.expires_at))}</span>
-    </div>
-    <dl class="kv">
-      <dt>Grid</dt><dd class="mono">${esc(review.spec?.nx)} × ${esc(review.spec?.ny)} (${esc(review.total_points)} probe points)</dd>
-      <dt>Area (${esc(review.spec?.wcs)})</dt><dd class="mono">(${fmt(review.spec?.origin_x_mm, 1)}, ${fmt(review.spec?.origin_y_mm, 1)}) · ${fmt(review.spec?.width_x_mm, 1)} × ${fmt(review.spec?.height_y_mm, 1)} mm</dd>
-      <dt>Est. duration</dt><dd class="mono">${Math.round(review.estimated_duration_sec || 0)} s</dd>
-      <dt>Active tool</dt><dd class="mono">T${esc(review.active_tool)} (TLO ${fmt(review.tlo_mm, 3)} mm)</dd>
-    </dl>
-    <label class="inline-check section-space">
-      <input id="surface-run-confirm" type="checkbox">
-      <span>The 3D probe is installed, the area is clear, and the machine is safe for motion.</span>
-    </label>
-    <div class="actions">
-      <button type="button" id="surface-run-submit" data-action="run-surface-map" disabled>Run surface probe</button>
-      <button type="button" class="secondary" data-action="clear-surface-review">Discard review</button>
-    </div>
-  </div>` : '';
-
-  const mapStats = selectedMap ? `<div class="metro-kpi-grid section-space">
-    <div class="metric"><div class="metric-label">Min Z</div><div class="metric-value">${fmt(selectedMap.min_z_mm, 4)}<span class="metric-unit">mm</span></div></div>
-    <div class="metric"><div class="metric-label">Max Z</div><div class="metric-value">${fmt(selectedMap.max_z_mm, 4)}<span class="metric-unit">mm</span></div></div>
-    <div class="metric"><div class="metric-label">Total Range (Runout)</div><div class="metric-value">${fmt(selectedMap.range_z_mm, 4)}<span class="metric-unit">mm</span></div></div>
-  </div>` : '';
-
-  const warpOutput = warp ? `<div class="result section-space">
-    <div class="panel-head">
-      <strong>G-code warped to surface map</strong>
-      <div class="actions">
-        <button type="button" class="secondary" data-action="copy-warped-gcode">Copy G-code</button>
-        <button type="button" class="secondary" data-action="download-warped-gcode">Download .nc</button>
-      </div>
-    </div>
-    <dl class="kv">
-      <dt>Lines</dt><dd class="mono">${esc(warp.report?.original_lines)} → ${esc(warp.report?.output_lines)}</dd>
-      <dt>Subdivided moves</dt><dd class="mono">${esc(warp.report?.subdivided_moves)}</dd>
-      <dt>Warped Z points</dt><dd class="mono">${esc(warp.report?.warped_points)}</dd>
-      <dt>Z offset range</dt><dd class="mono">${fmt(warp.report?.min_offset_mm, 4)} to ${fmt(warp.report?.max_offset_mm, 4)} mm</dd>
-    </dl>
-    <details><summary>Preview warped G-code</summary><pre>${esc((warp.program || '').slice(0, 8000))}</pre></details>
-  </div>` : '';
-
-  return `<section class="panel" aria-labelledby="metro-surface-title">
-    <div class="panel-head">
-      <h2 id="metro-surface-title">Z Auto-Leveling Surface Maps &amp; G-code Warping</h2>
-      <span class="badge neutral">${maps.length} maps</span>
-    </div>
-    <div class="grid equal">
-      <div>
-        <h3>Probe new height map</h3>
-        <form id="surface-map-review-form">
-          <div class="form-grid three">
-            <div>
-              <label for="sm-wcs">WCS</label>
-              <select id="sm-wcs" name="wcs">${WCS_OPTIONS.map(w => `<option value="${w}">${w}</option>`).join('')}</select>
-            </div>
-            <div>
-              <label for="sm-ox">Origin X (mm)</label>
-              <input id="sm-ox" name="origin_x_mm" type="number" step="0.5" value="0" required>
-            </div>
-            <div>
-              <label for="sm-oy">Origin Y (mm)</label>
-              <input id="sm-oy" name="origin_y_mm" type="number" step="0.5" value="0" required>
-            </div>
-            <div>
-              <label for="sm-wx">Width X (mm)</label>
-              <input id="sm-wx" name="width_x_mm" type="number" min="1" max="400" step="1" value="80" required>
-            </div>
-            <div>
-              <label for="sm-hy">Length Y (mm)</label>
-              <input id="sm-hy" name="height_y_mm" type="number" min="1" max="400" step="1" value="60" required>
-            </div>
-            <div>
-              <label for="sm-ref-mode">Reference Z</label>
-              <select id="sm-ref-mode" name="reference_z_mode">
-                <option value="origin">Origin corner</option>
-                <option value="mean">Surface mean</option>
-                <option value="zero">Absolute zero</option>
-              </select>
-            </div>
-            <div>
-              <label for="sm-nx">Columns (NX)</label>
-              <input id="sm-nx" name="nx" type="number" min="2" max="25" step="1" value="5" required>
-            </div>
-            <div>
-              <label for="sm-ny">Rows (NY)</label>
-              <input id="sm-ny" name="ny" type="number" min="2" max="25" step="1" value="4" required>
-            </div>
-            <div>
-              <label for="sm-clearance">Clearance Z (mm)</label>
-              <input id="sm-clearance" name="clearance_z_mm" type="number" min="0.5" max="50" step="0.5" value="3" required>
-            </div>
-            <div>
-              <label for="sm-depth">Search depth (mm)</label>
-              <input id="sm-depth" name="search_depth_mm" type="number" min="0.5" max="25" step="0.5" value="5" required>
-            </div>
-            <div>
-              <label for="sm-feed">Feed (mm/min)</label>
-              <input id="sm-feed" name="feed_mm_min" type="number" min="10" max="300" step="5" value="60" required>
-            </div>
-          </div>
-          <div class="actions">
-            <button type="submit" ${idle ? '' : 'disabled'}>Review surface map</button>
-          </div>
-        </form>
-        ${reviewBox}
-      </div>
-
-      <div>
-        <div class="panel-head">
-          <h3>2D Elevation Heatmap</h3>
-          ${maps.length ? `<select id="metro-surface-select" aria-label="Select surface map">
-            ${maps.map(m => `<option value="${esc(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${esc(m.wcs)} · ${m.nx}×${m.ny} · Δ${fmt(m.range_z_mm, 3)} mm (${esc(date(m.created_at))})</option>`).join('')}
-          </select>` : ''}
-        </div>
-        <div class="metro-heatmap-box">${surfaceHeatmapSVG(selectedMap, { idPrefix: 'metro' })}</div>
-        ${mapStats}
-      </div>
-    </div>
-
-    <form id="surface-warp-form" class="section-space">
-      <h3>Warp G-code to probed surface</h3>
+    <form id="fai-run-form" class="section-space">
       <div class="form-grid">
         <div>
-          <label for="warp-max-seg">Max XY segment length (mm)</label>
-          <input id="warp-max-seg" name="max_segment_mm" type="number" min="0.25" max="20" step="0.25" value="2.0" required>
+          <label for="fai-name">Inspection plan name</label>
+          <input id="fai-name" name="name" type="text" value="Motor Mount First Article" required>
         </div>
         <div>
-          <label>Selected surface map</label>
-          <p class="mono">${selectedMap ? `${esc(selectedMap.id.slice(0, 12))} · ${esc(selectedMap.wcs)} (${selectedMap.nx}×${selectedMap.ny})` : 'Probe a surface map first'}</p>
+          <label for="fai-part-number">Part number (optional)</label>
+          <input id="fai-part-number" name="part_number" type="text" placeholder="e.g. MM-204-REV-B">
         </div>
       </div>
-      <div class="field">
-        <label for="warp-program">G-code program to warp</label>
-        <textarea id="warp-program" name="program" rows="5" spellcheck="false" placeholder="G21 G90 G54&#10;G0 X5 Y5 Z3&#10;G1 Z-0.1 F100&#10;G1 X75 Y55 F300&#10;G0 Z3&#10;M30">${esc(state.surfaceWarpDraft || '')}</textarea>
-      </div>
-      <div class="actions">
-        <button type="submit" ${selectedMap ? '' : 'disabled'}>Warp G-code</button>
+      ${visualRows}
+      <details class="section-space" id="fai-json-details">
+        <summary>Advanced: edit raw features JSON</summary>
+        <div class="field">
+          <label for="fai-features-json">Features JSON array</label>
+          <textarea id="fai-features-json" name="features_json" rows="8" spellcheck="false" required>${esc(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON)}</textarea>
+        </div>
+      </details>
+      <div class="actions section-space">
+        <button type="submit" ${idle ? '' : 'disabled'}>Run FAI inspection</button>
       </div>
     </form>
-    ${warpOutput}
   </section>`;
 }
 
 export function metrologyView(state, helpers) {
   return `<div class="metrology-console">
     ${faiCard(state, helpers)}
-    ${stockAngleCard(state, helpers)}
-    ${surfaceMapCard(state, helpers)}
+    <section class="panel metro-workflow-callout">
+      <p class="fine">Looking for 3D probing, stock skew, or Z height maps? Open <a href="#setup?tab=probe">Setup &amp; stock → Locate &amp; 3D Probe</a>. For G-code XY rotation or Z-warp transforms, open <a href="#prepare">Prepare &amp; simulate</a>.</p>
+    </section>
   </div>`;
 }

@@ -82,7 +82,7 @@ function sparklineSVG({
     ${mainLine}
     ${endDot}
     <text x="${W - 6}" y="14" text-anchor="end" fill="#8b8680" font-size="9" font-family="monospace">${esc(Math.round(hi))}${esc(unit)}</text>
-    <text x="${W - 6}" y="${H - 4}" text-anchor="end" fill="#8b8680" font-size="9" font-family="monospace">${esc(Math.round(lo))}${esc(unit)}</text>
+    <text x="${W - 14}" y="${H - 12}" text-anchor="end" fill="#8b8680" font-size="9" font-family="monospace">${esc(Math.round(lo))}${esc(unit)}</text>
   </svg>`;
 }
 
@@ -105,6 +105,8 @@ export function telemetryChartsMarkup(state) {
 
   const hasTemp = tempSeries.some(Number.isFinite);
   const maxTempThresh = Number.isFinite(watchdog.max_spindle_temp_c) ? watchdog.max_spindle_temp_c : 65;
+  const spindleStoppedIdle = report?.state === 'Idle' && (!Number.isFinite(curRPM) || Math.round(curRPM) === 0);
+  const targetBadgeLabel = spindleStoppedIdle ? 'Target —' : `Target ${Number.isFinite(curTarget) ? Math.round(curTarget) : '—'}`;
 
   return `<div class="tele-charts-grid">
     <div class="tele-chart-card">
@@ -113,7 +115,7 @@ export function telemetryChartsMarkup(state) {
           <span class="tele-chart-label">Spindle RPM vs Target</span>
           <strong class="tele-chart-val">${Number.isFinite(curRPM) ? Math.round(curRPM) : '—'} <small>RPM</small></strong>
         </div>
-        <span class="badge neutral">Target ${Number.isFinite(curTarget) ? Math.round(curTarget) : '—'}</span>
+        <span class="badge neutral">${targetBadgeLabel}</span>
       </div>
       ${sparklineSVG({
         id: 'rpm',
@@ -196,14 +198,13 @@ export function updateTelemetryCharts(state, timeFn) {
   if (alertsHost) alertsHost.innerHTML = telemetryAlertsMarkup(state, timeFn);
 }
 
-export function vacuumAndTelemetryView(state, { time, date }) {
+export function vacuumPolicyView(state, { time }) {
   const cap = state.status?.capability;
   if (cap !== 'machining' && cap !== 'simulator') return '';
 
   const vac = state.vacuum;
   const pol = vac?.policy || { auto_ext: false, cooldown_seconds: 10, pause_during_tool_change: true, power_percent: 100 };
   const extOn = vac?.ext_on ?? state.readiness?.diagnostic?.ext_on ?? null;
-  const connected = state.status?.connected && !state.status?.stale;
   const fwAuto = vac?.firmware_auto_ext;
   const fwBadge = fwAuto == null
     ? '<span class="badge neutral">Firmware auto_ext_out: Unknown</span>'
@@ -217,11 +218,11 @@ export function vacuumAndTelemetryView(state, { time, date }) {
         ? '<span class="badge neutral">EXT VACUUM OFF</span>'
         : '<span class="badge neutral">EXT STATE UNKNOWN</span>';
 
-  const vacuumPanel = `<section class="panel machine-vacuum" id="machine-vacuum-panel" aria-labelledby="vacuum-title">
+  return `<section class="panel machine-vacuum" id="machine-vacuum-panel" aria-labelledby="vacuum-title">
     <div class="panel-head">
       <div>
-        <h2 id="vacuum-title">EXT SSR Vacuum &amp; Dust Collector</h2>
-        <p class="tele-sub">Live solid-state relay control (safe during Run, Pause, and Hold) plus automatic post-job cooldown.</p>
+        <h2 id="vacuum-title">EXT Vacuum Cooldown Policy</h2>
+        <p class="tele-sub">Automatic job-start, tool-change pause, and post-job cooldown policy for the EXT SSR relay.</p>
       </div>
       <div class="actions">
         ${vacStateBadge}
@@ -234,13 +235,11 @@ export function vacuumAndTelemetryView(state, { time, date }) {
           <span class="vac-led" aria-hidden="true"></span>
           <div>
             <strong>${extOn === true ? 'Vacuum Running' : extOn === false ? 'Vacuum Off' : 'Status Pending'}</strong>
-            <small>${vac?.note ? esc(vac.note) : 'Direct M851 / M852 SSR switching'}</small>
+            <small>${vac?.note ? esc(vac.note) : 'Manual live SSR switching lives in Control & pendant'}</small>
           </div>
         </div>
         <div class="actions">
-          <button type="button" id="vacuum-ext-toggle" class="${extOn === true ? 'secondary' : ''}" data-action="toggle-vacuum-ext" data-enabled="${extOn === true ? 'false' : 'true'}" ${connected ? '' : 'disabled'}>
-            ${extOn === true ? 'Turn Vacuum Off' : 'Turn Vacuum On'}
-          </button>
+          <a class="button secondary" href="#pendant">Manual toggle in Control &amp; pendant →</a>
         </div>
       </div>
       <form id="vacuum-policy-form" class="vac-policy-form">
@@ -270,6 +269,11 @@ export function vacuumAndTelemetryView(state, { time, date }) {
       </form>
     </div>
   </section>`;
+}
+
+export function telemetryPanelView(state, { time, date }) {
+  const cap = state.status?.capability;
+  if (cap !== 'machining' && cap !== 'simulator') return '';
 
   const tele = state.telemetry || {};
   const wd = tele.watchdog || { enabled: true, rpm_droop_percent: 25, min_target_rpm: 3000, consecutive_samples: 3, max_spindle_temp_c: 65, action: 'alert' };
@@ -311,14 +315,14 @@ export function vacuumAndTelemetryView(state, { time, date }) {
       </table></div>${replayMarkup}`
     : '<p class="fine">Completed jobs automatically save flight telemetry summaries here.</p>';
 
-  const telemetryPanel = `<section class="panel machine-telemetry" id="machine-telemetry-panel" aria-labelledby="telemetry-title">
+  return `<section class="panel machine-telemetry" id="machine-telemetry-panel" aria-labelledby="telemetry-title">
     <div class="panel-head">
       <div>
         <h2 id="telemetry-title">Live Telemetry &amp; Spindle Watchdog</h2>
         <p class="tele-sub">Real-time spindle load, thermal trend, feed override, stall protection, and per-job flight recorder.</p>
       </div>
       <div class="actions">
-        <span class="badge ${wd.enabled ? '' : 'neutral'}">Watchdog: ${wd.enabled ? esc(wd.action || 'alert') : 'Off'}</span>
+        <span class="badge ${(tele.alerts || []).length ? 'warn' : 'neutral'}">Watchdog: ${wd.enabled ? ((tele.alerts || []).length ? esc(wd.action || 'alert') : 'Armed') : 'Off'}</span>
         <span id="tele-sample-count" class="badge neutral">${(tele.samples || []).length} samples</span>
       </div>
     </div>
@@ -375,6 +379,8 @@ export function vacuumAndTelemetryView(state, { time, date }) {
       </div>
     </div>
   </section>`;
+}
 
-  return `${vacuumPanel}${telemetryPanel}`;
+export function vacuumAndTelemetryView(state, helpers) {
+  return `${telemetryPanelView(state, helpers)}${vacuumPolicyView(state, helpers)}`;
 }

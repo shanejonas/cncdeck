@@ -10,16 +10,17 @@
 /* Setup journeys: one step at a time, with less-used controls folded away. */
 .ws-layout{grid-template-columns:minmax(0,1fr) 350px;align-items:start}
 @media(min-width:951px){.ws-layout>div:first-child{position:sticky;top:20px;align-self:start}}
-.ws-canvas{height:clamp(540px,70vh,760px)}
-.ws-inspector{position:sticky;top:20px;padding:22px}
-.ws-summary{margin-bottom:12px}.ws-summary>small{font-size:12px}
-.ws-journeys{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 22px}
-.ws-journeys button{font-size:13px;min-height:38px}
+.ws-canvas{height:clamp(490px,62vh,680px)}
+.ws-inspector{position:sticky;top:16px;padding:18px}
+.ws-summary{margin-bottom:6px}.ws-summary>small{font-size:12px}
+.ws-dirty-pill{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;border:1px solid #8a6424;background:#241c0d;color:#f4d694;font:600 11px var(--mono);white-space:nowrap}
+.ws-journeys{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.ws-journeys button{font-size:12px;min-height:32px;padding:5px 12px}
 .ws-journeys button[aria-pressed=true]{border-color:#ff8a36!important;color:#ffac70!important}
-#ws-steps{display:grid;gap:4px;margin-bottom:22px;border-bottom:1px solid var(--line);padding-bottom:18px}
-#ws-steps button{text-align:left;display:flex;gap:10px;align-items:center;border:0!important;min-height:30px;padding:5px 0;font-size:12px}
+#ws-steps{display:grid;gap:4px;margin-bottom:18px;border-bottom:1px solid var(--line);padding-bottom:14px}
+#ws-steps button{text-align:left;display:flex;gap:10px;align-items:center;border:1px solid transparent!important;border-radius:7px;min-height:32px;padding:6px 10px;font-size:12px}
 #ws-steps button span{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border:1px solid var(--line);border-radius:50%;font:11px var(--mono)}
-#ws-steps button[aria-current=step]{color:#ffac70!important}#ws-steps button[aria-current=step] span{border-color:#ff8a36;background:#302014}
+#ws-steps button[aria-current=step]{color:#ffac70!important;background:#241910;border:1px solid #b56b37!important;padding:6px 10px;border-radius:7px}#ws-steps button[aria-current=step] span{border-color:#ff8a36;background:#302014}
 .ws-inspector h2{font-size:19px;margin-bottom:12px}.ws-inspector p{font-size:12px;line-height:1.55}
 .ws-inspector label{display:block;font-size:12px;margin-top:12px}
 .ws-inspector input,.ws-inspector select{font-size:13px}.ws-inspector button{font-size:12px}
@@ -27,6 +28,7 @@
 .ws-inspector details{padding:12px 0;border-top:1px solid var(--line);margin:16px 0 0}
 .ws-inspector details>summary{margin-bottom:0}.ws-inspector details[open]>summary{margin-bottom:16px}
 .ws-inspector .ws-fields{margin-top:14px}.ws-inspector .ws-fields label{margin-top:0}
+.ws-fields.one{grid-template-columns:1fr}
 .ws-mount{background:transparent!important;border:0;padding:0;margin:0 0 18px}
 .ws-mount-state{color:var(--muted);font-size:12px}.ws-problem{color:var(--red)!important}
 .ws-mount.valid .ws-mount-state{color:#e4bf8e!important}
@@ -36,11 +38,6 @@
 #ws-step-actions{margin:22px 0 0;padding-top:18px;border-top:1px solid var(--line)}
 #ws-step-actions button:last-child{flex:1}
 .ws-clamp-record,.ws-record-tools{font-size:11px}.ws-clamp-record .actions{flex-wrap:wrap}
-#ws-measurement-panel{margin-top:24px;padding-top:20px;border-top:1px solid var(--line)}
-#ws-measurement-panel h3{margin-top:0;font-size:15px}
-#ws-measurement-panel>details{margin-bottom:18px}
-.ws-measure-buttons{padding-top:4px;gap:8px;margin-bottom:16px}
-.ws-measure-buttons button{flex:1;white-space:nowrap}
 .ws-library{display:grid;gap:16px;margin-top:22px}.ws-library>.ws-card{padding:18px}
 .ws-library>.ws-card>summary{font-size:14px;font-weight:600}
 .ws-library>.ws-card[open]>summary{margin-bottom:20px}
@@ -69,9 +66,6 @@
 #ws-jaw-review input[type=checkbox]{width:18px;height:18px;margin:2px 0 0;flex:none}
 #ws-jaw-review .actions{margin-top:14px}
 #ws-sweep-status:empty{display:none}
-
-#ws-stock-search{margin:0 0 14px}
-#ws-stock-search input{max-width:10rem}
 
 /* 3D Cut Simulation, CAD-vs-Cut Heatmap & Flexible Workholding */
 .ws-cutsim-mount{display:grid;gap:16px;margin-top:18px}
@@ -123,7 +117,17 @@
 @media(max-width:640px){.ws-cutsim-controls{grid-template-columns:repeat(2,minmax(0,1fr))}.ws-cutsim-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.ws-playback-bar{flex-wrap:wrap}.ws-wh-add-grid{grid-template-columns:1fr}}
 
 /* Full-Bleed 3D Cockpit HUD, Toolpath Move Inspector, CamCraft Popover, OptiPath & Op 2 */
-.ws-toolbar-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ws-toolbar button{white-space:nowrap;flex-shrink:0}
+.ws-toolbar-right{display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
+@media(max-width:1180px){
+  .ws-toolbar{padding:8px 10px;gap:6px}
+  .ws-views{gap:3px}
+  .ws-toolbar-right{gap:4px}
+  .ws-toolbar button{padding:5px 7px;min-height:30px;font-size:10.5px}
+}
+@media(max-width:640px){
+  .ws-toolbar-right{flex-wrap:wrap}
+}
 .ws-stage.has-cockpit-hud .ws-legend,.ws-stage.has-cockpit-hud .ws-scale{bottom:118px}
 
 .ws-cockpit-hud{
@@ -455,10 +459,10 @@
   display:flex;
   justify-content:space-between;
   align-items:center;
-  gap:12px;
+  gap:10px;
   flex-wrap:wrap;
-  margin:0 0 14px;
-  padding-bottom:12px;
+  margin:0 0 10px;
+  padding-bottom:8px;
   border-bottom:1px solid var(--line);
 }
 .ws-mode-tabs{
@@ -467,8 +471,8 @@
   flex-wrap:wrap;
 }
 .ws-mode-tabs button{
-  min-height:36px;
-  padding:7px 14px;
+  min-height:34px;
+  padding:6px 13px;
   font-size:13px;
 }
 .ws-mode-tabs button[aria-selected=true]{
@@ -482,8 +486,8 @@
   font-size:12px;
 }
 .ws-sim-context{
-  margin-bottom:14px;
-  padding-bottom:10px;
+  margin-bottom:10px;
+  padding-bottom:8px;
   border-bottom:1px solid var(--line);
 }
 .ws-sim-stock-pill{
@@ -641,22 +645,83 @@
 .sp-dro-cell {
   border: 1px solid #24342b;
   border-radius: 6px;
-  padding: 7px 9px;
+  padding: 6px 7px;
   background: #0b110e;
   display: grid;
   gap: 2px;
+  min-width: 0;
 }
 .sp-dro-cell span {
   font: 10px var(--mono);
   color: var(--muted);
 }
 .sp-dro-cell strong {
-  font-size: 14px;
+  font-size: 13px;
   color: #edf6f0;
+  white-space: nowrap;
 }
 .sp-dro-cell small {
   font-size: 10px;
   color: var(--muted);
+  white-space: nowrap;
+}
+.sp-nowrap {
+  white-space: nowrap;
+}
+.sp-field-full {
+  grid-column: 1 / -1;
+}
+.sp-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid #265b3d;
+  background: #102419;
+  color: #8ee5b3;
+  font: 600 11px var(--mono);
+  white-space: nowrap;
+}
+.sp-status-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #34d399;
+  flex: none;
+}
+.sp-wcs-warn {
+  border: 1px solid #8a6424;
+  border-left: 3px solid #f59e0b;
+  border-radius: 7px;
+  padding: 9px 11px;
+  background: #211a0e;
+  color: #f4d694;
+  display: grid;
+  gap: 6px;
+  margin: 10px 0 4px;
+}
+.sp-wcs-warn p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #f4d694;
+}
+.sp-jump-btn {
+  justify-self: start;
+  min-height: 28px !important;
+  padding: 4px 9px !important;
+  font-size: 11px !important;
+}
+.sp-card-error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid #68332e;
+  background: #241413;
 }
 .sp-tool-row {
   display: flex;
@@ -816,16 +881,22 @@
   align-items: center;
 }
 .ws-prog-file-btn {
-  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-height: 38px;
   padding: 6px 11px;
   font-size: 12px;
   margin: 0;
   white-space: nowrap;
 }
 .ws-prog-bar-row select {
-  min-height: 36px;
+  box-sizing: border-box;
+  min-height: 38px;
   padding: 6px 8px;
   font-size: 12px;
+  margin: 0;
 }
 .ws-prog-meta-row {
   display: flex;

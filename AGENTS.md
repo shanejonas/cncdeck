@@ -12,3 +12,14 @@ For any UI, UX, or operator-workflow change, follow `docs/UX_TENETS.md`, keep
 `docs/ui-graph.json` in sync, and activate the workspace `cncdeck-ui` skill
 (`.agents/skills/cncdeck-ui/SKILL.md`). Always run `./scripts/validate-offline.sh`
 before declaring UI or backend work complete.
+
+For any substantial UI change (new views, multi-panel refactors, or workflow
+restructuring), run the full 4-lens comprehensive review before declaring the
+work done:
+1. `scripts/verify-ui-graph.py --live` (formal graph invariants and live DOM/a11y/overflow check at `1440×900` and `1024×768`).
+2. Independent Interaction Architect audit against `docs/UX_TENETS.md` and `docs/ui-graph.json`.
+3. Independent Cold-Start Operator Playwright audit against a fresh simulator DB with no pre-seeded profile.
+4. Independent Visual Craft & Shop-Tablet pixel inspection of `tests/ux_storyboard.py` screenshots (`1440×900` and `1024×768`).
+
+Fix any P0 or P1 findings surfaced and re-run the review until it comes back
+clean with zero P0/P1 issues.

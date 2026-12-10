@@ -43,13 +43,21 @@ const ROUTINE_ACTION_LABELS = {
 };
 
 export function mountSetupProbeInspector(host, ctx) {
-  let probeForm = defaultProbeForm();
+  const initWcs = WCS_OPTIONS.includes(ctx.initialWcs) ? ctx.initialWcs : 'G54';
+  let probeForm = { ...defaultProbeForm(), wcs: initWcs };
   let probeAutoStageTouched = false;
   let angleAutoStage = null;
+  let angleForm = {
+    wcs: initWcs,
+    edge: 'front_y',
+    span_mm: 40,
+    search_mm: 12,
+    apply_rotation: false,
+  };
   let probeResult = null;
   let probeCal = null;
   let stockAngle = null;
-  let angleEdge = 'front_y';
+  let machiningSetup = null;
   let surfaceMaps = [];
   let selectedMapId = '';
   let reliefScale = 5;
@@ -58,10 +66,16 @@ export function mountSetupProbeInspector(host, ctx) {
   let status = ctx.getStatus?.() || null;
   let busy = false;
   let busyLabel = '';
+  const cardError = { probe: '', angle: '', surface: '' };
   let mapBoundsDirty = false;
   let mapDraft = null;
   let panelActive = false;
   let disposed = false;
+
+  function isEditingForm() {
+    const ae = document.activeElement;
+    return !!(ae && host.contains(ae) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(ae.tagName));
+  }
 
   function stockFootprintXY() {
     const stock = ctx.getSetup?.()?.stock;
@@ -75,12 +89,15 @@ export function mountSetupProbeInspector(host, ctx) {
     return [sx, sy];
   }
 
-  function stockDefaults() {
+  function stockDefaults(wcsOverride) {
     const [sx, sy] = stockFootprintXY();
     const insetX = sx > 24 ? 5 : Math.max(1, sx * 0.1);
     const insetY = sy > 24 ? 5 : Math.max(1, sy * 0.1);
+    const wcs = WCS_OPTIONS.includes(wcsOverride)
+      ? wcsOverride
+      : (WCS_OPTIONS.includes(mapDraft?.wcs) ? mapDraft.wcs : initWcs);
     return {
-      wcs: 'G54',
+      wcs,
       origin_x_mm: Number(insetX.toFixed(1)),
       origin_y_mm: Number(insetY.toFixed(1)),
       width_x_mm: Number(Math.max(6, sx - insetX * 2).toFixed(1)),
@@ -95,8 +112,21 @@ export function mountSetupProbeInspector(host, ctx) {
   }
 
   function ensureMapDraft() {
-    if (!mapDraft) mapDraft = stockDefaults();
+    if (!mapDraft) mapDraft = stockDefaults(initWcs);
     return mapDraft;
+  }
+
+  function isWcsProbed(wcs) {
+    const key = wcs || 'G54';
+    const po = machiningSetup?.probed_origins?.[key];
+    if (po?.current_session === true) {
+      const axes = Array.isArray(po.probed_axes) ? po.probed_axes : null;
+      if (!axes || (axes[0] && axes[1])) return true;
+    }
+    const setupRev = ctx.getSetup?.()?.revision;
+    const orig = machiningSetup?.origin;
+    if (key === 'G54' && Number.isFinite(setupRev) && orig?.state === 'completed' && orig?.result?.revision === setupRev) return true;
+    return false;
   }
 
   function selectedMap() {
@@ -112,7 +142,8 @@ export function mountSetupProbeInspector(host, ctx) {
     } else {
       ctx.scene?.renderSurfaceMapOverlay?.(map, { exaggeration: reliefScale, visible: true });
     }
-    ctx.scene?.renderSurfaceGridPreview?.(ensureMapDraft(), true);
+    const d = ensureMapDraft();
+    ctx.scene?.renderSurfaceGridPreview?.(d, true, { wcsProbed: isWcsProbed(d.wcs) });
   }
 
   function programXYBounds() {
@@ -126,14 +157,32 @@ export function mountSetupProbeInspector(host, ctx) {
     };
   }
 
-  function hasModeledStock() {
+  function modeledStockStatus() {
     const setup = ctx.getSetup?.();
-    if (!setup || setup.stock?.removed_for_setup) return false;
-    return Array.isArray(setup.vises) && setup.vises.some(v => v?.jaws?.fixed?.mounted);
+    if (!setup || setup.stock?.removed_for_setup) {
+      return { available: false, reason: 'stock removed' };
+    }
+    if (ctx.getDirty?.()) {
+      return { available: false, reason: 'unsaved setup edits' };
+    }
+    const mounted = Array.isArray(setup.vises) && setup.vises.some(v => v?.jaws?.fixed?.mounted);
+    if (!mounted) {
+      return { available: false, reason: 'mount & indicate fixed jaw first' };
+    }
+    return { available: true, reason: '' };
+  }
+
+  function hasModeledStock() {
+    return modeledStockStatus().available;
   }
 
   function routineSupportsAutoStage(routine) {
     return ['z_surface', 'xy_corner', 'boss_center'].includes(routine);
+  }
+
+  function renderCardError(key) {
+    if (!cardError[key]) return '';
+    return `<p class="ws-problem sp-card-error" role="alert">${esc(cardError[key])}</p>`;
   }
 
   function renderLiveHeader() {
@@ -144,7 +193,7 @@ export function mountSetupProbeInspector(host, ctx) {
     const tool = r?.tool?.[0];
     const tlo = r?.tool?.[1];
     const probeLoaded = tool === 999990;
-    const toolWaiting = r?.state === 'Tool';
+    const toolWaiting = r?.state === 'Tool' || (machiningSetup?.cutter?.state === 'tool_change_wait' && !(r?.state === 'Idle' && probeLoaded));
     const toolLibrary = ctx.getToolLibrary?.() || [];
     const calDia = probeCal?.calibrated_ball_diameter_mm;
     const calBadge = Number.isFinite(calDia)
@@ -182,11 +231,12 @@ export function mountSetupProbeInspector(host, ctx) {
       </div>
       <div class="sp-tool-row">
         <div class="sp-tool-meta">
-          <span class="mono"><strong>${esc(toolName(tool, toolLibrary))}</strong>${Number.isFinite(tlo) ? ` · TLO ${fmt(tlo)} mm` : ''}</span>
+          <span class="mono"><strong>${esc(toolName(tool, toolLibrary))}</strong></span>
+          ${Number.isFinite(tlo) ? `<span class="mono fine sp-nowrap">TLO ${fmt(tlo)} mm</span>` : ''}
           ${calBadge}
         </div>
         <div class="actions">
-          ${toolWaiting ? `<button type="button" data-sp-action="confirm-probe">Confirm 3D Probe installed</button>` : !probeLoaded ? `<button type="button" class="secondary" data-sp-action="load-probe" ${isIdle ? '' : 'disabled'}>Load 3D Probe</button>` : '<span class="badge">3D Probe ready</span>'}
+          ${toolWaiting ? `<button type="button" data-sp-action="confirm-probe">Confirm 3D Probe installed</button>` : !probeLoaded ? `<button type="button" class="secondary" data-sp-action="load-probe" ${isIdle ? '' : 'disabled'}>Load 3D Probe</button>` : '<span class="sp-status-pill"><i class="sp-status-dot" aria-hidden="true"></i>3D Probe ready</span>'}
           ${busy ? `<button type="button" class="danger" data-sp-action="halt">Halt</button>` : ''}
           <button type="button" class="secondary" data-sp-action="toggle-jog">${jogOpen ? 'Hide Quick Jog' : 'Quick Jog'}</button>
         </div>
@@ -200,13 +250,15 @@ export function mountSetupProbeInspector(host, ctx) {
     const s = status;
     const isIdle = !!s?.connected && !s?.stale && s?.report?.state === 'Idle';
     const pf = probeForm;
-    const canAuto = hasModeledStock() && routineSupportsAutoStage(pf.routine);
+    const stockState = modeledStockStatus();
+    const canAuto = stockState.available && routineSupportsAutoStage(pf.routine);
     if (!probeAutoStageTouched) pf.auto_stage = canAuto;
     const autoChecked = canAuto && !!pf.auto_stage;
     const diagram = probeRoutineDiagramSVG(pf.routine, pf);
     const wcsSelection = pf.set_origin === false ? 'none' : (pf.wcs || 'G54');
     const actionLabel = ROUTINE_ACTION_LABELS[pf.routine] || 'Run 3D probe';
     const routineFields = probeRoutineFields(pf, { plateThicknessInAdvanced: true });
+    const routineGridClass = pf.routine === 'xy_corner' || pf.routine === 'bore_center' ? 'one' : 'two';
 
     return `<section class="sp-card" aria-labelledby="sp-probe-title">
       <div class="panel-head">
@@ -217,13 +269,13 @@ export function mountSetupProbeInspector(host, ctx) {
       <div class="sp-diagram-slot">${diagram}</div>
       <form id="sp-probe-form">
         <div class="ws-fields two">
-          <div>
+          <div class="sp-field-full">
             <label for="sp-probe-routine">Routine</label>
             <select id="sp-probe-routine" name="routine">
               ${ROUTINES.map(([id, label]) => `<option value="${id}" ${pf.routine === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}
             </select>
           </div>
-          <div>
+          <div class="sp-field-full">
             <label for="sp-probe-wcs">Target WCS</label>
             <select id="sp-probe-wcs" name="wcs">
               ${WCS_OPTIONS.map(w => `<option value="${w}" ${wcsSelection === w ? 'selected' : ''}>${w}</option>`).join('')}
@@ -233,20 +285,21 @@ export function mountSetupProbeInspector(host, ctx) {
         </div>
         <label class="inline-check sp-check-row">
           <input id="sp-probe-autostage" name="auto_stage" type="checkbox" ${autoChecked ? 'checked' : ''} ${canAuto ? '' : 'disabled'}>
-          <span>Auto-stage from modeled stock${canAuto ? '' : (routineSupportsAutoStage(pf.routine) ? ' (mount & indicate fixed jaw first)' : ' (manual start required for internal bores/pockets)')}</span>
+          <span>Auto-stage from modeled stock${canAuto ? '' : (routineSupportsAutoStage(pf.routine) ? ` (${stockState.reason})` : ' (manual start required for internal bores/pockets)')}</span>
         </label>
-        ${routineFields ? `<div class="ws-fields two">${routineFields}</div>` : ''}
+        ${routineFields ? `<div class="ws-fields ${routineGridClass}">${routineFields}</div>` : ''}
         <details class="sp-adv-details">
           <summary>Advanced options (search, depth, feed, ball Ø ${fmt(pf.ball_diameter_mm, 3)} mm)</summary>
           <div class="ws-fields two">
-            <div><label for="sp-search">Search (mm)</label><input id="sp-search" name="search_distance_mm" type="number" min="1" max="50" step="0.5" value="${esc(pf.search_distance_mm)}" required></div>
-            <div><label for="sp-clearance">Clearance (mm)</label><input id="sp-clearance" name="clearance_mm" type="number" min="1" max="50" step="0.5" value="${esc(pf.clearance_mm)}" required></div>
-            <div><label for="sp-depth">Depth (mm)</label><input id="sp-depth" name="probe_depth_mm" type="number" min="1" max="30" step="0.5" value="${esc(pf.probe_depth_mm)}" required></div>
-            <div><label for="sp-feed">Feed (mm/min)</label><input id="sp-feed" name="feed_mm_min" type="number" min="10" max="300" step="5" value="${esc(pf.feed_mm_min)}" required></div>
-            <div><label for="sp-ball">Ball Ø (mm)</label><input id="sp-ball" name="ball_diameter_mm" type="number" min="0.5" max="10" step="0.001" value="${esc(pf.ball_diameter_mm)}" required></div>
-            ${pf.routine === 'z_surface' ? `<div><label for="probe-plate-thickness">Touchplate thickness (mm)</label><input id="probe-plate-thickness" name="plate_thickness_mm" type="number" min="0" max="50" step="0.01" value="${esc(pf.plate_thickness_mm ?? 0)}"></div>` : ''}
+            <div><label for="sp-search">Search (mm)</label><input id="sp-search" name="search_distance_mm" type="number" min="1" max="50" step="any" value="${esc(pf.search_distance_mm)}" required></div>
+            <div><label for="sp-clearance">Clearance (mm)</label><input id="sp-clearance" name="clearance_mm" type="number" min="1" max="50" step="any" value="${esc(pf.clearance_mm)}" required></div>
+            <div><label for="sp-depth">Depth (mm)</label><input id="sp-depth" name="probe_depth_mm" type="number" min="1" max="30" step="any" value="${esc(pf.probe_depth_mm)}" required></div>
+            <div><label for="sp-feed">Feed (mm/min)</label><input id="sp-feed" name="feed_mm_min" type="number" min="10" max="300" step="any" value="${esc(pf.feed_mm_min)}" required></div>
+            <div><label for="sp-ball">Ball Ø (mm)</label><input id="sp-ball" name="ball_diameter_mm" type="number" min="0.5" max="10" step="any" value="${esc(pf.ball_diameter_mm)}" required></div>
+            ${pf.routine === 'z_surface' ? `<div><label for="probe-plate-thickness">Touchplate thickness (mm)</label><input id="probe-plate-thickness" name="plate_thickness_mm" type="number" min="0" max="50" step="any" value="${esc(pf.plate_thickness_mm ?? 0)}"></div>` : ''}
           </div>
         </details>
+        ${renderCardError('probe')}
         <div class="actions">
           <button type="submit" id="sp-probe-submit" ${isIdle && !busy ? '' : 'disabled'}>${esc(actionLabel)}</button>
         </div>
@@ -258,6 +311,7 @@ export function mountSetupProbeInspector(host, ctx) {
   function renderSkewSection() {
     const s = status;
     const isIdle = !!s?.connected && !s?.stale && s?.report?.state === 'Idle';
+    const stockState = modeledStockStatus();
     const res = stockAngle;
     const angleSummary = res && Number.isFinite(res.angle_degrees)
       ? `<div class="result section-space">
@@ -277,34 +331,35 @@ export function mountSetupProbeInspector(host, ctx) {
         <h3 id="sp-skew-title">2. Stock Skew Angle (Optional)</h3>
         <span class="badge neutral">2-point edge</span>
       </div>
-      <div class="sp-diagram-slot">${stockEdgeDiagramSVG(angleEdge)}</div>
+      <div class="sp-diagram-slot">${stockEdgeDiagramSVG(angleForm.edge)}</div>
       <form id="sp-angle-form">
         <div class="ws-fields two">
-          <div>
-            <label for="sp-angle-wcs">WCS</label>
-            <select id="sp-angle-wcs" name="wcs">${WCS_OPTIONS.map(w => `<option value="${w}">${w}</option>`).join('')}</select>
-          </div>
-          <div>
+          <div class="sp-field-full">
             <label for="sp-angle-edge">Edge</label>
-            <select id="sp-angle-edge" name="edge">${EDGES.map(([id, label]) => `<option value="${id}" ${angleEdge === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+            <select id="sp-angle-edge" name="edge">${EDGES.map(([id, label]) => `<option value="${id}" ${angleForm.edge === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
+          </div>
+          <div class="sp-field-full">
+            <label for="sp-angle-wcs">WCS</label>
+            <select id="sp-angle-wcs" name="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${angleForm.wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select>
           </div>
           <div>
             <label for="sp-angle-span">Span (mm)</label>
-            <input id="sp-angle-span" name="span_mm" type="number" min="5" max="250" step="1" value="40" required>
+            <input id="sp-angle-span" name="span_mm" type="number" min="5" max="250" step="any" value="${esc(angleForm.span_mm)}" required>
           </div>
           <div>
             <label for="sp-angle-search">Search (mm)</label>
-            <input id="sp-angle-search" name="search_mm" type="number" min="1" max="50" step="0.5" value="12" required>
+            <input id="sp-angle-search" name="search_mm" type="number" min="1" max="50" step="any" value="${esc(angleForm.search_mm)}" required>
           </div>
         </div>
         <label class="inline-check sp-check-row">
-          <input id="sp-angle-autostage" name="auto_stage" type="checkbox" ${(angleAutoStage === null ? hasModeledStock() : angleAutoStage) && hasModeledStock() ? 'checked' : ''} ${hasModeledStock() ? '' : 'disabled'}>
-          <span>Auto-stage from modeled stock${hasModeledStock() ? '' : ' (mount & indicate fixed jaw first)'}</span>
+          <input id="sp-angle-autostage" name="auto_stage" type="checkbox" ${(angleAutoStage === null ? stockState.available : angleAutoStage) && stockState.available ? 'checked' : ''} ${stockState.available ? '' : 'disabled'}>
+          <span>Auto-stage from modeled stock${stockState.available ? '' : ` (${stockState.reason})`}</span>
         </label>
         <label class="inline-check sp-check-row">
-          <input id="sp-angle-apply" name="apply_rotation" type="checkbox">
+          <input id="sp-angle-apply" name="apply_rotation" type="checkbox" ${angleForm.apply_rotation ? 'checked' : ''}>
           <span>Apply rotation to WCS</span>
         </label>
+        ${renderCardError('angle')}
         <div class="actions">
           <button type="submit" class="secondary" ${isIdle && !busy ? '' : 'disabled'}>Probe stock angle</button>
         </div>
@@ -318,6 +373,7 @@ export function mountSetupProbeInspector(host, ctx) {
     const isIdle = !!s?.connected && !s?.stale && s?.report?.state === 'Idle';
     const d = ensureMapDraft();
     const cur = selectedMap();
+    const wcsProbed = isWcsProbed(d.wcs);
 
     const mapPicker = surfaceMaps.length
       ? `<div class="sp-map-toolbar">
@@ -343,6 +399,13 @@ export function mountSetupProbeInspector(host, ctx) {
         </div>`
       : '<p class="fine">Planned grid points are previewed on the 3D stock (red points fall outside modeled stock).</p>';
 
+    const staleWcsWarning = !wcsProbed
+      ? `<div class="sp-wcs-warn" role="status">
+          <p><strong>${esc(d.wcs)} X/Y has not been probed this session</strong> — probe XYZ corner first so grid points land on the stock.</p>
+          <button type="button" class="quiet sp-jump-btn" data-sp-action="jump-xyz-corner">Jump to XYZ corner ↑</button>
+        </div>`
+      : '';
+
     return `<section class="sp-card" aria-labelledby="sp-map-title">
       <div class="panel-head">
         <h3 id="sp-map-title">3. Z Surface Map &amp; Height Heatmap</h3>
@@ -351,10 +414,10 @@ export function mountSetupProbeInspector(host, ctx) {
       ${heatmapHtml}
       <form id="sp-surface-form" class="section-space">
         <div class="ws-fields two">
-          <div><label for="sp-surf-ox">Origin X (mm)</label><input id="sp-surf-ox" name="origin_x_mm" type="number" step="0.5" value="${esc(d.origin_x_mm)}" required></div>
-          <div><label for="sp-surf-oy">Origin Y (mm)</label><input id="sp-surf-oy" name="origin_y_mm" type="number" step="0.5" value="${esc(d.origin_y_mm)}" required></div>
-          <div><label for="sp-surf-w">Width X (mm)</label><input id="sp-surf-w" name="width_x_mm" type="number" min="2" max="280" step="0.5" value="${esc(d.width_x_mm)}" required></div>
-          <div><label for="sp-surf-h">Length Y (mm)</label><input id="sp-surf-h" name="height_y_mm" type="number" min="2" max="200" step="0.5" value="${esc(d.height_y_mm)}" required></div>
+          <div><label for="sp-surf-ox">Origin X (mm)</label><input id="sp-surf-ox" name="origin_x_mm" type="number" step="any" value="${esc(d.origin_x_mm)}" required></div>
+          <div><label for="sp-surf-oy">Origin Y (mm)</label><input id="sp-surf-oy" name="origin_y_mm" type="number" step="any" value="${esc(d.origin_y_mm)}" required></div>
+          <div><label for="sp-surf-w">Width X (mm)</label><input id="sp-surf-w" name="width_x_mm" type="number" min="2" max="280" step="any" value="${esc(d.width_x_mm)}" required></div>
+          <div><label for="sp-surf-h">Length Y (mm)</label><input id="sp-surf-h" name="height_y_mm" type="number" min="2" max="200" step="any" value="${esc(d.height_y_mm)}" required></div>
           <div><label for="sp-surf-nx">Points X</label><input id="sp-surf-nx" name="nx" type="number" min="2" max="25" step="1" value="${esc(d.nx)}" required></div>
           <div><label for="sp-surf-ny">Points Y</label><input id="sp-surf-ny" name="ny" type="number" min="2" max="25" step="1" value="${esc(d.ny)}" required></div>
         </div>
@@ -363,14 +426,16 @@ export function mountSetupProbeInspector(host, ctx) {
           <div class="ws-fields two">
             <div><label for="sp-surf-wcs">WCS</label><select id="sp-surf-wcs" name="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${d.wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
             <div><label for="sp-surf-ref">Reference Z</label><select id="sp-surf-ref" name="reference_z_mode"><option value="origin" ${d.reference_z_mode === 'origin' ? 'selected' : ''}>Origin (0,0)</option><option value="mean" ${d.reference_z_mode === 'mean' ? 'selected' : ''}>Grid mean</option></select></div>
-            <div><label for="sp-surf-clear">Clearance Z (mm)</label><input id="sp-surf-clear" name="clearance_z_mm" type="number" min="1" max="50" step="0.5" value="${esc(d.clearance_z_mm)}" required></div>
-            <div><label for="sp-surf-depth">Search depth (mm)</label><input id="sp-surf-depth" name="search_depth_mm" type="number" min="1" max="30" step="0.5" value="${esc(d.search_depth_mm)}" required></div>
-            <div><label for="sp-surf-feed">Feed (mm/min)</label><input id="sp-surf-feed" name="feed_mm_min" type="number" min="10" max="200" step="5" value="${esc(d.feed_mm_min)}" required></div>
+            <div><label for="sp-surf-clear">Clearance Z (mm)</label><input id="sp-surf-clear" name="clearance_z_mm" type="number" min="1" max="50" step="any" value="${esc(d.clearance_z_mm)}" required></div>
+            <div><label for="sp-surf-depth">Search depth (mm)</label><input id="sp-surf-depth" name="search_depth_mm" type="number" min="1" max="30" step="any" value="${esc(d.search_depth_mm)}" required></div>
+            <div><label for="sp-surf-feed">Feed (mm/min)</label><input id="sp-surf-feed" name="feed_mm_min" type="number" min="10" max="200" step="any" value="${esc(d.feed_mm_min)}" required></div>
           </div>
         </details>
+        ${staleWcsWarning}
+        ${renderCardError('surface')}
         <div class="actions">
-          <button type="submit" id="sp-surface-submit" ${isIdle && !busy ? '' : 'disabled'}>Probe Z surface map</button>
-          <button type="button" class="secondary" data-sp-action="fill-stock-bounds">Fill from stock</button>
+          <button type="submit" id="sp-surface-submit" class="${cur ? 'secondary' : ''}" ${isIdle && !busy ? '' : 'disabled'}>Probe Z surface map</button>
+          <button type="button" class="${cur ? 'quiet' : 'secondary'}" data-sp-action="fill-stock-bounds">Fill from stock</button>
         </div>
       </form>
     </section>`;
@@ -389,10 +454,11 @@ export function mountSetupProbeInspector(host, ctx) {
   }
 
   async function refreshData() {
-    const [cal, angle, maps] = await Promise.all([
+    const [cal, angle, maps, mSetup] = await Promise.all([
       ctx.api('/metrology/probe-calibration').catch(() => null),
       ctx.api('/metrology/stock-angle').catch(() => null),
       ctx.api('/metrology/surface-maps').catch(() => []),
+      ctx.api('/machining/setup').catch(() => null),
     ]);
     if (disposed) return;
     probeCal = cal;
@@ -402,20 +468,24 @@ export function mountSetupProbeInspector(host, ctx) {
     if (angle && Number.isFinite(angle.angle_degrees)) {
       stockAngle = angle;
     }
+    if (mSetup) machiningSetup = mSetup;
     surfaceMaps = Array.isArray(maps) ? maps : [];
     if (!selectedMapId && surfaceMaps.length) selectedMapId = surfaceMaps[0].id;
-    render();
+    if (!isEditingForm()) render();
+    else sync3DOverlays();
   }
 
-  async function runBusy(label, fn) {
+  async function runBusy(label, fn, cardKey = '') {
     if (busy) return;
     busy = true;
     busyLabel = label || '';
+    if (cardKey) cardError[cardKey] = '';
     render();
     try {
       await fn();
     } catch (e) {
-      ctx.showError?.(e);
+      if (cardKey) cardError[cardKey] = e.message || String(e);
+      else ctx.showError?.(e);
     } finally {
       busy = false;
       busyLabel = '';
@@ -423,10 +493,38 @@ export function mountSetupProbeInspector(host, ctx) {
     }
   }
 
+  async function ensureProbeLoaded(cardKey, allowToolZero = false) {
+    const r = status?.report;
+    const tool = r?.tool?.[0];
+    if (tool === 999990 || (allowToolZero && tool === 0)) return true;
+    if (r?.state === 'Tool' || machiningSetup?.cutter?.state === 'tool_change_wait') {
+      cardError[cardKey] = '3D Touch Probe (T999990) load is waiting — install the probe and click Confirm 3D Probe installed, then retry.';
+      return false;
+    }
+    await ctx.api('/machining/cutter', 'POST', { tool: 999990, confirmed: true });
+    for (let i = 0; i < 4; i++) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      const [st, ms] = await Promise.all([
+        ctx.api('/status').catch(() => status),
+        ctx.api('/machining/setup').catch(() => machiningSetup),
+      ]);
+      status = st;
+      if (ms) machiningSetup = ms;
+      if (status?.report?.tool?.[0] === 999990 && status?.report?.state === 'Idle') {
+        return true;
+      }
+      if (status?.report?.state === 'Tool' || machiningSetup?.cutter?.state === 'tool_change_wait') {
+        break;
+      }
+    }
+    cardError[cardKey] = '3D Touch Probe (T999990) load started — install the probe and click Confirm 3D Probe installed, then retry.';
+    return false;
+  }
+
   function readSurfaceDraftFromForm(form) {
     const fd = new FormData(form);
     return {
-      wcs: String(fd.get('wcs') || mapDraft?.wcs || 'G54'),
+      wcs: String(fd.get('wcs') || mapDraft?.wcs || initWcs),
       origin_x_mm: Number(fd.get('origin_x_mm')),
       origin_y_mm: Number(fd.get('origin_y_mm')),
       width_x_mm: Number(fd.get('width_x_mm')),
@@ -440,8 +538,31 @@ export function mountSetupProbeInspector(host, ctx) {
     };
   }
 
+  function readAngleFormFromDOM(form) {
+    const fd = new FormData(form);
+    const spanVal = fd.get('span_mm');
+    const searchVal = fd.get('search_mm');
+    return {
+      wcs: String(fd.get('wcs') || angleForm.wcs || initWcs),
+      edge: String(fd.get('edge') || angleForm.edge || 'front_y'),
+      span_mm: spanVal !== null && spanVal !== '' ? Number(spanVal) : angleForm.span_mm,
+      search_mm: searchVal !== null && searchVal !== '' ? Number(searchVal) : angleForm.search_mm,
+      apply_rotation: fd.get('apply_rotation') === 'on',
+    };
+  }
+
   host.addEventListener('input', event => {
     const t = event.target;
+    if (t.closest('#sp-probe-form')) {
+      const form = host.querySelector('#sp-probe-form');
+      if (form) probeForm = { ...probeForm, ...buildProbeSpec(form) };
+      return;
+    }
+    if (t.closest('#sp-angle-form')) {
+      const form = host.querySelector('#sp-angle-form');
+      if (form) angleForm = readAngleFormFromDOM(form);
+      return;
+    }
     if (t.closest('#sp-surface-form')) {
       mapBoundsDirty = true;
       mapDraft = readSurfaceDraftFromForm(host.querySelector('#sp-surface-form'));
@@ -455,6 +576,7 @@ export function mountSetupProbeInspector(host, ctx) {
       const form = host.querySelector('#sp-probe-form');
       if (form) probeForm = { ...probeForm, ...buildProbeSpec(form), routine: t.value };
       else probeForm.routine = t.value;
+      cardError.probe = '';
       render();
       return;
     }
@@ -474,9 +596,10 @@ export function mountSetupProbeInspector(host, ctx) {
       render();
       return;
     }
-    if (t.id === 'sp-angle-edge') {
-      angleEdge = t.value;
-      render();
+    if (t.closest('#sp-angle-form')) {
+      const form = host.querySelector('#sp-angle-form');
+      if (form) angleForm = readAngleFormFromDOM(form);
+      if (t.id === 'sp-angle-edge') render();
       return;
     }
     if (t.id === 'sp-map-select') {
@@ -487,7 +610,8 @@ export function mountSetupProbeInspector(host, ctx) {
     if (t.closest('#sp-surface-form')) {
       mapBoundsDirty = true;
       mapDraft = readSurfaceDraftFromForm(host.querySelector('#sp-surface-form'));
-      sync3DOverlays();
+      if (t.id === 'sp-surf-wcs') render();
+      else sync3DOverlays();
     }
   });
 
@@ -499,31 +623,36 @@ export function mountSetupProbeInspector(host, ctx) {
       probeForm = { ...probeForm, ...spec };
       const label = `${ROUTINE_ACTION_LABELS[spec.routine] || 'Probing'}…`;
       runBusy(label, async () => {
+        const allowZero = spec.routine === 'z_surface';
+        if (!await ensureProbeLoaded('probe', allowZero)) return;
         probeResult = null;
         const rev = await ctx.api('/machining/probe-routines/review', 'POST', spec);
         const rec = await ctx.api('/machining/probe-routines/run', 'POST', { review_id: rev.id, confirmed: true });
         probeResult = rec;
         status = await ctx.api('/status');
         ctx.onProbeCompleted?.(rec);
-      });
+        await refreshData();
+      }, 'probe');
       return;
     }
     if (form.id === 'sp-angle-form') {
       event.preventDefault();
+      angleForm = readAngleFormFromDOM(form);
       const fd = new FormData(form);
       const spec = {
-        wcs: String(fd.get('wcs') || 'G54'),
-        edge: String(fd.get('edge') || 'front_y'),
-        span_mm: Number(fd.get('span_mm')),
-        search_mm: Number(fd.get('search_mm')),
+        wcs: angleForm.wcs,
+        edge: angleForm.edge,
+        span_mm: angleForm.span_mm,
+        search_mm: angleForm.search_mm,
         feed_mm_min: 40,
-        apply_rotation: fd.get('apply_rotation') === 'on',
+        apply_rotation: angleForm.apply_rotation,
         auto_stage: fd.get('auto_stage') === 'on',
       };
       runBusy('Probing stock angle…', async () => {
+        if (!await ensureProbeLoaded('angle', false)) return;
         stockAngle = await ctx.api('/metrology/stock-angle', 'POST', { spec, confirmed: true });
         status = await ctx.api('/status');
-      });
+      }, 'angle');
       return;
     }
     if (form.id === 'sp-surface-form') {
@@ -531,12 +660,17 @@ export function mountSetupProbeInspector(host, ctx) {
       const spec = readSurfaceDraftFromForm(form);
       mapDraft = spec;
       runBusy(`Probing ${spec.nx}×${spec.ny} Z surface map…`, async () => {
+        if (!await ensureProbeLoaded('surface', true)) return;
         const rev = await ctx.api('/metrology/surface-maps/review', 'POST', spec);
         const res = await ctx.api('/metrology/surface-maps/run', 'POST', { review_id: rev.id, confirmed: true });
-        if (res?.id) selectedMapId = res.id;
         status = await ctx.api('/status');
+        if (res?.state && res.state !== 'completed') {
+          await refreshData();
+          throw new Error(res.error || `Surface map ${res.state}`);
+        }
+        if (res?.id) selectedMapId = res.id;
         await refreshData();
-      });
+      }, 'surface');
     }
   });
 
@@ -565,6 +699,17 @@ export function mountSetupProbeInspector(host, ctx) {
     const act = btn.dataset.spAction || btn.dataset.action;
     if (act === 'toggle-jog') { jogOpen = !jogOpen; render(); return; }
     if (act === 'fill-stock-bounds') { mapBoundsDirty = false; mapDraft = stockDefaults(); render(); return; }
+    if (act === 'jump-xyz-corner') {
+      const d = ensureMapDraft();
+      probeForm.routine = 'xy_corner';
+      probeForm.wcs = d.wcs || 'G54';
+      probeForm.set_origin = true;
+      render();
+      const title = host.querySelector('#sp-probe-title');
+      title?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      host.querySelector('#sp-probe-submit')?.focus({ preventScroll: true });
+      return;
+    }
     if (act === 'carry-skew' && stockAngle && Number.isFinite(stockAngle.angle_degrees)) {
       ctx.carrySkewToPrepare?.(stockAngle.angle_degrees);
       return;
@@ -577,14 +722,27 @@ export function mountSetupProbeInspector(host, ctx) {
     if (act === 'load-probe') {
       runBusy('Loading 3D Touch Probe (T999990)…', async () => {
         await ctx.api('/machining/cutter', 'POST', { tool: 999990, confirmed: true });
-        status = await ctx.api('/status');
+        const [st, ms] = await Promise.all([
+          ctx.api('/status').catch(() => status),
+          ctx.api('/machining/setup').catch(() => machiningSetup),
+        ]);
+        status = st;
+        if (ms) machiningSetup = ms;
       });
       return;
     }
     if (act === 'confirm-probe') {
       runBusy('Measuring 3D Touch Probe TLO…', async () => {
         await ctx.api('/machining/cutter/continue', 'POST', { confirmed: true });
-        status = await ctx.api('/status');
+        const [st, ms] = await Promise.all([
+          ctx.api('/status').catch(() => status),
+          ctx.api('/machining/setup').catch(() => machiningSetup),
+        ]);
+        status = st;
+        if (ms) machiningSetup = ms;
+        cardError.probe = '';
+        cardError.angle = '';
+        cardError.surface = '';
       });
       return;
     }
@@ -607,12 +765,31 @@ export function mountSetupProbeInspector(host, ctx) {
   refreshData();
 
   return {
+    setWcs(wcs) {
+      if (!WCS_OPTIONS.includes(wcs)) return;
+      probeForm.wcs = wcs;
+      probeForm.set_origin = true;
+      angleForm.wcs = wcs;
+      ensureMapDraft().wcs = wcs;
+      if (!isEditingForm()) render();
+      else sync3DOverlays();
+    },
     observeStatus(next) {
       const prevState = status?.report?.state;
       const prevTool = status?.report?.tool?.[0];
       status = next;
       const r = next?.report;
-      if (prevState !== r?.state || prevTool !== r?.tool?.[0]) {
+      const stateChanged = prevState !== r?.state || prevTool !== r?.tool?.[0];
+      const cutterActive = r?.state === 'Tool' || ['running', 'tool_change_wait'].includes(machiningSetup?.cutter?.state);
+      if (stateChanged || cutterActive) {
+        ctx.api('/machining/setup').then(ms => {
+          if (disposed || !ms) return;
+          const prevCutter = machiningSetup?.cutter?.state;
+          machiningSetup = ms;
+          if ((stateChanged || prevCutter !== ms?.cutter?.state) && !isEditingForm()) render();
+        }).catch(() => {});
+      }
+      if (stateChanged && !isEditingForm()) {
         render();
         return;
       }
@@ -625,14 +802,17 @@ export function mountSetupProbeInspector(host, ctx) {
     onStockChanged() {
       if (!mapBoundsDirty) {
         mapDraft = stockDefaults();
-        render();
+        if (!isEditingForm()) render();
+        else sync3DOverlays();
       } else {
-        sync3DOverlays();
+        if (!isEditingForm()) render();
+        else sync3DOverlays();
       }
     },
     onPanelShown() {
       panelActive = true;
       sync3DOverlays();
+      refreshData();
     },
     onPanelHidden() {
       panelActive = false;

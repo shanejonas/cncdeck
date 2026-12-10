@@ -80,7 +80,10 @@ func (p *peer) targetProbe(cmd string, targets ProbeTargets) {
 	if b := targets.Box; b != nil {
 		if i == 2 && travel < 0 {
 			if start[0] > b.Min[0]-r && start[0] < b.Max[0]+r && start[1] > b.Min[1]-r && start[1] < b.Max[1]+r {
-				consider(b.Top)
+				cx := (b.Min[0] + b.Max[0]) / 2
+				cy := (b.Min[1] + b.Max[1]) / 2
+				z := b.Top + targets.SurfaceSlopeX*(start[0]-cx) + targets.SurfaceSlopeY*(start[1]-cy)
+				consider(z)
 			}
 		} else if (i == 0 || i == 1) && start[2] < b.Top {
 			if start[1-i] > b.Min[1-i]-r && start[1-i] < b.Max[1-i]+r {

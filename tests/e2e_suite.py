@@ -529,9 +529,8 @@ def scenario_workspace_fixtures(pw) -> None:
             wait_clean()
             expect(page.locator("#ws-stock-size")).to_contain_text("120.00")
 
-            # Fixed-jaw indication (simulated: first skewed 0.120°, then re-measured aligned 0.000°) -> Stock -> Adjustable jaw -> Check
+            # Fixed-jaw indication (simulated: auto-hides example stock; skewed 0.120°, then aligned 0.000°) -> Stock -> Adjustable jaw -> Check
             page.locator('#ws-steps [data-step="indicate"]').click()
-            page.locator("#ws-remove-stock").click()
             page.locator("[data-face-sim]").click()
             page.wait_for_function("() => document.querySelector('.ws-reference-result')?.textContent.includes('0.120')")
             page.get_by_text("Simulation & probe settings", exact=True).click()
@@ -553,18 +552,10 @@ def scenario_workspace_fixtures(pw) -> None:
             wait_dirty()
             next_step("Check")
 
-            # Simulate clamp & stock contact measurement plans (success + disconnect fault)
+            # Simulate clamp on Check step; legacy #ws-measurement-panel is removed
             page.locator("#ws-sim-clamp").click()
             page.wait_for_function("() => document.querySelector('.ws-review')?.textContent.includes('simulated')")
-            page.get_by_role("button", name="Sides + top", exact=True).click()
-            page.wait_for_function("() => document.querySelector('#ws-simulate') && !document.querySelector('[data-plan=rectangle]').disabled")
-            page.locator("#ws-simulate").click()
-            page.wait_for_function("() => document.querySelector('#ws-plan-result')?.textContent.includes('SIMULATED · completed')")
-
-            page.get_by_role("button", name="Top plane", exact=True).click()
-            page.locator("#ws-fault").select_option("disconnect")
-            page.locator("#ws-simulate").click()
-            page.wait_for_function("() => document.querySelector('#ws-plan-result')?.textContent.includes('SIMULATED · failed')")
+            assert page.locator("#ws-measurement-panel").count() == 0, "Legacy #ws-measurement-panel must remain deleted"
 
             # Operator clamp-report lock & release
             before_clamp = get_ws()
@@ -639,21 +630,8 @@ def scenario_workspace_fixtures(pw) -> None:
             save_ws()
             assert len(get_ws().get("fixtures", [])) == 0
 
-            # Program clearance (#ws-preflight-section) with G2/G3 arcs
-            page.locator("#ws-preflight-section > summary").click()
-            page.locator("#ws-program").fill(
-                "G21 G90 G17 G54\n"
-                "G0 X10 Y10 Z10\n"
-                "G1 Z-1.5 F200\n"
-                "G2 X30 Y10 I10 J0 F350\n"
-                "G3 X10 Y10 I-10 J0 F350\n"
-                "G0 Z10\n"
-                "M5\n"
-                "M30\n"
-            )
-            page.locator("#ws-preflight").click()
-            page.wait_for_function("() => document.querySelector('#ws-preflight-result')?.textContent.includes('moves checked')")
-            assert "plate_bounds" in (page.locator("#ws-preflight-result").text_content() or "")
+            # Legacy #ws-preflight-section must remain deleted from #setup (canonical owner is #prepare?tab=inspect)
+            assert page.locator("#ws-preflight-section").count() == 0, "Legacy #ws-preflight-section must remain deleted"
 
             # Local STL import & preview
             stl_bytes = (
@@ -819,31 +797,37 @@ def scenario_machine_chatter_vision(pw) -> None:
                 page = browser.new_page(viewport={"width": 1440, "height": 1100})
                 page_errors, bad_responses = attach_error_collectors(page)
 
-                page.goto(f"{base}/#run")
+                # 1. Feed/spindle overrides, MDI (1-click without spindle), and EXT toggle live exclusively on #pendant
+                page.goto(f"{base}/#pendant")
                 expect(page.locator("#connection-label")).to_have_text("Simulator connected")
-                expect(page).to_have_title("CNCdeck · Run & monitor")
-                expect(page.get_by_role("heading", name="Machine status")).to_be_visible()
-
-                # 1. Feed & spindle overrides
+                expect(page).to_have_title("CNCdeck · Control & pendant")
                 page.locator('[data-action="set-feed-override"][data-percent="75"]').click()
                 expect(page.locator("#override-feed-live")).to_have_text("75%")
                 page.locator('[data-action="set-spindle-override"][data-percent="125"]').click()
                 expect(page.locator("#override-spindle-live")).to_have_text("125%")
 
-                # 2. Controlled MDI
+                # 2. Direct 1-click MDI without spindle
+                page.locator("#pendant-mdi-details > summary").click()
                 page.locator("#mdi-command").fill("G90 G0 X12 Y8")
-                page.get_by_role("button", name="Run MDI").click()
-                page.locator("#confirm-yes").click()
+                page.locator('#mdi-form button[type="submit"]').click()
                 expect(page.get_by_text("G90 G0 X12 Y8", exact=True)).to_be_visible()
 
-                # 3. EXT SSR Vacuum toggle ON / OFF & policy save
+                # 3. EXT SSR Vacuum toggle ON / OFF on #pendant
+                vac_btn = page.locator('#pendant-cockpit [data-action="toggle-vacuum-ext"]')
+                vac_btn.click()
+                expect(page.locator(".pendant-ext-panel")).to_contain_text("ON", timeout=6000)
+                vac_btn.click()
+                expect(page.locator(".pendant-ext-panel")).to_contain_text("OFF", timeout=6000)
+
+                # Switch to #run: verify no duplicate pendant/probe/MDI controls, test vacuum policy & monitoring
+                page.goto(f"{base}/#run")
+                expect(page).to_have_title("CNCdeck · Run & monitor")
+                assert page.locator("#mdi-form").count() == 0, "MDI must not be duplicated on #run"
+                assert page.locator("#probe-routine-form").count() == 0, "Legacy probing form must not exist on #run"
+                assert page.locator("#vacuum-ext-toggle").count() == 0, "EXT toggle must not be duplicated on #run"
+
                 vac_panel = page.locator("#machine-vacuum-panel")
                 expect(vac_panel).to_be_visible()
-                page.locator("#vacuum-ext-toggle").click()
-                expect(vac_panel).to_contain_text("EXT VACUUM ON", timeout=6000)
-                page.locator("#vacuum-ext-toggle").click()
-                expect(vac_panel).to_contain_text("EXT VACUUM OFF", timeout=6000)
-
                 page.locator("#vac-auto-ext").check()
                 page.locator("#vac-cooldown").fill("15")
                 page.locator('#vacuum-policy-form button[type="submit"]').click()
@@ -989,7 +973,7 @@ def scenario_machine_chatter_vision(pw) -> None:
                 # Mobile viewport check on #run + connection health still visible on <=760px + disconnect observation
                 page.set_viewport_size({"width": 414, "height": 896})
                 page.locator('nav a[href="#run"]').click()
-                expect(page.get_by_role("heading", name="Machine status")).to_be_visible()
+                expect(page.locator("#machine-telemetry-panel")).to_be_visible()
                 expect(page.locator("#connection-label")).to_be_visible()
                 assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), "Mobile overflow on #run"
 
@@ -1134,26 +1118,33 @@ def scenario_metrology_tools_sheets(pw) -> None:
             expect(page.locator("main")).to_contain_text("Motor Mount v2", timeout=8000)
             expect(page.locator("main")).to_contain_text("6061-T6")
 
-            # 3. #inspect (Metrology & FAI sub-tab): Visual FAI builder + Host-Side XY Rotation (1.5° with G1 + G17 G2 arc)
+            # Verify Op 2 "Probe G55 →" deep-link pre-selects G55 in Setup -> Locate & 3D Probe
+            page.locator('a[href*="#setup?tab=probe&wcs=G55"]').first.click()
+            expect(page.locator("#sp-probe-wcs")).to_have_value("G55", timeout=8000)
+
+            # 3. #inspect (Metrology & FAI sub-tab): Visual FAI builder only (zero legacy duplicate forms)
             # Probe calibration lives exclusively on #tools (T999990 row), NOT on #inspect.
+            page.locator('nav a[href="#inspect"]').click()
             page.locator('[data-action="set-subtab"][data-tab="metrology"]').click()
             expect(page.locator("#probe-cal-form")).to_have_count(0)
-            expect(page.locator("#stock-angle-form")).to_be_visible()
+            expect(page.locator("#stock-angle-form")).to_have_count(0)
+            expect(page.locator("#gcode-rotate-form")).to_have_count(0)
+            expect(page.locator("#surface-map-review-form")).to_have_count(0)
+            expect(page.locator("#surface-warp-form")).to_have_count(0)
             expect(page.locator("#fai-visual-builder")).to_be_visible()
-            expect(page.locator("#surface-map-review-form")).to_be_visible()
-            expect(page.locator("#surface-warp-form")).to_be_visible()
+            expect(page.locator("#fai-run-form")).to_be_visible()
 
             # Verify 3D Probe Calibration opens directly from T999990 row on #tools
             page.locator('nav a[href="#tools"]').click()
-            page.locator('[data-action="toggle-probe-cal"]').click()
+            page.locator('[data-action="toggle-probe-cal"]').first.click()
             expect(page.locator("#probe-cal-form")).to_be_visible()
             page.locator('[data-action="close-probe-cal"]').click()
             expect(page.locator("#probe-cal-form")).to_have_count(0)
-            page.locator('nav a[href="#inspect"]').click()
-            page.locator('[data-action="set-subtab"][data-tab="metrology"]').click()
 
-            page.locator("#rotate-angle-deg").fill("1.5")
-            page.locator("#rotate-program").fill(
+            # Verify canonical Host-Side XY Rotation (1.5° with G1 + G17 G2 arc) in #prepare -> Transform
+            page.locator('nav a[href="#prepare"]').click()
+            page.locator("#ws-cutsim-panel").wait_for(timeout=8000)
+            rot_nc = (
                 "G21 G90 G17 G54\n"
                 "G0 X10 Y0 Z5\n"
                 "G1 Z-1 F300\n"
@@ -1161,10 +1152,17 @@ def scenario_metrology_tools_sheets(pw) -> None:
                 "G2 X50 Y20 I0 J10 F500\n"
                 "G0 Z5\n"
                 "M30\n"
+            ).encode("utf-8")
+            page.locator("#ws-cutsim-file").set_input_files(
+                {"name": "rot-test.nc", "mimeType": "text/plain", "buffer": rot_nc}
             )
-            page.locator('#gcode-rotate-form button[type="submit"]').click()
-            expect(page.locator("main")).to_contain_text("X49.98", timeout=8000)
-            expect(page.locator("main")).to_contain_text("G17 arcs rotated")
+            page.locator('button[data-sim-tab="transform"]').click()
+            page.locator("#ws-xfm-rotate-on").check()
+            page.locator("#ws-xfm-rotate-angle").fill("1.5")
+            page.locator("#ws-xfm-apply").click()
+            expect(page.locator("#ws-xfm-summary")).to_contain_text("Rotate XY:", timeout=8000)
+            expect(page.locator("#ws-xfm-summary")).to_contain_text("1 arcs rotated")
+            expect(page.locator("#ws-cutsim-prog-meta")).to_contain_text("Rotated +1.500°")
 
             assert_clean(page_errors, bad_responses, "metrology_tools_sheets")
             page.close()
@@ -1243,7 +1241,7 @@ def scenario_agent_pendant(pw) -> None:
 
             # Select 5 mm step pill
             page.locator('label.pendant-step-pill', has_text="5 mm").click()
-            expect(page.locator("#pendant-step-readout")).to_have_text("5 mm")
+            expect(page.locator('input[name="jog-step"][value="5"]')).to_be_checked()
 
             # Touch jog X+ (verify exact /machining/manual/jog dispatch; tolerate 403 in simulator capability)
             x_before = float(page.locator('.pendant-axis-mach [data-axis="0"]').inner_text())

@@ -13,14 +13,28 @@ const STATUS_META = {
   skipped: {label: 'Skipped', badge: 'neutral'},
 };
 
-export function blankOperation(order = 1) {
+function formatDiameter(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  const s3 = n.toFixed(3);
+  return s3.endsWith('0') ? n.toFixed(2) : s3;
+}
+
+function normalizeStockSize(size) {
+  if (Array.isArray(size) && size.length >= 3 && size.slice(0, 3).every(v => Number.isFinite(Number(v)) && Number(v) > 0)) {
+    return [Number(size[0]), Number(size[1]), Number(size[2])];
+  }
+  return [100, 50, 20];
+}
+
+export function blankOperation(order = 1, defaultStock = null) {
   return {
     id: '',
     order,
     name: order === 1 ? 'Op 1' : `Op ${order}`,
     workholding: '',
     wcs: order === 2 ? 'G55' : 'G54',
-    stock_size_mm: [100, 50, 20],
+    stock_size_mm: normalizeStockSize(defaultStock),
     required_tools: [],
     probe_notes: '',
     job_id: '',
@@ -30,14 +44,14 @@ export function blankOperation(order = 1) {
   };
 }
 
-export function blankSetupSheet() {
+export function blankSetupSheet(defaultStock = null) {
   return {
     id: '',
     name: '',
     part_number: '',
     material: '',
     notes: '',
-    operations: [blankOperation(1)],
+    operations: [blankOperation(1, defaultStock)],
   };
 }
 
@@ -114,11 +128,11 @@ function operationEditorRow(op, index, total, toolLibrary, jobs) {
 
   const cribPicker = cribCutters.length
     ? `<div class="sheet-crib-picker">
-        <label>Select cutters from Tool Library (${cribCutters.length})</label>
+        <span class="sheet-crib-heading">Select cutters from Tool Library (${cribCutters.length})</span>
         <div class="sheet-crib-grid">
-          ${cribCutters.map(t => `<label class="sheet-crib-chip">
-            <input type="checkbox" data-op-tool-check value="${esc(t.number)}" ${selectedSet.has(Number(t.number)) ? 'checked' : ''}>
-            <span><strong>T${esc(t.number)}</strong> ${esc(t.name)} <small class="mono">Ø${Number(t.diameter_mm || 0).toFixed(2)}</small></span>
+          ${cribCutters.map(t => `<label class="sheet-crib-chip" for="sheet-op-${index}-tool-${esc(t.number)}">
+            <input id="sheet-op-${index}-tool-${esc(t.number)}" type="checkbox" data-op-tool-check value="${esc(t.number)}" ${selectedSet.has(Number(t.number)) ? 'checked' : ''}>
+            <span><strong>T${esc(t.number)}</strong> ${esc(t.name)} <small class="mono">Ø${formatDiameter(t.diameter_mm || 0)}</small></span>
           </label>`).join('')}
         </div>
       </div>`
@@ -135,55 +149,55 @@ function operationEditorRow(op, index, total, toolLibrary, jobs) {
     </div>
     <div class="form-grid three">
       <div>
-        <label>Operation name</label>
-        <input type="text" data-op-field="name" value="${esc(op.name || '')}" placeholder="e.g. Op 1 — Top" required>
+        <label for="sheet-op-${index}-name">Operation name</label>
+        <input id="sheet-op-${index}-name" type="text" data-op-field="name" value="${esc(op.name || '')}" placeholder="e.g. Op 1 — Top" required>
       </div>
       <div>
-        <label>WCS</label>
-        <select data-op-field="wcs">
+        <label for="sheet-op-${index}-wcs">WCS</label>
+        <select id="sheet-op-${index}-wcs" data-op-field="wcs">
           ${WCS_LIST.map(w => `<option value="${w}" ${(op.wcs || 'G54') === w ? 'selected' : ''}>${w}</option>`).join('')}
         </select>
       </div>
       <div>
-        <label>Workholding</label>
-        <input type="text" data-op-field="workholding" value="${esc(op.workholding || '')}" placeholder="e.g. SMW Mod Vise / Soft Jaws">
+        <label for="sheet-op-${index}-workholding">Workholding</label>
+        <input id="sheet-op-${index}-workholding" type="text" data-op-field="workholding" value="${esc(op.workholding || '')}" placeholder="e.g. SMW Mod Vise / Soft Jaws">
       </div>
     </div>
     <div class="form-grid three">
       <div>
-        <label>Stock X (mm)</label>
-        <input type="number" min="0" max="1000" step="0.1" data-op-field="stock_x" value="${esc(size[0] ?? 0)}">
+        <label for="sheet-op-${index}-stock-x">Width X (mm)</label>
+        <input id="sheet-op-${index}-stock-x" type="number" min="0" max="1000" step="any" data-op-field="stock_x" value="${esc(size[0] ?? 0)}">
       </div>
       <div>
-        <label>Stock Y (mm)</label>
-        <input type="number" min="0" max="1000" step="0.1" data-op-field="stock_y" value="${esc(size[1] ?? 0)}">
+        <label for="sheet-op-${index}-stock-y">Length Y (mm)</label>
+        <input id="sheet-op-${index}-stock-y" type="number" min="0" max="1000" step="any" data-op-field="stock_y" value="${esc(size[1] ?? 0)}">
       </div>
       <div>
-        <label>Stock Z (mm)</label>
-        <input type="number" min="0" max="1000" step="0.1" data-op-field="stock_z" value="${esc(size[2] ?? 0)}">
+        <label for="sheet-op-${index}-stock-z">Height Z (mm)</label>
+        <input id="sheet-op-${index}-stock-z" type="number" min="0" max="1000" step="any" data-op-field="stock_z" value="${esc(size[2] ?? 0)}">
       </div>
     </div>
     ${cribPicker}
     <div class="form-grid three">
       <div>
-        <label>${cribCutters.length ? 'Additional tool # (optional)' : 'Required tools (comma-separated #)'}</label>
-        <input type="text" data-op-field="tools" value="${esc(cribCutters.length ? extraTools : (op.required_tools || []).join(', '))}" placeholder="e.g. 1, 11, 32">
+        <label for="sheet-op-${index}-tools">${cribCutters.length ? 'Additional tool # (optional)' : 'Required tools (comma-separated #)'}</label>
+        <input id="sheet-op-${index}-tools" type="text" data-op-field="tools" value="${esc(cribCutters.length ? extraTools : (op.required_tools || []).join(', '))}" placeholder="e.g. 1, 11, 32">
       </div>
       <div>
-        <label>Linked job</label>
-        <select data-op-field="job_id">
+        <label for="sheet-op-${index}-job-id">Linked job</label>
+        <select id="sheet-op-${index}-job-id" data-op-field="job_id">
           <option value="">No linked job</option>
           ${(jobs || []).map(j => `<option value="${esc(j.id)}" data-job-name="${esc(j.name || j.id)}" ${op.job_id === j.id ? 'selected' : ''}>${esc(j.name || j.id)} (${esc(j.state)})</option>`).join('')}
         </select>
       </div>
       <div>
-        <label>Probe notes</label>
-        <input type="text" data-op-field="probe_notes" value="${esc(op.probe_notes || '')}" placeholder="e.g. Front-left corner &amp; top">
+        <label for="sheet-op-${index}-probe-notes">Probe notes</label>
+        <input id="sheet-op-${index}-probe-notes" type="text" data-op-field="probe_notes" value="${esc(op.probe_notes || '')}" placeholder="e.g. Front-left corner &amp; top">
       </div>
     </div>
     <div class="field">
-      <label>Operation / flip notes</label>
-      <input type="text" data-op-field="notes" value="${esc(op.notes || '')}" placeholder="Flip 180° around X, Op 2 Z offset, parallel height, or tool notes">
+      <label for="sheet-op-${index}-notes">Operation / flip notes</label>
+      <input id="sheet-op-${index}-notes" type="text" data-op-field="notes" value="${esc(op.notes || '')}" placeholder="Flip 180° around X, Op 2 Z offset, parallel height, or tool notes">
     </div>
   </div>`;
 }
@@ -285,8 +299,8 @@ function operationCard(sheetId, op, jobs, toolLibrary, fmt) {
     ${op.notes ? `<p class="setup-op-note"><strong>Notes:</strong> ${esc(op.notes)}</p>` : ''}
     <div class="actions setup-op-exec-bar">
       ${hasStock ? `<button type="button" class="secondary" data-action="push-op-stock" data-stock-x="${esc(op.stock_size_mm[0])}" data-stock-y="${esc(op.stock_size_mm[1])}" data-stock-z="${esc(op.stock_size_mm[2])}">Push Stock to Setup</button>` : ''}
-      <a class="button secondary" href="#setup?tab=probe">Probe ${esc(op.wcs || 'G54')} →</a>
-      <a class="button secondary" href="#prepare?tab=sim">Simulate ${op.order > 1 ? 'Op 2 Flip' : 'Cut'} →</a>
+      <a class="button secondary" href="#setup?tab=probe&amp;wcs=${encodeURIComponent(op.wcs || 'G54')}">Probe ${esc(op.wcs || 'G54')} →</a>
+      <a class="button secondary" href="#prepare?tab=sim${op.order > 1 ? '&amp;simtab=op2' : ''}${op.job_id ? '&amp;job=' + encodeURIComponent(op.job_id) : ''}">Simulate ${op.order > 1 ? 'Op 2 Flip' : 'Cut'} →</a>
       ${linkedJob?.state === 'ready' ? `<button type="button" data-action="review-job" data-id="${esc(linkedJob.id)}">Review &amp; Run Job →</button>` : ''}
     </div>
     <details class="setup-op-update">
@@ -294,15 +308,15 @@ function operationCard(sheetId, op, jobs, toolLibrary, fmt) {
       <form class="setup-op-link-form" data-sheet-id="${sid}" data-op-id="${oid}" data-status="${esc(op.status || 'pending')}">
         <div class="form-grid">
           <div>
-            <label>Job</label>
-            <select name="job_id">
+            <label for="op-link-${esc(String(sheetId).replace(/[^a-zA-Z0-9_-]/g, '_'))}-${esc(String(op.id || op.order).replace(/[^a-zA-Z0-9_-]/g, '_'))}-job">Job</label>
+            <select id="op-link-${esc(String(sheetId).replace(/[^a-zA-Z0-9_-]/g, '_'))}-${esc(String(op.id || op.order).replace(/[^a-zA-Z0-9_-]/g, '_'))}-job" name="job_id">
               <option value="">No linked job</option>
               ${(jobs || []).map(j => `<option value="${esc(j.id)}" ${op.job_id === j.id ? 'selected' : ''}>${esc(j.name || j.id)} (${esc(j.state)})</option>`).join('')}
             </select>
           </div>
           <div>
-            <label>Notes</label>
-            <input type="text" name="notes" value="${esc(op.notes || '')}" placeholder="Op notes">
+            <label for="op-link-${esc(String(sheetId).replace(/[^a-zA-Z0-9_-]/g, '_'))}-${esc(String(op.id || op.order).replace(/[^a-zA-Z0-9_-]/g, '_'))}-notes">Notes</label>
+            <input id="op-link-${esc(String(sheetId).replace(/[^a-zA-Z0-9_-]/g, '_'))}-${esc(String(op.id || op.order).replace(/[^a-zA-Z0-9_-]/g, '_'))}-notes" type="text" name="notes" value="${esc(op.notes || '')}" placeholder="Op notes">
           </div>
         </div>
         <div class="actions"><button type="submit" class="secondary">Update operation</button></div>
@@ -357,7 +371,7 @@ export function setupSheetsView(state, {fmt, date}) {
   return `<div class="setup-sheets-console">
     <div class="setup-sheets-bar">
       <p>Organize multi-operation parts, select cutters from your Tool Library, push stock to Setup, and launch linked jobs.</p>
-      <button type="button" data-action="new-setup-sheet">New setup sheet</button>
+      ${state.setupSheetDraft ? '' : '<button type="button" data-action="new-setup-sheet">New setup sheet</button>'}
     </div>
     ${editor}
     ${listHtml}

@@ -27,6 +27,7 @@
           "kind": "routine",
           "clicks": 1,
           "confirmations": 0,
+          "handler_id": "manual-home",
           "produces_facts": ["machine_homed"]
         },
         {
@@ -58,7 +59,9 @@
           "label": "Send MDI",
           "kind": "routine",
           "clicks": 1,
-          "confirmations": 0
+          "confirmations": 0,
+          "handler_id": "mdi-form",
+          "allow_conditional_confirm": "allowSpindle"
         }
       ],
       "edges": ["setup.vise", "setup.probe", "prepare.sim", "run", "inspect.sheets", "tools.crib", "agent", "system.profile"]
@@ -279,6 +282,7 @@
         "manage_setup_sheets"
       ],
       "forms": ["setup-sheet-form"],
+      "dynamic_form_classes": ["setup-op-link-form"],
       "actions": [
         {
           "id": "create_setup_sheet",
@@ -307,6 +311,7 @@
           "kind": "routine",
           "clicks": 1,
           "confirmations": 0,
+          "handler_id": "fai-run-form",
           "uses_facts": ["job_completed"]
         }
       ],
@@ -337,6 +342,7 @@
           "kind": "routine",
           "clicks": 1,
           "confirmations": 0,
+          "handler_id": "probe-cal-form",
           "produces_facts": ["probe_ball_calibrated"]
         }
       ],
@@ -489,54 +495,35 @@
       ]
     }
   ],
-  "tracked_legacy_duplicates": [
-    {
-      "form_id": "probe-routine-form",
-      "file": "api/web/probing.js",
-      "duplicates_capability": "general_3d_probing",
-      "canonical_node": "setup.probe",
-      "canonical_form": "sp-probe-form",
-      "note": "Legacy general probing panel still mounted on #run (also retains old inline review+checkbox ceremony)."
-    },
-    {
-      "form_id": "mdi-form",
-      "file": "api/web/probing.js",
-      "duplicates_capability": "mdi_command",
-      "canonical_node": "pendant",
-      "canonical_form": "mdi-form",
-      "note": "Duplicate MDI form in probing.js alongside pendant.js."
-    },
-    {
-      "form_id": "stock-angle-form",
-      "file": "api/web/metrology.js",
-      "duplicates_capability": "probe_stock_angle",
-      "canonical_node": "setup.probe",
-      "canonical_form": "sp-angle-form",
-      "note": "Legacy stock angle form still rendered in #inspect -> Metrology & FAI."
-    },
-    {
-      "form_id": "gcode-rotate-form",
-      "file": "api/web/metrology.js",
-      "duplicates_capability": "rotate_gcode_xy",
-      "canonical_node": "prepare.sim",
-      "canonical_form": "(#ws-xfm-rot-deg in Transform tab)",
-      "note": "Legacy copy/paste XY G-code rotator still rendered in #inspect -> Metrology & FAI."
-    },
-    {
-      "form_id": "surface-map-review-form",
-      "file": "api/web/metrology.js",
-      "duplicates_capability": "probe_surface_map",
-      "canonical_node": "setup.probe",
-      "canonical_form": "sp-surface-form",
-      "note": "Legacy Z surface map review+checkbox form still rendered in #inspect -> Metrology & FAI."
-    },
-    {
-      "form_id": "surface-warp-form",
-      "file": "api/web/metrology.js",
-      "duplicates_capability": "warp_gcode_z",
-      "canonical_node": "prepare.sim",
-      "canonical_form": "(#ws-xfm-warp-on in Transform tab)",
-      "note": "Legacy copy/paste Z-warp form still rendered in #inspect -> Metrology & FAI."
-    }
-  ]
+  "action_owners": {
+    "manual-jog": "api/web/pendant.js",
+    "manual-home": "api/web/pendant.js",
+    "manual-clear-alarm": "api/web/pendant.js",
+    "pendant-hold": "api/web/pendant.js",
+    "pendant-resume": "api/web/pendant.js",
+    "set-feed-override": "api/web/pendant.js",
+    "set-spindle-override": "api/web/pendant.js",
+    "apply-feed-slider": "api/web/pendant.js",
+    "apply-spindle-slider": "api/web/pendant.js",
+    "toggle-vacuum-ext": "api/web/pendant.js",
+    "toggle-probe-cal": "api/web/tool-library.js",
+    "load-tool-direct": "api/web/tool-library.js",
+    "new-tool-def": "api/web/tool-library.js",
+    "new-setup-sheet": "api/web/setup-sheets.js",
+    "apply-fai-wear-comp": "api/web/metrology.js"
+  },
+  "global_shared_actions": [
+    "halt-machining",
+    "finish-cutter",
+    "pause-job",
+    "resume-job",
+    "open-approval-drawer",
+    "approve-proposal",
+    "reject-proposal",
+    "select-machine-tool",
+    "calibrate-machine-tool",
+    "open-restart-program",
+    "review-job"
+  ],
+  "tracked_legacy_duplicates": []
 }

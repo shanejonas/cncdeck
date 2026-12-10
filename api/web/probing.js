@@ -111,83 +111,6 @@ export async function fetchImageAsDataURL(url, headersFn) {
   });
 }
 
-function overridesPanel(state) {
-  const s = state.status;
-  const report = s?.report;
-  const available = s?.connected && !s.stale && ['Idle', 'Run', 'Pause', 'Hold'].includes(report?.state);
-  const feedNow = Number.isFinite(report?.feed?.[2]) ? Math.round(report.feed[2]) : null;
-  const spindleNow = Number.isFinite(report?.spindle?.[2]) ? Math.round(report.spindle[2]) : null;
-  const feedSlider = state.overrideSliders?.feed ?? (feedNow ?? 100);
-  const spindleSlider = state.overrideSliders?.spindle ?? (spindleNow ?? 100);
-
-  const feedPresets = [50, 75, 100, 125, 150].map(pct =>
-    `<button type="button" class="${feedNow === pct ? '' : 'secondary'}" data-action="set-feed-override" data-percent="${pct}" ${available ? '' : 'disabled'}>${pct}%</button>`
-  ).join('');
-  const spindlePresets = [75, 100, 125].map(pct =>
-    `<button type="button" class="${spindleNow === pct ? '' : 'secondary'}" data-action="set-spindle-override" data-percent="${pct}" ${available ? '' : 'disabled'}>${pct}%</button>`
-  ).join('');
-
-  return `<section class="panel machine-overrides">
-    <div class="panel-head">
-      <h2>Feed &amp; spindle overrides</h2>
-      <div class="override-readouts">
-        <span class="badge neutral">Feed <strong id="override-feed-live">${feedNow != null ? feedNow + '%' : '—'}</strong></span>
-        <span class="badge neutral">Spindle <strong id="override-spindle-live">${spindleNow != null ? spindleNow + '%' : '—'}</strong></span>
-      </div>
-    </div>
-    <div class="override-grid">
-      <div class="override-block">
-        <div class="override-label">Feed rate (M220 · 10–200%)</div>
-        <div class="override-presets">${feedPresets}</div>
-        <div class="override-slider-row">
-          <input id="override-feed-slider" type="range" min="10" max="200" step="5" value="${esc(feedSlider)}" aria-label="Custom feed override percent" ${available ? '' : 'disabled'}>
-          <span id="override-feed-slider-val" class="mono override-slider-val">${esc(feedSlider)}%</span>
-          <button type="button" class="secondary" data-action="apply-feed-slider" ${available ? '' : 'disabled'}>Apply feed</button>
-        </div>
-      </div>
-      <div class="override-block">
-        <div class="override-label">Spindle speed (M223 · 50–150%)</div>
-        <div class="override-presets">${spindlePresets}</div>
-        <div class="override-slider-row">
-          <input id="override-spindle-slider" type="range" min="50" max="150" step="5" value="${esc(spindleSlider)}" aria-label="Custom spindle override percent" ${available ? '' : 'disabled'}>
-          <span id="override-spindle-slider-val" class="mono override-slider-val">${esc(spindleSlider)}%</span>
-          <button type="button" class="secondary" data-action="apply-spindle-slider" ${available ? '' : 'disabled'}>Apply spindle</button>
-        </div>
-      </div>
-    </div>
-  </section>`;
-}
-
-function mdiPanel(state, date) {
-  const s = state.status;
-  const idle = s?.connected && !s.stale && s.report?.state === 'Idle';
-  const last = state.mdiResult;
-  const lastBlock = last ? `<div class="result ${last.error || last.state === 'failed' ? 'failed' : ''}">
-    <div class="mdi-result-head">
-      <strong>${esc(last.command || last.result?.command || 'MDI command')}</strong>
-      <span class="badge ${last.state === 'completed' ? '' : last.state === 'failed' ? 'bad' : 'warn'}">${esc(last.state || 'recorded')}</span>
-    </div>
-    ${last.error ? `<p class="job-error">${esc(last.error)}</p>` : ''}
-    <p class="fine">Record ${esc(last.id || '—')} · ${esc(date(last.updated_at || last.created_at))}</p>
-  </div>` : '';
-
-  return `<section class="panel machine-mdi">
-    <h2>Controlled MDI console</h2>
-    <p>Send a single-line G-code command while the mill is idle. Every command is validated against policy and logged.</p>
-    <form id="mdi-form" class="mdi-form">
-      <div class="mdi-input-row">
-        <input id="mdi-command" name="command" type="text" class="mono" autocomplete="off" spellcheck="false" placeholder="e.g. G90 G0 X10 Y10" required ${idle ? '' : 'disabled'}>
-        <button type="submit" ${idle ? '' : 'disabled'}>Run MDI</button>
-      </div>
-      <label class="inline-check">
-        <input id="mdi-allow-spindle" name="allow_spindle" type="checkbox" ${idle ? '' : 'disabled'}>
-        <span>Allow spindle commands (<code>M3</code>/<code>M4</code>/<code>S</code>)</span>
-      </label>
-    </form>
-    ${lastBlock}
-  </section>`;
-}
-
 export function probeRoutineDiagramSVG(routine = 'z_surface', opts = {}) {
   const r = ROUTINES.some(([id]) => id === routine) ? routine : 'z_surface';
   const corner = CORNERS.some(([id]) => id === opts?.corner) ? opts.corner : 'front_left';
@@ -464,46 +387,6 @@ function formatVec3(vec, fmt) {
   return vec.slice(0, 3).map(v => fmt(v, 3)).join(', ') + ' mm';
 }
 
-export function probeReviewSection(review, fmt, date) {
-  if (!review) return '';
-  const waypoints = (review.waypoints || []).map((wp, idx) => `<tr>
-    <td class="mono">${idx + 1}</td>
-    <td>${esc(wp.label)}</td>
-    <td><span class="badge ${wp.kind === 'probe' ? 'warn' : 'neutral'}">${esc(wp.kind)}</span></td>
-    <td class="mono">${esc(formatVec3(wp.position_machine_mm, fmt))}</td>
-  </tr>`).join('');
-
-  const warnings = review.warnings?.length
-    ? `<div class="result failed"><strong>Warnings</strong><ul class="bullet-list">${review.warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul></div>`
-    : '';
-
-  return `<div class="probe-review-box section-space">
-    <div class="panel-head">
-      <h3>Reviewed probe plan · ${esc(review.spec?.routine || '')}</h3>
-      <span class="badge warn">Expires ${esc(date(review.expires_at))}</span>
-    </div>
-    <dl class="kv">
-      <dt>Start (machine)</dt><dd class="mono">${esc(formatVec3(review.start_machine_mm, fmt))}</dd>
-      ${review.auto_staged && review.stage_position_machine_mm ? `<dt>Auto-stage target</dt><dd class="mono">${esc(formatVec3(review.stage_position_machine_mm, fmt))}</dd>` : ''}
-      <dt>WCS target</dt><dd class="mono">${esc(review.spec?.wcs || 'G54')}${review.spec?.set_origin ? ' (will write origin)' : ' (measure only)'}</dd>
-    </dl>
-    ${review.stage_note ? `<p class="fine">${esc(review.stage_note)}</p>` : ''}
-    ${warnings}
-    ${waypoints ? `<div class="table-wrap section-space"><table>
-      <thead><tr><th>#</th><th>Step</th><th>Type</th><th>Machine XYZ</th></tr></thead>
-      <tbody>${waypoints}</tbody>
-    </table></div>` : ''}
-    <label class="inline-check section-space">
-      <input id="probe-run-confirm" type="checkbox">
-      <span>The probe is seated, the planned waypoints are clear, and the machine is safe for motion.</span>
-    </label>
-    <div class="actions">
-      <button type="button" id="probe-run-submit" data-action="run-probe-routine" disabled>Run probe</button>
-      <button type="button" class="secondary" data-action="clear-probe-review">Discard review</button>
-    </div>
-  </div>`;
-}
-
 export function probeResultSection(record, fmt) {
   if (!record) return '';
   const r = record.result || {};
@@ -523,70 +406,6 @@ export function probeResultSection(record, fmt) {
     ${record.error ? `<p class="job-error">${esc(record.error)}</p>` : ''}
     ${pairs.length ? `<dl class="kv section-space">${pairs.map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(v)}</dd>`).join('')}</dl>` : ''}
   </div>`;
-}
-
-function probingPanel(state, fmt, date) {
-  const s = state.status;
-  const idle = s?.connected && !s.stale && s.report?.state === 'Idle';
-  const pf = state.probeForm || defaultProbeForm();
-
-  return `<details id="machine-probing-panel" class="panel machine-probing">
-    <summary class="machine-probing-summary">General probing routines</summary>
-    <div class="machine-probing-body">
-      <p>Plan and execute Z surface, XY corner, bore center, boss center, or web/pocket probing into G54–G59.</p>
-      <form id="probe-routine-form">
-        <div class="form-grid three">
-          <div>
-            <label for="probe-routine">Routine</label>
-            <select id="probe-routine" name="routine">
-              ${ROUTINES.map(([id, label]) => `<option value="${id}" ${pf.routine === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}
-            </select>
-          </div>
-          <div>
-            <label for="probe-wcs">WCS</label>
-            <select id="probe-wcs" name="wcs">
-              ${WCS_OPTIONS.map(w => `<option value="${w}" ${pf.wcs === w ? 'selected' : ''}>${w}</option>`).join('')}
-            </select>
-          </div>
-          <div class="probe-origin-toggle">
-            <label class="inline-check">
-              <input id="probe-set-origin" name="set_origin" type="checkbox" ${pf.set_origin ? 'checked' : ''}>
-              <span>Write measured origin to WCS</span>
-            </label>
-          </div>
-        </div>
-        <div class="probe-diagram-wrap">${probeRoutineDiagramSVG(pf.routine, pf)}</div>
-        <div class="form-grid three">${probeRoutineFields(pf)}</div>
-        <div class="form-grid three">
-          <div>
-            <label for="probe-search-dist">Search distance (mm)</label>
-            <input id="probe-search-dist" name="search_distance_mm" type="number" min="1" max="50" step="0.5" value="${esc(pf.search_distance_mm)}" required>
-          </div>
-          <div>
-            <label for="probe-clearance">Clearance (mm)</label>
-            <input id="probe-clearance" name="clearance_mm" type="number" min="1" max="50" step="0.5" value="${esc(pf.clearance_mm)}" required>
-          </div>
-          <div>
-            <label for="probe-depth">Probe depth (mm)</label>
-            <input id="probe-depth" name="probe_depth_mm" type="number" min="1" max="30" step="0.5" value="${esc(pf.probe_depth_mm)}" required>
-          </div>
-          <div>
-            <label for="probe-feed">Feed (mm/min)</label>
-            <input id="probe-feed" name="feed_mm_min" type="number" min="10" max="300" step="5" value="${esc(pf.feed_mm_min)}" required>
-          </div>
-          <div>
-            <label for="probe-ball-dia">Ball diameter (mm)</label>
-            <input id="probe-ball-dia" name="ball_diameter_mm" type="number" min="0.5" max="10" step="0.1" value="${esc(pf.ball_diameter_mm)}" required>
-          </div>
-        </div>
-        <div class="actions">
-          <button type="submit" ${idle ? '' : 'disabled'}>Review probe</button>
-        </div>
-      </form>
-      ${probeReviewSection(state.probeReview, fmt, date)}
-      ${probeResultSection(state.probeResult, fmt)}
-    </div>
-  </details>`;
 }
 
 function cameraPanel(state, time) {
@@ -620,7 +439,7 @@ const VISION_STAGES = [
   ['completed', 'Completed'],
 ];
 
-function visionCheckpointsPanel(state, date) {
+export function visionPanel(state, date) {
   const list = Array.isArray(state.visionCheckpoints) ? state.visionCheckpoints : [];
   const imgMap = state.checkpointImages || {};
   const configured = !!state.cameraStatus?.configured;
@@ -647,7 +466,7 @@ function visionCheckpointsPanel(state, date) {
           </div>
         </article>`;
       }).join('')}</div>`
-    : `<div class="empty"><strong>No visual checkpoints yet</strong>${configured ? 'Capture a checkpoint before probing, tool changes, or job starts to build an audit filmstrip.' : 'Configure a camera snapshot URL on the daemon to capture live visual checkpoints.'}</div>`;
+    : `<div class="empty compact">No visual checkpoints yet — ${configured ? 'capture a checkpoint before probing, tool changes, or job starts to build an audit filmstrip.' : 'configure a camera snapshot URL on the daemon to capture live visual checkpoints.'}</div>`;
 
   return `<section class="panel machine-vision" id="machine-vision-panel" aria-labelledby="vision-checkpoints-title">
     <div class="panel-head">
@@ -661,7 +480,7 @@ function visionCheckpointsPanel(state, date) {
       <select id="vision-stage" name="stage" aria-label="Checkpoint stage">
         ${VISION_STAGES.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
       </select>
-      <input id="vision-notes" name="notes" type="text" maxlength="200" placeholder="Optional checkpoint note (e.g. Stock seated on fixed jaw)">
+      <input id="vision-notes" name="notes" type="text" maxlength="200" aria-label="Checkpoint note" placeholder="Optional checkpoint note (e.g. Stock seated on fixed jaw)">
       <button type="submit" class="secondary" id="vision-capture-btn" ${configured ? '' : 'disabled'}>Capture Checkpoint</button>
     </form>
     ${state.visionError ? `<p class="job-error" role="alert">${esc(state.visionError)}</p>` : ''}
@@ -669,8 +488,8 @@ function visionCheckpointsPanel(state, date) {
   </section>`;
 }
 
-export function machineExtrasView(state, {fmt, date, time}) {
+export function machineExtrasView(state, {date, time}) {
   const cap = state.status?.capability;
   if (cap !== 'machining' && cap !== 'simulator') return '';
-  return `${overridesPanel(state)}${mdiPanel(state, date)}${probingPanel(state, fmt, date)}${cameraPanel(state, time)}${visionCheckpointsPanel(state, date)}`;
+  return `${cameraPanel(state, time)}${visionPanel(state, date)}`;
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -270,6 +271,26 @@ func (c *Controller) RunFAIPlan(ctx context.Context, plan FAIPlan, confirmed boo
 	plan, err := normalizeFAIPlan(plan, calibratedBallMM)
 	if err != nil {
 		return FAIReport{}, err
+	}
+
+	// Verify probe tool readiness upfront before creating a persisted FAI report
+	// so running FAI with a cutting tool loaded rejects immediately.
+	needs3DProbe := false
+	for _, feat := range plan.Features {
+		if feat.ProbeSpec.Routine != "z_surface" {
+			needs3DProbe = true
+			break
+		}
+	}
+	snap := c.Status()
+	if snap.Report != nil && len(snap.Report.Tool) > 0 {
+		activeTool := int(math.Round(snap.Report.Tool[0]))
+		if needs3DProbe && activeTool != 999990 {
+			return FAIReport{}, errors.New("first-article inspection requires the 3D Touch Probe (T999990) to be loaded")
+		}
+		if !needs3DProbe && activeTool != 999990 && activeTool != 0 {
+			return FAIReport{}, errors.New("first-article inspection requires the 3D Touch Probe (T999990) or Wired Z Probe (T0) to be loaded")
+		}
 	}
 
 	startEpoch := c.haltEpoch.Load()
