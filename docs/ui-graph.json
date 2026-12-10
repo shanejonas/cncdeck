@@ -1,0 +1,542 @@
+{
+  "schema": 1,
+  "application": "CNCdeck",
+  "entry_node": "pendant",
+  "nodes": {
+    "pendant": {
+      "label": "Control & pendant",
+      "route": "#pendant",
+      "selector": "#pendant-cockpit",
+      "capabilities": [
+        "manual_jog",
+        "gamepad_jog",
+        "home_machine",
+        "feed_hold_resume",
+        "halt_motion",
+        "clear_alarm",
+        "ext_vacuum_toggle",
+        "feed_spindle_overrides",
+        "mdi_command",
+        "swap_active_tool"
+      ],
+      "forms": ["mdi-form"],
+      "actions": [
+        {
+          "id": "home_xyz",
+          "label": "Home XYZ",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "produces_facts": ["machine_homed"]
+        },
+        {
+          "id": "feed_hold",
+          "label": "FEED HOLD",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        },
+        {
+          "id": "resume_motion",
+          "label": "RESUME MOTION",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        },
+        {
+          "id": "change_tool",
+          "label": "Change tool",
+          "kind": "safety_gate",
+          "clicks": 2,
+          "confirmations": 1,
+          "requires_physical_inspection": true,
+          "justification": "Physical collet tool swap requires operator confirmation before M490.2 tool-setter descent.",
+          "produces_facts": ["active_tool_tlo"]
+        },
+        {
+          "id": "send_mdi",
+          "label": "Send MDI",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["setup.vise", "setup.probe", "prepare.sim", "run", "inspect.sheets", "tools.crib", "agent", "system.profile"]
+    },
+    "setup.vise": {
+      "label": "Setup & stock · Vise & Stock",
+      "route": "#setup",
+      "panel_click": "button[data-ws-panel=\"vise\"]",
+      "selector": "#ws-vise-inspector",
+      "capabilities": [
+        "mount_fixed_jaw",
+        "indicate_fixed_jaw",
+        "configure_stock_dimensions",
+        "mount_adjustable_jaw",
+        "export_camcraft_bundle"
+      ],
+      "forms": [],
+      "actions": [
+        {
+          "id": "indicate_fixed_jaw",
+          "label": "Begin approach / Begin jaw probe",
+          "kind": "safety_gate",
+          "clicks": 2,
+          "confirmations": 2,
+          "requires_physical_inspection": true,
+          "justification": "Overhead staging over an unindicated fixed jaw requires visual check before top and face contact.",
+          "produces_facts": ["fixed_jaw_indicated", "probe_3d_loaded"]
+        },
+        {
+          "id": "save_stock_setup",
+          "label": "Save setup",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "produces_facts": ["stock_modeled"]
+        }
+      ],
+      "edges": ["setup.workholding", "setup.probe", "prepare.sim", "pendant"]
+    },
+    "setup.workholding": {
+      "label": "Setup & stock · Clamps & Fixtures",
+      "route": "#setup",
+      "panel_click": "button[data-ws-panel=\"workholding\"]",
+      "selector": "#ws-workholding-mount",
+      "capabilities": [
+        "manage_clamps_and_fixtures"
+      ],
+      "forms": [],
+      "actions": [
+        {
+          "id": "add_clamp_fixture",
+          "label": "Add fixture",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "produces_facts": ["fixtures_modeled"]
+        }
+      ],
+      "edges": ["setup.vise", "setup.probe", "prepare.sim"]
+    },
+    "setup.probe": {
+      "label": "Setup & stock · Locate & 3D Probe",
+      "route": "#setup",
+      "panel_click": "button[data-ws-panel=\"probe\"]",
+      "selector": "#ws-probe-mount",
+      "capabilities": [
+        "locate_stock",
+        "general_3d_probing",
+        "probe_stock_angle",
+        "probe_surface_map",
+        "view_surface_heatmap_2d_3d"
+      ],
+      "forms": ["sp-probe-form", "sp-angle-form", "sp-surface-form"],
+      "actions": [
+        {
+          "id": "probe_xyz_corner",
+          "label": "Probe XYZ corner",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["fixed_jaw_indicated", "stock_modeled", "probe_3d_loaded"],
+          "produces_facts": ["wcs_origin_probed"]
+        },
+        {
+          "id": "probe_stock_angle",
+          "label": "Probe stock angle",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["fixed_jaw_indicated", "stock_modeled", "probe_3d_loaded"],
+          "produces_facts": ["stock_skew_measured"]
+        },
+        {
+          "id": "probe_surface_map",
+          "label": "Probe Z surface map",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["wcs_origin_probed", "stock_modeled", "probe_3d_loaded"],
+          "produces_facts": ["surface_map_probed"]
+        }
+      ],
+      "edges": ["setup.vise", "setup.workholding", "prepare.sim", "pendant"]
+    },
+    "prepare.sim": {
+      "label": "Prepare & simulate · 3D Cut Sim & OptiPath",
+      "route": "#prepare",
+      "selector": "#ws-cutsim-panel",
+      "capabilities": [
+        "load_program_for_prep",
+        "rotate_gcode_xy",
+        "warp_gcode_z",
+        "simulate_3d_cut",
+        "optipath_feed_optimize",
+        "simulate_op2_flip",
+        "import_cad_target",
+        "queue_job_from_prepare"
+      ],
+      "forms": [],
+      "actions": [
+        {
+          "id": "apply_transforms",
+          "label": "Apply Transforms & Simulate",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["stock_skew_measured", "surface_map_probed"],
+          "produces_facts": ["program_transformed"]
+        },
+        {
+          "id": "simulate_3d_cut",
+          "label": "Simulate 3D Cut",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["stock_modeled", "tool_library_loaded"],
+          "produces_facts": ["program_simulated"]
+        },
+        {
+          "id": "queue_job_on_mill",
+          "label": "Queue Job on Mill",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "produces_facts": ["job_queued"]
+        }
+      ],
+      "edges": ["prepare.inspect", "setup.vise", "run", "tools.crib"]
+    },
+    "prepare.inspect": {
+      "label": "Prepare & simulate · G-code Inspect & Preflight",
+      "route": "#prepare?tab=inspect",
+      "selector": "#program-result",
+      "capabilities": [
+        "inspect_gcode_preflight"
+      ],
+      "forms": [],
+      "actions": [
+        {
+          "id": "inspect_gcode",
+          "label": "Inspect offline / Check against machine",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["prepare.sim", "run"]
+    },
+    "run": {
+      "label": "Run & monitor",
+      "route": "#run",
+      "selector": "#machine-telemetry-panel",
+      "capabilities": [
+        "upload_job_file",
+        "review_and_start_job",
+        "restart_job_from_line",
+        "monitor_telemetry_and_watchdog",
+        "replay_flight_recording",
+        "monitor_acoustic_chatter",
+        "configure_vacuum_policy",
+        "capture_vision_checkpoints"
+      ],
+      "forms": [
+        "job-upload-form",
+        "upload-form",
+        "owned-file-form",
+        "vacuum-policy-form",
+        "watchdog-policy-form",
+        "vision-capture-form"
+      ],
+      "actions": [
+        {
+          "id": "review_start_job",
+          "label": "Review start",
+          "kind": "safety_gate",
+          "clicks": 2,
+          "confirmations": 1,
+          "requires_physical_inspection": true,
+          "justification": "Starting spindle and cutting motion requires final clearance and workholding review.",
+          "uses_facts": ["wcs_origin_probed", "job_queued"],
+          "produces_facts": ["job_completed"]
+        },
+        {
+          "id": "capture_checkpoint",
+          "label": "Capture checkpoint",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["prepare.sim", "setup.vise", "inspect.sheets", "pendant"]
+    },
+    "inspect.sheets": {
+      "label": "Inspect & ops · Setup sheets & ops",
+      "route": "#inspect",
+      "selector": ".setup-sheets-console",
+      "capabilities": [
+        "manage_setup_sheets"
+      ],
+      "forms": ["setup-sheet-form"],
+      "actions": [
+        {
+          "id": "create_setup_sheet",
+          "label": "New setup sheet",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["tool_library_loaded"]
+        }
+      ],
+      "edges": ["inspect.metrology", "setup.vise", "setup.probe", "prepare.sim", "run"]
+    },
+    "inspect.metrology": {
+      "label": "Inspect & ops · Metrology & FAI",
+      "route": "#inspect?tab=metrology",
+      "selector": "#fai-visual-builder",
+      "capabilities": [
+        "first_article_inspection",
+        "apply_fai_wear_comp"
+      ],
+      "forms": ["fai-run-form"],
+      "actions": [
+        {
+          "id": "run_fai",
+          "label": "Run FAI inspection",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["job_completed"]
+        }
+      ],
+      "edges": ["inspect.sheets", "tools.crib"]
+    },
+    "tools.crib": {
+      "label": "Tool library · Tool crib",
+      "route": "#tools",
+      "selector": ".tool-library-panel",
+      "capabilities": [
+        "manage_tool_library",
+        "bulk_import_export_tools",
+        "calibrate_3d_probe"
+      ],
+      "forms": ["tool-library-form", "probe-cal-form"],
+      "actions": [
+        {
+          "id": "add_or_import_tools",
+          "label": "Add tool / Import file",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "produces_facts": ["tool_library_loaded"]
+        },
+        {
+          "id": "calibrate_3d_probe",
+          "label": "Calibrate (T999990 row)",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "produces_facts": ["probe_ball_calibrated"]
+        }
+      ],
+      "edges": ["tools.offsets", "pendant", "setup.probe"]
+    },
+    "tools.offsets": {
+      "label": "Tool library · Live offset check",
+      "route": "#tools?tab=offsets",
+      "selector": "#tool-form",
+      "capabilities": [
+        "verify_expected_tool_offset"
+      ],
+      "forms": ["tool-form"],
+      "actions": [
+        {
+          "id": "check_expected_setup",
+          "label": "Check expected setup",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["tools.crib"]
+    },
+    "agent": {
+      "label": "Agent & approvals",
+      "route": "#agent",
+      "selector": "#autonomy-form",
+      "capabilities": [
+        "configure_mcp_autonomy",
+        "review_agent_approvals"
+      ],
+      "forms": ["autonomy-form"],
+      "actions": [
+        {
+          "id": "set_autonomy",
+          "label": "Update autonomy",
+          "kind": "config",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["pendant"]
+    },
+    "system.profile": {
+      "label": "System · Profile & backups",
+      "route": "#system",
+      "selector": "#diff-form",
+      "capabilities": [
+        "manage_machine_profile_and_backups"
+      ],
+      "forms": ["diff-form"],
+      "actions": [
+        {
+          "id": "take_backup",
+          "label": "Take backup",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["system.inputs", "system.firmware", "pendant"]
+    },
+    "system.inputs": {
+      "label": "System · Physical input commissioning",
+      "route": "#system?tab=inputs",
+      "selector": "#input-form",
+      "capabilities": [
+        "commission_physical_inputs"
+      ],
+      "forms": ["input-form"],
+      "actions": [
+        {
+          "id": "begin_input_check",
+          "label": "Begin input check",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["system.profile", "system.firmware"]
+    },
+    "system.firmware": {
+      "label": "System · Firmware updates",
+      "route": "#system?tab=firmware",
+      "selector": "#firmware-form",
+      "capabilities": [
+        "check_firmware_releases"
+      ],
+      "forms": ["firmware-form"],
+      "actions": [
+        {
+          "id": "check_updates",
+          "label": "Check for updates",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
+        }
+      ],
+      "edges": ["system.profile", "system.inputs"]
+    },
+    "global.shell": {
+      "label": "Global shell & dialogs",
+      "route": "global",
+      "selector": "#global-run-bar",
+      "capabilities": [
+        "auth_token_login",
+        "global_run_bar_control",
+        "global_approval_drawer"
+      ],
+      "forms": ["login-form", "machine-tool-form", "job-restart-form"],
+      "actions": [],
+      "edges": ["pendant", "run", "agent"]
+    }
+  },
+  "journeys": [
+    {
+      "id": "full_job_from_scratch",
+      "label": "End-to-end machining job (Setup → Probe → Prepare → Run → Inspect)",
+      "max_tab_switches": 6,
+      "steps": [
+        "pendant",
+        "setup.vise",
+        "setup.probe",
+        "prepare.sim",
+        "run",
+        "inspect.sheets",
+        "inspect.metrology"
+      ]
+    },
+    {
+      "id": "tool_setup_and_probe_calibration",
+      "label": "Import tools and calibrate 3D probe",
+      "max_tab_switches": 2,
+      "steps": [
+        "pendant",
+        "tools.crib",
+        "setup.probe"
+      ]
+    },
+    {
+      "id": "commissioning_and_backups",
+      "label": "Commission machine profile, physical inputs, and firmware check",
+      "max_tab_switches": 3,
+      "steps": [
+        "pendant",
+        "system.profile",
+        "system.inputs",
+        "system.firmware"
+      ]
+    }
+  ],
+  "tracked_legacy_duplicates": [
+    {
+      "form_id": "probe-routine-form",
+      "file": "api/web/probing.js",
+      "duplicates_capability": "general_3d_probing",
+      "canonical_node": "setup.probe",
+      "canonical_form": "sp-probe-form",
+      "note": "Legacy general probing panel still mounted on #run (also retains old inline review+checkbox ceremony)."
+    },
+    {
+      "form_id": "mdi-form",
+      "file": "api/web/probing.js",
+      "duplicates_capability": "mdi_command",
+      "canonical_node": "pendant",
+      "canonical_form": "mdi-form",
+      "note": "Duplicate MDI form in probing.js alongside pendant.js."
+    },
+    {
+      "form_id": "stock-angle-form",
+      "file": "api/web/metrology.js",
+      "duplicates_capability": "probe_stock_angle",
+      "canonical_node": "setup.probe",
+      "canonical_form": "sp-angle-form",
+      "note": "Legacy stock angle form still rendered in #inspect -> Metrology & FAI."
+    },
+    {
+      "form_id": "gcode-rotate-form",
+      "file": "api/web/metrology.js",
+      "duplicates_capability": "rotate_gcode_xy",
+      "canonical_node": "prepare.sim",
+      "canonical_form": "(#ws-xfm-rot-deg in Transform tab)",
+      "note": "Legacy copy/paste XY G-code rotator still rendered in #inspect -> Metrology & FAI."
+    },
+    {
+      "form_id": "surface-map-review-form",
+      "file": "api/web/metrology.js",
+      "duplicates_capability": "probe_surface_map",
+      "canonical_node": "setup.probe",
+      "canonical_form": "sp-surface-form",
+      "note": "Legacy Z surface map review+checkbox form still rendered in #inspect -> Metrology & FAI."
+    },
+    {
+      "form_id": "surface-warp-form",
+      "file": "api/web/metrology.js",
+      "duplicates_capability": "warp_gcode_z",
+      "canonical_node": "prepare.sim",
+      "canonical_form": "(#ws-xfm-warp-on in Transform tab)",
+      "note": "Legacy copy/paste Z-warp form still rendered in #inspect -> Metrology & FAI."
+    }
+  ]
+}

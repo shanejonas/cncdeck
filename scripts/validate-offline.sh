@@ -8,22 +8,22 @@ step() {
   printf '\n==> [%s] %s\n' "$1" "$2"
 }
 
-step "1/7" "Building CNCdeck binary (CGO_ENABLED=0)"
+step "1/8" "Building CNCdeck binary (CGO_ENABLED=0)"
 CGO_ENABLED=0 go build -o bin/cncdeck ./cmd/cncdeck
 
-step "2/7" "Running go vet ./..."
+step "2/8" "Running go vet ./..."
 go vet ./...
 
-step "3/7" "Running Go test suite with race detector (go test -race ./...)"
+step "3/8" "Running Go test suite with race detector (go test -race ./...)"
 go test -race ./...
 
-step "4/7" "Syntax-checking embedded web scripts (node --check api/web/*.js)"
+step "4/8" "Syntax-checking embedded web scripts (node --check api/web/*.js)"
 for js in api/web/*.js; do
   node --check "$js"
 done
 echo "All $(ls -1 api/web/*.js | wc -l | tr -d ' ') frontend JS modules passed syntax check."
 
-step "5/7" "Auditing strict Content-Security-Policy compliance in api/web/"
+step "5/8" "Auditing strict Content-Security-Policy compliance in api/web/"
 python3 - <<'PY'
 import pathlib
 import re
@@ -61,7 +61,7 @@ if issues:
 print("Strict CSP audit passed: zero inline scripts, handlers, style attributes, or external URLs.")
 PY
 
-step "6/7" "Auditing AGENTS.md plain-language rule across tracked files"
+step "6/8" "Auditing AGENTS.md plain-language rule across tracked files"
 python3 - <<'PY'
 import pathlib
 import re
@@ -97,10 +97,13 @@ if hits:
 print("Plain-language audit passed across all tracked source and documentation files.")
 PY
 
-step "7/7" "Running unified Playwright E2E suite (tests/e2e_suite.py)"
+step "7/8" "Verifying UI interaction graph and UX tenets (scripts/verify-ui-graph.py)"
+python3 scripts/verify-ui-graph.py
+
+step "8/8" "Running unified Playwright E2E suite (tests/e2e_suite.py)"
 if [[ -z "${CNCDECK_TEST_BROWSER:-}" && -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]]; then
   export CNCDECK_TEST_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 fi
 uv run --with playwright python3 tests/e2e_suite.py "$@"
 
-printf '\nALL 7 OFFLINE VALIDATION STEPS PASSED.\n'
+printf '\nALL 8 OFFLINE VALIDATION STEPS PASSED.\n'
