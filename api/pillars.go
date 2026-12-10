@@ -435,24 +435,7 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 }
 
 func cutToolFromDefinition(td carvera.ToolDefinition) (workspace.CutTool, bool) {
-	kind := strings.ToLower(strings.TrimSpace(td.Kind))
-	switch kind {
-	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill":
-	case "engraver":
-		kind = "vbit"
-	default:
-		// Skip non-cutting probe entries (probe_3d, probe_z).
-		return workspace.CutTool{}, false
-	}
-	return workspace.CutTool{
-		Number:         td.Number,
-		Kind:           kind,
-		DiameterMM:     td.DiameterMM,
-		FluteLengthMM:  td.FluteLengthMM,
-		StickoutMM:     td.StickoutMM,
-		Flutes:         td.Flutes,
-		CornerRadiusMM: td.CornerRadiusMM,
-	}, true
+	return moonshotCutToolFromDefinition(td)
 }
 
 func mergeMeshData(data workspace.MeshData) *workspace.Mesh {

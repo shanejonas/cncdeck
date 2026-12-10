@@ -22,6 +22,10 @@ const (
 	defaultCADToleranceMM        = 0.05
 	assumedRapidFeedMMMin        = 2000.0
 	throughCutEpsilonMM          = 1e-6
+	dexelCutEpsilonMM            = 1e-4 // 0.1 um; exceeds float32 rounding so already-cut Z levels do not re-cut
+	dexelDepthEpsilonMM          = 1e-3 // 1 um tolerance on float32 axial depth limit comparisons
+	cornerSpikeMinDepthMM        = 0.25
+	cornerSpikeMinPowerW         = 25.0
 	defaultToolStickoutMM        = 20.0
 	defaultFallbackChipLoadMM    = 0.02
 	carbideYoungsModulusMPa      = 600000.0 // 600 GPa in N/mm^2
@@ -690,6 +694,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	cutMoveCount := 0
 	lastSnapshotCutMove := -1
 	hasLowEngagementPass := false
+	lastToolNum := -1
 
 	for moveIdx, m := range report.Moves {
 		if !isSimulatableMove(m) {
@@ -743,6 +748,10 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 				tool = mapped
 			}
 		}
+		if lastToolNum >= 0 && toolNum != lastToolNum {
+			hasLowEngagementPass = false
+		}
+		lastToolNum = toolNum
 
 		var moveDurSec float64
 		if pathLen > 0 {
@@ -759,6 +768,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		isFlat := (tool.Kind == "endmill" || tool.Kind == "facemill" || tool.Kind == "threadmill") && tool.CornerRadiusMM == 0
 
 		if m.Motion == "G0" {
+			hasLowEngagementPass = false
 			var worstInterference float64
 			var worstStockPt Vec3
 			hitRapid := false
@@ -861,6 +871,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		engWin = engWin[:0]
 		winHead := 0
 		moveXYTraveled := 0.0
+		firstCutXY := -1.0
 		var moveMaxEngDeg float64
 		var moveMaxEngPt Vec3
 		var moveMaxForceN float64
@@ -869,6 +880,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		var moveMaxDeflectionMM float64
 		var moveMaxDeflectionPt Vec3
 		hasLowEngWithinMove := false
+		spikedWithinMove := false
 
 		for s := 0; s < len(stockPts)-1; s++ {
 			a, b := stockPts[s], stockPts[s+1]
@@ -957,7 +969,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 						}
 						idx := rowOff + ix
 						oldZ := float64(heights[idx])
-						if clampedZ < oldZ {
+						if clampedZ < oldZ-dexelCutEpsilonMM {
 							if moveStamp[idx] != moveSeq {
 								moveStamp[idx] = moveSeq
 								cellBefore[idx] = heights[idx]
@@ -984,6 +996,9 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					}
 				}
 				if hasLateral && stepCutCells > 0 && stepMask != 0 {
+					if firstCutXY < 0 {
+						firstCutXY = moveXYTraveled
+					}
 					engWin = append(engWin, engWindowEntry{
 						dist:  moveXYTraveled,
 						mask:  stepMask,
@@ -1001,7 +1016,14 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 						}
 					}
 					stepEngDeg := float64(bits.OnesCount16(combinedMask)) * (180.0 / float64(engagementSectorCount))
-					if moveXYTraveled >= engWindowDist && stepEngDeg > 0 && stepEngDeg <= lowEngagementBaselineDeg {
+					lowEngMinTravel := engWindowDist
+					if 1.5*radius > lowEngMinTravel {
+						lowEngMinTravel = 1.5 * radius
+					}
+					if hasLowEngWithinMove && stepEngDeg > cornerEngagementSpikeDeg {
+						spikedWithinMove = true
+					}
+					if moveXYTraveled-firstCutXY >= lowEngMinTravel && stepEngDeg > 0 && stepEngDeg <= lowEngagementBaselineDeg {
 						hasLowEngWithinMove = true
 					}
 					stepPt := Vec3{px, py, math.Max(0, pz)}
@@ -1009,7 +1031,21 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 						moveMaxEngDeg = stepEngDeg
 						moveMaxEngPt = stepPt
 					}
-					forceN, powerW, deflMM := computeStepPhysics(stepEngDeg, winDepth, feedVal, rpmVal, tool, matLimits)
+					effectiveWinDepth := winDepth
+					if tool.Kind == "threadmill" && m.Arc != nil && m.Arc.Sweep > 1e-6 {
+						dzArc := math.Abs(stockPts[len(stockPts)-1][2] - stockPts[0][2])
+						pitchEst := dzArc * (2.0 * math.Pi / m.Arc.Sweep)
+						if pitchEst < 0.5 {
+							pitchEst = 0.5
+						}
+						if pitchEst > 2.0 {
+							pitchEst = 2.0
+						}
+						if effectiveWinDepth > pitchEst {
+							effectiveWinDepth = pitchEst
+						}
+					}
+					forceN, powerW, deflMM := computeStepPhysics(stepEngDeg, effectiveWinDepth, feedVal, rpmVal, tool, matLimits)
 					if forceN > moveMaxForceN {
 						moveMaxForceN = forceN
 					}
@@ -1043,6 +1079,17 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		var mrr float64
 		if moveDurSec > 0 && moveRemovedVol > 0 {
 			mrr = moveRemovedVol / moveDurSec
+			if feedVal > 0 && pathLen > 1e-9 {
+				feedMMPerSec := feedVal / 60.0
+				dzMove := stockPts[len(stockPts)-1][2] - stockPts[0][2]
+				physMRR := tool.DiameterMM * maxDepth * feedMMPerSec * (xyLen / pathLen)
+				if dzMove < 0 {
+					physMRR += math.Pi * r2 * feedMMPerSec * (-dzMove / pathLen)
+				}
+				if physMRR > 0 && mrr > physMRR {
+					mrr = physMRR
+				}
+			}
 		}
 
 		var chipLoad float64
@@ -1112,18 +1159,45 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		}
 		if moveRemovedVol > 0 {
 			warnPlatePt := setup.Stock.Pose.Apply(maxDepthPt)
-			if maxDepth > matLimits.MaxDepthMM {
+			depthLimitMM := matLimits.MaxDepthMM
+			if tool.Kind == "drill" && xyLen <= 1e-6 && tool.DiameterMM > 0 {
+				// Peck drilling removes material axially; allow pecks up to 1.5x drill diameter.
+				drillPeckLimit := tool.DiameterMM * 1.5
+				if drillPeckLimit > depthLimitMM {
+					depthLimitMM = drillPeckLimit
+				}
+			}
+			effectiveDepthForLimit := maxDepth
+			if tool.Kind == "threadmill" && (m.Arc != nil || xyLen <= 1e-6) {
+				// Threadmills enter pre-drilled pilot holes and engage one pitch per pass, not a full solid wall.
+				if m.Arc != nil && m.Arc.Sweep > 1e-6 {
+					dzArc := math.Abs(stockPts[len(stockPts)-1][2] - stockPts[0][2])
+					pitchEst := dzArc * (2.0 * math.Pi / m.Arc.Sweep)
+					if pitchEst < 0.5 {
+						pitchEst = 0.5
+					}
+					if pitchEst > 2.0 {
+						pitchEst = 2.0
+					}
+					if effectiveDepthForLimit > pitchEst {
+						effectiveDepthForLimit = pitchEst
+					}
+				} else if xyLen <= 1e-6 {
+					effectiveDepthForLimit = 0
+				}
+			}
+			if effectiveDepthForLimit > depthLimitMM+dexelDepthEpsilonMM {
 				addWarning(PhysicsWarning{
 					Line:        m.Line,
 					Code:        "excessive_depth_of_cut",
 					Severity:    "warning",
-					Message:     fmt.Sprintf("Line %d (%s): axial depth %.2f mm exceeds Carvera Air %s limit %.2f mm", m.Line, m.Motion, maxDepth, matLimits.Name, matLimits.MaxDepthMM),
-					Metric:      maxDepth,
-					Limit:       matLimits.MaxDepthMM,
+					Message:     fmt.Sprintf("Line %d (%s): axial depth %.2f mm exceeds Carvera Air %s limit %.2f mm", m.Line, m.Motion, effectiveDepthForLimit, matLimits.Name, depthLimitMM),
+					Metric:      effectiveDepthForLimit,
+					Limit:       depthLimitMM,
 					Coordinates: warnPlatePt,
 				})
 			}
-			if tool.FluteLengthMM > 0 && maxDepth > tool.FluteLengthMM {
+			if tool.FluteLengthMM > 0 && maxDepth > tool.FluteLengthMM+dexelDepthEpsilonMM {
 				addWarning(PhysicsWarning{
 					Line:        m.Line,
 					Code:        "depth_exceeds_flute_length",
@@ -1171,9 +1245,13 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					})
 				}
 			}
-			if xyLen > 1e-6 {
+			if dz < -1e-4 {
+				hasLowEngagementPass = false
+			}
+			minCornerMoveMM := tool.DiameterMM * 0.25
+			if xyLen >= minCornerMoveMM && dz >= -1e-4 && tool.Kind != "threadmill" {
 				safeSlotDepth := matLimits.MaxDepthMM * 0.5
-				if (hasLowEngagementPass || hasLowEngWithinMove) && moveMaxEngDeg > cornerEngagementSpikeDeg {
+				if (hasLowEngagementPass || spikedWithinMove) && moveMaxEngDeg > cornerEngagementSpikeDeg && maxDepth >= cornerSpikeMinDepthMM && moveMaxPowerW >= cornerSpikeMinPowerW {
 					addWarning(PhysicsWarning{
 						Line:        m.Line,
 						Code:        "corner_engagement_spike",

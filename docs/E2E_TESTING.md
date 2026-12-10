@@ -35,12 +35,18 @@ runs Tiers 1, 2, and 3 automatically).
    `warning_counts` reports exact totals across every line in the program.
    E2E assertions must always check `warning_counts` in addition to inspecting
    sample `warnings` entries.
-2. **Pair clean real-part fixtures with negative regression tests.**
-   Every safety or physics limit must be tested in both directions against the
-   live daemon:
+2. **Strive for zero errors and warnings; pair clean fixtures with negative regression tests.**
+   Treat "expected warnings" as an anti-pattern. When real CAM fixtures emit
+   CutSim or preflight warnings, investigate whether the root cause is an
+   over-aggressive CAM parameter or a simulator physics/discretization bug and
+   fix it rather than normalizing warning noise. Every safety or physics limit
+   must be tested in both directions against the live daemon:
    - *Positive check*: Clean CamCraft fixtures produce `0` CAD gouges, `0`
-     `excessive_plunge_rate` warnings (raw and post-OptiPath), `<= 180 W`
-     post-OptiPath peak spindle power, and exact Op 2 finished part thickness.
+     post-OptiPath `spindle_power_limit`, `excessive_mrr`,
+     `excessive_depth_of_cut`, `excessive_deflection`, `excessive_plunge_rate`,
+     `excessive_chip_load`, `depth_exceeds_flute_length`, `rapid_in_stock`, and
+     `through_cut_into_parallels` warnings, `<= 180 W` peak spindle power, and
+     exact Op 2 finished part thickness.
    - *Negative check*: Deliberately unsafe G-code (for example, a `240 mm/min`
      vertical plunge in `6061-T6`) is flagged before optimization (`>= 1`
      `excessive_plunge_rate` warning) and clamped cleanly by

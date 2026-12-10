@@ -206,6 +206,9 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 		if st.ChipLoadMM > existing.ChipLoadMM {
 			existing.ChipLoadMM = st.ChipLoadMM
 		}
+		if st.MRRMM3PerSec > existing.MRRMM3PerSec {
+			existing.MRRMM3PerSec = st.MRRMM3PerSec
+		}
 		if movePlungeRateMMMin(st) > movePlungeRateMMMin(existing) {
 			existing.StartPlate = st.StartPlate
 			existing.EndPlate = st.EndPlate
@@ -373,6 +376,13 @@ func computeOptimizedFeedScale(st MoveCutStat, opt FeedOptimizeOptions, mat Mate
 			}
 		}
 	}
+	if mat.MaxMRRMM3PerSec > 0 && st.MRRMM3PerSec > mat.MaxMRRMM3PerSec {
+		s := mat.MaxMRRMM3PerSec / st.MRRMM3PerSec
+		if s < scale {
+			scale = s
+			reason = "mrr_limit"
+		}
+	}
 
 	if st.EngagementAngleDeg > opt.CornerEngagementDeg {
 		denom := math.Max(180.0-opt.CornerEngagementDeg, 1.0)
@@ -423,6 +433,12 @@ func computeOptimizedFeedScale(st MoveCutStat, opt FeedOptimizeOptions, mat Mate
 			sChip := mat.MaxChipLoadMM / st.ChipLoadMM
 			if sChip < sUp {
 				sUp = sChip
+			}
+		}
+		if st.MRRMM3PerSec > 0 && mat.MaxMRRMM3PerSec > 0 {
+			sMRR := (lightPassTargetHeadroom * mat.MaxMRRMM3PerSec) / st.MRRMM3PerSec
+			if sMRR < sUp {
+				sUp = sMRR
 			}
 		}
 		if sUp > opt.MaxFeedScale {

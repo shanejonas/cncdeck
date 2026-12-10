@@ -245,14 +245,23 @@ func TestRealSolidCraftCamCraftPartsE2E(t *testing.T) {
 				t.Errorf("OptiPath OptimizedPeakPowerW = %.1f W, want <= 180.0 W (original %.1f W)", optRes.OptimizedPeakPowerW, optRes.OriginalPeakPowerW)
 			}
 			t.Logf("%s after-OptiPath warning counts: %v", tc.dir, optRes.AfterSim.WarningCounts)
-			if n := optRes.AfterSim.WarningCounts["excessive_plunge_rate"]; n != 0 {
-				t.Errorf("OptiPath AfterSim reported %d excessive_plunge_rate warnings", n)
-			}
-			for _, w := range optRes.AfterSim.Warnings {
-				if w.Code == "excessive_plunge_rate" {
-					t.Errorf("OptiPath AfterSim reported excessive_plunge_rate: %+v", w)
-					break
+			for _, zeroCode := range []string{
+				"excessive_plunge_rate",
+				"spindle_power_limit",
+				"excessive_mrr",
+				"excessive_depth_of_cut",
+				"excessive_deflection",
+				"excessive_chip_load",
+				"depth_exceeds_flute_length",
+				"rapid_in_stock",
+				"through_cut_into_parallels",
+			} {
+				if n := optRes.AfterSim.WarningCounts[zeroCode]; n != 0 {
+					t.Errorf("OptiPath AfterSim reported %d %s warnings, want 0", n, zeroCode)
 				}
+			}
+			if n := optRes.AfterSim.WarningCounts["corner_engagement_spike"]; n > 100 {
+				t.Errorf("OptiPath AfterSim corner_engagement_spike = %d, want <= 100", n)
 			}
 
 			// 6. Multi-Op In-Process Stock Breakthrough (Op 1 -> Flip X -> Op 2).

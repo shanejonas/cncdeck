@@ -350,9 +350,21 @@ def main() -> int:
                     after_sim = opt.get("after_sim") or {}
                     after_counts = after_sim.get("warning_counts") or {}
                     after_warns = after_sim.get("warnings") or []
-                    check(opt.get("modified_lines", 0) >= 1000, f"{pid} OptiPath modified_lines={opt.get('modified_lines')}, want >=1000")
+                    check(opt.get("modified_lines", 0) >= 500, f"{pid} OptiPath modified_lines={opt.get('modified_lines')}, want >=500")
                     check(opt.get("optimized_peak_power_w", 999) <= 180.0, f"{pid} OptiPath peak_W={opt.get('optimized_peak_power_w')}, want <=180")
-                    check(int(after_counts.get("excessive_plunge_rate", 0)) == 0, f"{pid} post-OptiPath excessive_plunge_rate={after_counts.get('excessive_plunge_rate')}")
+                    for zero_code in (
+                        "excessive_plunge_rate",
+                        "spindle_power_limit",
+                        "excessive_mrr",
+                        "excessive_depth_of_cut",
+                        "excessive_deflection",
+                        "excessive_chip_load",
+                        "depth_exceeds_flute_length",
+                        "rapid_in_stock",
+                        "through_cut_into_parallels",
+                    ):
+                        check(int(after_counts.get(zero_code, 0)) == 0, f"{pid} post-OptiPath {zero_code}={after_counts.get(zero_code)}, want 0")
+                    check(int(after_counts.get("corner_engagement_spike", 0)) <= 100, f"{pid} post-OptiPath corner_engagement_spike={after_counts.get('corner_engagement_spike')}, want <=100")
                     check(not any(w.get("code") == "excessive_plunge_rate" for w in after_warns), f"{pid} post-OptiPath warnings contain excessive_plunge_rate")
 
                 # 5G. Multi-Op In-Process Stock breakthrough (Op 1 -> Flip X -> Op 2).

@@ -987,5 +987,78 @@ func TestSimulateCutPerCodeWarningCapAndCounts(t *testing.T) {
 	}
 }
 
+func TestSimulateCutNoPhantomFloat32RecutAndMRRCap(t *testing.T) {
+	// Stock height 28.15 at Pose.Z = 43.2 -> WorkOrigin.Z = 71.35.
+	// At Z=-1.15, (71.35 - 1.15) - 43.2 = 26.999999999999986 < float32(27.0), which previously
+	// caused already-cut cells to re-cut by ~1e-14 mm and inflate stepover engagement to 180 deg.
+	setup := testSimSetup(76.5, 64.0, 28.15)
+	tool := CutTool{Number: 11, Kind: "endmill", DiameterMM: 6.35, FluteLengthMM: 19.05, StickoutMM: 29.8, Flutes: 1, ToolMaterial: "carbide"}
+
+	prog := []byte(`G21 G90 G17 G54
+T11 M6
+S12000 M3
+G0 X-41.425 Y-28.825 Z5
+G1 Z-1.15 F120
+G1 X41.425 Y-28.825 Z-1.15 F400
+G1 X41.425 Y-25.825 Z-1.15 F400
+G1 X-41.425 Y-25.825 Z-1.15 F400
+G1 X-41.425 Y-22.825 Z-1.15 F400
+G1 X41.425 Y-22.825 Z-1.15 F400
+G0 Z5
+M5
+M30
+`)
+	res, err := SimulateCut(setup, prog, CutSimOptions{
+		ResolutionMM: 0.75,
+		Material:     "6061-T6",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut failed: %v", err)
+	}
+	byLine := map[int]MoveCutStat{}
+	for _, st := range res.MoveStats {
+		byLine[st.Line] = st
+	}
+	// Pass 2 (line 8) and Pass 3 (line 10) are 3.0 mm stepovers (~47% of 6.35 mm -> ~87 deg analytically).
+	for _, ln := range []int{8, 10} {
+		st, ok := byLine[ln]
+		if !ok {
+			t.Fatalf("missing MoveCutStat for line %d", ln)
+		}
+		if st.EngagementAngleDeg > 110.0 {
+			t.Errorf("line %d engagement = %.1f deg (phantom float32 re-cut?), want <= 110 deg", ln, st.EngagementAngleDeg)
+		}
+	}
+
+	// Micro-move (0.01 mm at F150, 1.0 mm depth) must not report an unphysical MRR spike from dexel snapping.
+	microProg := []byte(`G21 G90 G17 G54
+T11 M6
+S12000 M3
+G0 X0 Y0 Z5
+G1 Z-1.0 F120
+G1 X0.01 Y0.01 Z-1.0 F150
+G0 Z5
+M5
+M30
+`)
+	mRes, err := SimulateCut(setup, microProg, CutSimOptions{
+		ResolutionMM: 1.0,
+		Material:     "6061-T6",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(microProg) failed: %v", err)
+	}
+	// Physical ceiling for 6.35 mm cutter at 1.0 mm depth and 150 mm/min (2.5 mm/s) is 15.875 mm^3/s.
+	if mRes.PeakMRRMM3PerSec > 20.0 {
+		t.Errorf("micro-move PeakMRRMM3PerSec = %.1f mm3/s, want <= 20.0 mm3/s", mRes.PeakMRRMM3PerSec)
+	}
+	if mRes.WarningCounts["excessive_mrr"] != 0 {
+		t.Errorf("micro-move triggered excessive_mrr warnings: %v", mRes.WarningCounts)
+	}
+}
+
+
 
 
