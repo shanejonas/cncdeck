@@ -292,6 +292,22 @@ func TestCamCraftFullRoundTripAndPostedGCode(t *testing.T) {
 			TipAngleDeg:      60.0,
 			SingleForm:       true,
 		},
+		{
+			Number:           50,
+			Name:             "Makera M3 Threadmill (d2.42x9mm)",
+			Kind:             "threadmill",
+			DiameterMM:       2.42,
+			FluteLengthMM:    9.0,
+			StickoutMM:       19.0,
+			Flutes:           3,
+			CornerRadiusMM:   0.0,
+			HolderDiameterMM: 16.0,
+			HolderLengthMM:   25.0,
+			Material:         "carbide",
+			PitchMM:          0.0, // Exercises ISO pitch inference so CamCraft accepts the library.
+			TipAngleDeg:      60.0,
+			SingleForm:       true,
+		},
 	}
 	for _, tool := range tools {
 		if _, err := c.UpsertTool(tool); err != nil {
@@ -356,8 +372,8 @@ func TestCamCraftFullRoundTripAndPostedGCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportCamCraft failed: %v", err)
 	}
-	if bundle.Context.ToolCount != 3 {
-		t.Fatalf("bundle ToolCount = %d, want 3", bundle.Context.ToolCount)
+	if bundle.Context.ToolCount != 4 {
+		t.Fatalf("bundle ToolCount = %d, want 4", bundle.Context.ToolCount)
 	}
 	bundleDir := filepath.Join(t.TempDir(), "camcraft-bundle")
 	written, err := WriteCamCraftBundle(bundleDir, bundle)

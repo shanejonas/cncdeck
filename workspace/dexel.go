@@ -135,6 +135,9 @@ type CutSimOptions struct {
 	TargetPart   *Mesh           `json:"target_part,omitempty"`
 	TargetPose   *Pose           `json:"target_pose,omitempty"`
 	ToleranceMM  float64         `json:"tolerance_mm,omitempty"`
+	// AllMoveStats keeps every move in MoveStats without capping at maxMoveCutStats.
+	// Used internally by feed optimization so large 3D programs are optimized end-to-end.
+	AllMoveStats bool `json:"-"`
 }
 
 // DexelGrid stores a 2.5D height field over the stock footprint in stock-local coordinates.
@@ -405,10 +408,43 @@ func computeStepPhysics(engDeg, depthMM, feedMMMin, rpm float64, tool CutTool, m
 	return forceN, powerW, deflectionMM
 }
 
+var materialAliases = map[string]string{
+	"6061":                "aluminum_6061",
+	"6061-t6":             "aluminum_6061",
+	"6061_t6":             "aluminum_6061",
+	"al6061":              "aluminum_6061",
+	"aluminum":            "aluminum_6061",
+	"aluminium":           "aluminum_6061",
+	"aluminum 6061":       "aluminum_6061",
+	"aluminum 6061-t6":    "aluminum_6061",
+	"aluminium_6061":      "aluminum_6061",
+	"aluminium 6061":      "aluminum_6061",
+	"aluminium 6061-t6":   "aluminum_6061",
+	"7075":                "aluminum_7075",
+	"7075-t6":             "aluminum_7075",
+	"7075_t6":             "aluminum_7075",
+	"al7075":              "aluminum_7075",
+	"aluminum 7075":       "aluminum_7075",
+	"aluminium_7075":      "aluminum_7075",
+	"pom":                 "delrin",
+	"acetal":              "delrin",
+	"plastics_pom":        "delrin",
+	"pmma":                "acrylic",
+	"fr-4":                "fr4",
+	"pcb":                 "fr4",
+	"wood":                "hardwood",
+	"softwood":            "hardwood",
+	"mdf":                 "hardwood",
+	"plywood":             "hardwood",
+}
+
 func resolveMaterial(name string) (MaterialLimits, error) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	if key == "" {
 		key = "aluminum_6061"
+	}
+	if canonical, ok := materialAliases[key]; ok {
+		key = canonical
 	}
 	lim, ok := carveraAirMaterialLimits[key]
 	if !ok {
@@ -1050,7 +1086,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			SpindlePowerW:      moveMaxPowerW,
 			DeflectionMM:       moveMaxDeflectionMM,
 		}
-		if len(res.MoveStats) < maxMoveCutStats {
+		if opts.AllMoveStats || len(res.MoveStats) < maxMoveCutStats {
 			res.MoveStats = append(res.MoveStats, stat)
 		} else {
 			res.MoveStatsTruncated = true

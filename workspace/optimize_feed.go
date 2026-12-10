@@ -165,9 +165,11 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 	effectiveSimOpts := simOpts
 	effectiveSimOpts.Material = matLimits.Name
 
-	// Omit snapshots in the before pass so BeforeSim stays lean.
+	// Omit snapshots in the before pass so BeforeSim stays lean, but retain all
+	// cutting moves so large multi-tool 3D programs are optimized end-to-end.
 	beforeOpts := effectiveSimOpts
 	beforeOpts.MaxSnapshots = 0
+	beforeOpts.AllMoveStats = true
 
 	beforeSim, err := SimulateCut(setup, program, beforeOpts)
 	if err != nil {
@@ -290,6 +292,11 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 	var timeDeltaPct float64
 	if beforeSim.EstimatedSeconds > 0 {
 		timeDeltaPct = ((afterSim.EstimatedSeconds - beforeSim.EstimatedSeconds) / beforeSim.EstimatedSeconds) * 100.0
+	}
+
+	if len(beforeSim.MoveStats) > maxMoveCutStats {
+		beforeSim.MoveStats = beforeSim.MoveStats[:maxMoveCutStats]
+		beforeSim.MoveStatsTruncated = true
 	}
 
 	return FeedOptimizeResult{

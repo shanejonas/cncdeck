@@ -1,9 +1,15 @@
 package workspace
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
+	"strconv"
+	"strings"
 )
 
 // Meshes contain only local geometry. External URLs, textures and scripts are
@@ -90,15 +96,133 @@ func (c ModelCache) SaveMesh(id string, d MeshData) (MeshData, error) {
 }
 func (c ModelCache) Mesh(id string) (MeshData, error) {
 	var d MeshData
-	if _, e := c.Get(id); e != nil {
+	m, e := c.Get(id)
+	if e != nil {
 		return d, e
 	}
 	b, e := os.ReadFile(c.path(id, ".mesh.json"))
 	if e != nil {
+		if errors.Is(e, os.ErrNotExist) && m.Format == "stl" {
+			orig, oe := c.Content(id)
+			if oe != nil {
+				return d, oe
+			}
+			parsed, pe := ParseSTL(m.Name, orig)
+			if pe != nil {
+				return d, pe
+			}
+			return c.SaveMesh(id, parsed)
+		}
 		return d, e
 	}
 	if e = json.Unmarshal(b, &d); e != nil {
 		return d, e
 	}
 	return d, d.Validate()
+}
+
+// ParseSTL parses binary or ASCII STL bytes into validated millimeter MeshData
+// with vertex deduplication so imported STLs are immediately usable for 3D CAD
+// Target Diff and workholding clearance checks without a browser conversion step.
+func ParseSTL(name string, b []byte) (MeshData, error) {
+	meshName := strings.TrimSpace(name)
+	if meshName == "" {
+		meshName = "model"
+	}
+	if len(meshName) > 256 {
+		meshName = meshName[:256]
+	}
+
+	type vkey [3]uint32
+	vmap := make(map[vkey]uint32)
+	var positions []float64
+	var indices []uint32
+
+	addVertex := func(x, y, z float64) (uint32, error) {
+		if !finite(x) || !finite(y) || !finite(z) {
+			return 0, errors.New("STL contains non-finite vertex coordinate")
+		}
+		k := vkey{math.Float32bits(float32(x)), math.Float32bits(float32(y)), math.Float32bits(float32(z))}
+		if idx, ok := vmap[k]; ok {
+			return idx, nil
+		}
+		if len(positions)/3 >= 500000 {
+			return 0, errors.New("STL exceeds 500,000 unique vertices")
+		}
+		idx := uint32(len(positions) / 3)
+		vmap[k] = idx
+		positions = append(positions, x, y, z)
+		return idx, nil
+	}
+
+	isBinary := len(b) >= 84 && uint64(84)+uint64(binary.LittleEndian.Uint32(b[80:84]))*50 == uint64(len(b))
+	if isBinary {
+		triCount := int(binary.LittleEndian.Uint32(b[80:84]))
+		if triCount == 0 || triCount > 1000000 {
+			return MeshData{}, errors.New("STL triangle count must be 1–1,000,000")
+		}
+		indices = make([]uint32, 0, triCount*3)
+		for i := 0; i < triCount; i++ {
+			off := 84 + i*50 + 12
+			for v := 0; v < 3; v++ {
+				vo := off + v*12
+				x := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[vo : vo+4])))
+				y := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[vo+4 : vo+8])))
+				z := float64(math.Float32frombits(binary.LittleEndian.Uint32(b[vo+8 : vo+12])))
+				idx, err := addVertex(x, y, z)
+				if err != nil {
+					return MeshData{}, err
+				}
+				indices = append(indices, idx)
+			}
+		}
+	} else {
+		sc := bufio.NewScanner(bytes.NewReader(b))
+		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if !strings.HasPrefix(strings.ToLower(line), "vertex ") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				return MeshData{}, errors.New("malformed ASCII STL vertex line")
+			}
+			x, ex := strconv.ParseFloat(fields[1], 64)
+			y, ey := strconv.ParseFloat(fields[2], 64)
+			z, ez := strconv.ParseFloat(fields[3], 64)
+			if ex != nil || ey != nil || ez != nil {
+				return MeshData{}, errors.New("invalid numeric value in ASCII STL vertex")
+			}
+			idx, err := addVertex(x, y, z)
+			if err != nil {
+				return MeshData{}, err
+			}
+			indices = append(indices, idx)
+			if len(indices) > 3000000 {
+				return MeshData{}, errors.New("STL exceeds 1,000,000 triangles")
+			}
+		}
+		if err := sc.Err(); err != nil {
+			return MeshData{}, err
+		}
+	}
+
+	if len(indices) == 0 || len(indices)%3 != 0 {
+		return MeshData{}, errors.New("STL contains no complete triangles")
+	}
+
+	data := MeshData{
+		Units: "mm",
+		Meshes: []Mesh{{
+			Name:      meshName,
+			Positions: positions,
+			Indices:   indices,
+		}},
+		Converter: "cncdeck-stl-parser",
+	}
+	if err := data.Validate(); err != nil {
+		return MeshData{}, err
+	}
+	return data, nil
 }

@@ -401,3 +401,52 @@ func TestCamCraftExportEndToEndProfileToolsMeasurementsAndWrite(t *testing.T) {
 		t.Fatal("expected error for empty output directory")
 	}
 }
+
+func TestInferThreadMillPitchMMAndZeroPitchExport(t *testing.T) {
+	cases := []struct {
+		name string
+		dia  float64
+		want float64
+	}{
+		{"Makera M3 Threadmill (d2.42x9mm)", 2.42, 0.5},
+		{"Makera M4 Threadmill (d3.15x12mm)", 3.15, 0.7},
+		{"Makera M5 Threadmill (d4.0x15mm)", 4.0, 0.8},
+		{"M6 Single Form", 4.8, 1.0},
+		{"M10x1.5 Threadmill", 8.0, 1.5},
+		{"M12 Threadmill", 9.0, 1.75},
+		{"Unnamed small threadmill", 2.4, 0.5},
+		{"Unnamed medium threadmill", 4.0, 0.8},
+	}
+	for _, tc := range cases {
+		got := inferThreadMillPitchMM(tc.name, tc.dia)
+		if math.Abs(got-tc.want) > 1e-9 {
+			t.Errorf("inferThreadMillPitchMM(%q, %.2f) = %.2f, want %.2f", tc.name, tc.dia, got, tc.want)
+		}
+	}
+
+	// Verify buildCamCraftTools never exports pitch <= 0 for threadmills.
+	tools := []ToolDefinition{
+		{Number: 50, Name: "Makera M3 Threadmill (d2.42x9mm)", Kind: "threadmill", DiameterMM: 2.42, FluteLengthMM: 9, StickoutMM: 19, Flutes: 3, SingleForm: true, PitchMM: 0},
+		{Number: 51, Name: "Makera M4 Threadmill (d3.15x12mm)", Kind: "threadmill", DiameterMM: 3.15, FluteLengthMM: 12, StickoutMM: 19, Flutes: 3, SingleForm: true, PitchMM: 0},
+		{Number: 52, Name: "Makera M5 Threadmill (d4.0x15mm)", Kind: "threadmill", DiameterMM: 4.0, FluteLengthMM: 15, StickoutMM: 19, Flutes: 3, SingleForm: true, PitchMM: 0},
+		{Number: 53, Name: "Custom Fine Pitch Threadmill", Kind: "threadmill", DiameterMM: 4.0, FluteLengthMM: 12, StickoutMM: 19, Flutes: 3, SingleForm: true, PitchMM: 0.5},
+	}
+	raw, count, err := buildCamCraftTools(tools, "aluminum_6061", nil)
+	if err != nil {
+		t.Fatalf("buildCamCraftTools failed: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("count = %d, want 4", count)
+	}
+	var doc camCraftToolsFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal tools.camtools: %v", err)
+	}
+	wantPitches := map[int]float64{50: 0.5, 51: 0.7, 52: 0.8, 53: 0.5}
+	for _, entry := range doc.Tools {
+		want := wantPitches[entry.Number]
+		if math.Abs(entry.Definition.Pitch-want) > 1e-9 {
+			t.Errorf("T%d pitch = %.3f, want %.3f", entry.Number, entry.Definition.Pitch, want)
+		}
+	}
+}

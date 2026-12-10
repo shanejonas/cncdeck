@@ -137,6 +137,13 @@ func (c ModelCache) Import(name string, b []byte, source, catalog string) (Model
 	sum := sha256.Sum256(b)
 	id := hex.EncodeToString(sum[:])
 	if old, e := c.Get(id); e == nil {
+		if old.Format == "stl" && !old.MeshAvailable {
+			if parsed, pe := ParseSTL(old.Name, b); pe == nil {
+				if _, se := c.SaveMesh(id, parsed); se == nil {
+					old.MeshAvailable = true
+				}
+			}
+		}
 		return old, nil
 	}
 	m = Model{ID: id, Name: name, Format: format, Bytes: len(b), SHA256: id, CatalogID: catalog, SourceURL: source, CachedAt: time.Now().UTC(), Note: "Visual reference only. Units, orientation, installed opening and placement require verification. No vendor CAD is bundled or redistributed."}
@@ -144,7 +151,17 @@ func (c ModelCache) Import(name string, b []byte, source, catalog string) (Model
 		return m, e
 	}
 	meta, _ := json.Marshal(m)
-	return m, atomicFile(c.path(id, ".meta.json"), meta)
+	if e := atomicFile(c.path(id, ".meta.json"), meta); e != nil {
+		return m, e
+	}
+	if format == "stl" {
+		if parsed, pe := ParseSTL(name, b); pe == nil {
+			if _, se := c.SaveMesh(id, parsed); se == nil {
+				m.MeshAvailable = true
+			}
+		}
+	}
+	return m, nil
 }
 func (c ModelCache) Download(ctx context.Context, id string) (Model, error) {
 	var item *CatalogItem

@@ -284,6 +284,60 @@ func mapCamCraftToolKind(kind string, singleForm bool) string {
 	}
 }
 
+// inferThreadMillPitchMM returns a positive ISO metric thread pitch (mm) when a
+// threadmill in the tool library has PitchMM == 0. CamCraft refuses .camtools
+// libraries containing a thread mill with pitch <= 0.
+func inferThreadMillPitchMM(name string, diameterMM float64) float64 {
+	upper := strings.ToUpper(name)
+	// Check explicit ISO metric designation tokens (longest first so M12/M10 beat M1).
+	metricPitches := []struct {
+		token string
+		pitch float64
+	}{
+		{"M12", 1.75},
+		{"M10", 1.5},
+		{"M8", 1.25},
+		{"M6", 1.0},
+		{"M5", 0.8},
+		{"M4", 0.7},
+		{"M3", 0.5},
+		{"M2.5", 0.45},
+		{"M2", 0.4},
+	}
+	for _, mp := range metricPitches {
+		idx := strings.Index(upper, mp.token)
+		if idx < 0 {
+			continue
+		}
+		beforeOK := idx == 0 || !isAlphaNum(upper[idx-1])
+		afterIdx := idx + len(mp.token)
+		afterOK := afterIdx == len(upper) || !isDigit(upper[afterIdx])
+		if beforeOK && afterOK {
+			return mp.pitch
+		}
+	}
+	switch {
+	case diameterMM > 0 && diameterMM <= 2.6:
+		return 0.5
+	case diameterMM > 0 && diameterMM <= 3.4:
+		return 0.7
+	case diameterMM > 0 && diameterMM <= 4.5:
+		return 0.8
+	case diameterMM > 0 && diameterMM <= 5.5:
+		return 1.0
+	default:
+		return 1.25
+	}
+}
+
+func isAlphaNum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
 func camCraftMaterialGroup(stockMaterial string) string {
 	m := strings.ToLower(strings.TrimSpace(stockMaterial))
 	switch {
@@ -349,6 +403,11 @@ func buildCamCraftTools(tools []ToolDefinition, stockMaterial string, profile *M
 			}
 		}
 
+		pitch := t.PitchMM
+		if lowerKind == "threadmill" && pitch <= 0 {
+			pitch = inferThreadMillPitchMM(t.Name, t.DiameterMM)
+		}
+
 		var noseRadius float64
 		if lowerKind == "ballnose" {
 			if t.CornerRadiusMM > 0 {
@@ -376,7 +435,7 @@ func buildCamCraftTools(tools []ToolDefinition, stockMaterial string, profile *M
 				HolderLen:     t.HolderLengthMM,
 				ShankD:        t.DiameterMM,
 				ShankLen:      math.Round(shankLen*1e6) / 1e6,
-				Pitch:         t.PitchMM,
+				Pitch:         pitch,
 				TipAngle:      tipAngle,
 				NoseRadius:    noseRadius,
 				Width:         0.0,

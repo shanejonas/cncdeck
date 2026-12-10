@@ -3,6 +3,7 @@ package workspace
 import (
 	"cncdeck/gcode"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -325,4 +326,83 @@ M30
 			t.Errorf("badOpts[%d] (%+v): expected validation error, got nil", i, opt)
 		}
 	}
+}
+
+func TestResolveMaterialAliases(t *testing.T) {
+	cases := map[string]string{
+		"6061-T6":        "aluminum_6061",
+		"aluminium_6061": "aluminum_6061",
+		"Aluminum 6061":  "aluminum_6061",
+		"7075-T6":        "aluminum_7075",
+		"POM":            "delrin",
+		"plastics_pom":   "delrin",
+		"PCB":            "fr4",
+		"FR-4":           "fr4",
+		"softwood":       "hardwood",
+	}
+	for input, want := range cases {
+		got, err := resolveMaterial(input)
+		if err != nil {
+			t.Errorf("resolveMaterial(%q) returned error: %v", input, err)
+			continue
+		}
+		if got.Name != want {
+			t.Errorf("resolveMaterial(%q).Name = %q, want %q", input, got.Name, want)
+		}
+	}
+}
+
+func TestOptimizeGCodeFeedsBeyondMaxMoveStats(t *testing.T) {
+	setup := testSimSetup(60, 60, 20)
+	var b strings.Builder
+	b.WriteString("G21 G90 G17 G54\nT11 M6\nS12000 M3\nG0 X-20 Y-20 Z5\n")
+	// Emit > maxMoveCutStats air moves before a heavy full-slot cut so we verify
+	// OptiPath analyzes moves beyond line 5,000 rather than silently skipping them.
+	for i := 0; i < maxMoveCutStats+150; i++ {
+		if i%2 == 0 {
+			b.WriteString("G1 X-19 Y-20 Z5 F600\n")
+		} else {
+			b.WriteString("G1 X-20 Y-20 Z5 F600\n")
+		}
+	}
+	b.WriteString("G0 X-20 Y0 Z2\n")
+	b.WriteString("G1 Z-1.5 F120\n")
+	b.WriteString("G1 X20 Y0 F700\n")
+	b.WriteString("G0 Z5\nM5\nM30\n")
+
+	tool := CutTool{
+		Number:        11,
+		Kind:          "endmill",
+		DiameterMM:    6.35,
+		FluteLengthMM: 19.05,
+		StickoutMM:    29.8,
+		Flutes:        1,
+		ToolMaterial:  "carbide",
+	}
+	res, err := OptimizeGCodeFeeds(
+		setup,
+		[]byte(b.String()),
+		CutSimOptions{
+			ResolutionMM: 0.75,
+			Material:     "6061-T6",
+			DefaultTool:  tool,
+		},
+		FeedOptimizeOptions{
+			Material: "aluminium_6061",
+		},
+	)
+	if err != nil {
+		t.Fatalf("OptimizeGCodeFeeds(>maxMoveCutStats) failed: %v", err)
+	}
+	if res.OriginalPeakPowerW <= 200.0 {
+		t.Fatalf("expected heavy late slot > 200 W before optimization, got %.1f W", res.OriginalPeakPowerW)
+	}
+	if res.OptimizedPeakPowerW >= res.OriginalPeakPowerW*0.75 {
+		t.Fatalf("late slot beyond move %d was not optimized: peak power %.1f W -> %.1f W (modified=%d)",
+			maxMoveCutStats, res.OriginalPeakPowerW, res.OptimizedPeakPowerW, res.ModifiedLines)
+	}
+	if len(res.BeforeSim.MoveStats) > maxMoveCutStats {
+		t.Errorf("returned BeforeSim.MoveStats len=%d exceeds JSON cap %d", len(res.BeforeSim.MoveStats), maxMoveCutStats)
+	}
+	_ = fmt.Sprint(res.ModifiedLines)
 }
