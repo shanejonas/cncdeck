@@ -351,6 +351,19 @@ func CheckPhysicalLock(old, next Setup, allowReport bool) error {
 	}
 	return nil
 }
+func isStockFrontLeftTopOrigin(origin Pose, stock Stock) bool {
+	if origin == (Pose{}) || origin == Default().WorkOrigin {
+		return true
+	}
+	if math.Abs(origin.Yaw) > 1e-3 {
+		return false
+	}
+	lo, hi := StockBox(stock).Bounds()
+	return math.Abs(origin.Position[0]-lo[0]) <= 1e-3 &&
+		math.Abs(origin.Position[1]-lo[1]) <= 1e-3 &&
+		math.Abs(origin.Position[2]-hi[2]) <= 1e-3
+}
+
 func PlaceStock(s *Setup, id string) error {
 	v, e := findVise(s, id)
 	if e != nil {
@@ -359,6 +372,7 @@ func PlaceStock(s *Setup, id string) error {
 	if !v.Jaws.Fixed.Mounted {
 		return errors.New("mount the fixed jaw first")
 	}
+	syncOrigin := isStockFrontLeftTopOrigin(s.WorkOrigin, s.Stock)
 	h := &s.Stock.Holding
 	h.ViseID = id
 	if h.SupportHeight == 0 {
@@ -371,6 +385,10 @@ func PlaceStock(s *Setup, id string) error {
 	s.Stock.SupportZ = s.Stock.Pose.Position[2]
 	s.Stock.SupportKnown = false
 	s.Stock.SeatedOnVise = ""
+	if syncOrigin {
+		lo, hi := StockBox(s.Stock).Bounds()
+		s.WorkOrigin = Pose{Position: Vec3{lo[0], lo[1], hi[2]}}
+	}
 	h.Basis = basis
 	h.SeatState = "planned"
 	h.ClampState = "unclamped"

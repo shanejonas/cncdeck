@@ -11,11 +11,14 @@ import (
 // reaches BallRadius away from each vertical surface; top and floor Z contacts
 // trigger directly at the Z coordinate because probe TLO calibrates the tip.
 type ProbeTargets struct {
-	BallRadius float64
-	SurfaceZ   *float64
-	Box        *ProbeBox
-	Bore       *ProbeBore
-	Pocket     *ProbePocket
+	BallRadius    float64
+	SurfaceZ      *float64
+	SurfaceSlopeX float64
+	SurfaceSlopeY float64
+	SurfaceRef    [2]float64
+	Box           *ProbeBox
+	Bore          *ProbeBore
+	Pocket        *ProbePocket
 }
 
 // ProbeBox defines an external rectangular workpiece (corner, boss, or web).
@@ -70,7 +73,8 @@ func (p *peer) targetProbe(cmd string, targets ProbeTargets) {
 	}
 
 	if targets.SurfaceZ != nil && i == 2 && travel < 0 {
-		consider(*targets.SurfaceZ)
+		z := *targets.SurfaceZ + targets.SurfaceSlopeX*(start[0]-targets.SurfaceRef[0]) + targets.SurfaceSlopeY*(start[1]-targets.SurfaceRef[1])
+		consider(z)
 	}
 
 	if b := targets.Box; b != nil {

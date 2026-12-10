@@ -1,3 +1,5 @@
+import { findLibraryTool, toolShortLabel } from './machining.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -17,7 +19,7 @@ export function blankOperation(order = 1) {
     order,
     name: order === 1 ? 'Op 1' : `Op ${order}`,
     workholding: '',
-    wcs: 'G54',
+    wcs: order === 2 ? 'G55' : 'G54',
     stock_size_mm: [100, 50, 20],
     required_tools: [],
     probe_notes: '',
@@ -73,6 +75,15 @@ export function collectSetupSheetDraft(form, existingDraft) {
       const n = Number(val(sel));
       return Number.isFinite(n) && n >= 0 ? n : fallback;
     };
+    const checkedTools = [...row.querySelectorAll('input[data-op-tool-check]:checked')]
+      .map(el => Number(el.value))
+      .filter(n => Number.isInteger(n));
+    const typedTools = parseTools(val('[data-op-field="tools"]'));
+    const mergedTools = Array.from(new Set([...checkedTools, ...typedTools])).sort((a, b) => a - b);
+    const jobSel = row.querySelector('[data-op-field="job_id"]');
+    const jobId = jobSel ? jobSel.value : (prev.job_id || '');
+    const selectedOpt = jobSel && jobSel.selectedIndex >= 0 ? jobSel.options[jobSel.selectedIndex] : null;
+    const progName = jobId ? (selectedOpt?.dataset?.jobName || prev.program_name || '') : '';
     return {
       ...prev,
       order: idx + 1,
@@ -84,7 +95,9 @@ export function collectSetupSheetDraft(form, existingDraft) {
         num('[data-op-field="stock_y"]', 0),
         num('[data-op-field="stock_z"]', 0),
       ],
-      required_tools: parseTools(val('[data-op-field="tools"]')),
+      required_tools: mergedTools,
+      job_id: jobId,
+      program_name: progName,
       probe_notes: val('[data-op-field="probe_notes"]'),
       notes: val('[data-op-field="notes"]'),
     };
@@ -92,9 +105,25 @@ export function collectSetupSheetDraft(form, existingDraft) {
   return base;
 }
 
-function operationEditorRow(op, index, total) {
-  const tools = (op.required_tools || []).join(', ');
+function operationEditorRow(op, index, total, toolLibrary, jobs) {
+  const selectedSet = new Set((op.required_tools || []).map(Number));
+  const cribCutters = (toolLibrary || []).filter(t => t.number >= 1 && t.number <= 99).sort((a, b) => a.number - b.number);
+  const cribNums = new Set(cribCutters.map(t => Number(t.number)));
+  const extraTools = (op.required_tools || []).filter(n => !cribNums.has(Number(n))).join(', ');
   const size = op.stock_size_mm || [0, 0, 0];
+
+  const cribPicker = cribCutters.length
+    ? `<div class="sheet-crib-picker">
+        <label>Select cutters from Tool Library (${cribCutters.length})</label>
+        <div class="sheet-crib-grid">
+          ${cribCutters.map(t => `<label class="sheet-crib-chip">
+            <input type="checkbox" data-op-tool-check value="${esc(t.number)}" ${selectedSet.has(Number(t.number)) ? 'checked' : ''}>
+            <span><strong>T${esc(t.number)}</strong> ${esc(t.name)} <small class="mono">Ø${Number(t.diameter_mm || 0).toFixed(2)}</small></span>
+          </label>`).join('')}
+        </div>
+      </div>`
+    : '';
+
   return `<div class="sheet-op-editor" data-sheet-op-row="${index}">
     <div class="sheet-op-editor-head">
       <strong>Operation ${index + 1}</strong>
@@ -117,7 +146,7 @@ function operationEditorRow(op, index, total) {
       </div>
       <div>
         <label>Workholding</label>
-        <input type="text" data-op-field="workholding" value="${esc(op.workholding || '')}" placeholder="e.g. SMW Mod Vise">
+        <input type="text" data-op-field="workholding" value="${esc(op.workholding || '')}" placeholder="e.g. SMW Mod Vise / Soft Jaws">
       </div>
     </div>
     <div class="form-grid three">
@@ -134,10 +163,18 @@ function operationEditorRow(op, index, total) {
         <input type="number" min="0" max="1000" step="0.1" data-op-field="stock_z" value="${esc(size[2] ?? 0)}">
       </div>
     </div>
-    <div class="form-grid">
+    ${cribPicker}
+    <div class="form-grid three">
       <div>
-        <label>Required tools (comma-separated #)</label>
-        <input type="text" data-op-field="tools" value="${esc(tools)}" placeholder="e.g. 1, 3, 6">
+        <label>${cribCutters.length ? 'Additional tool # (optional)' : 'Required tools (comma-separated #)'}</label>
+        <input type="text" data-op-field="tools" value="${esc(cribCutters.length ? extraTools : (op.required_tools || []).join(', '))}" placeholder="e.g. 1, 11, 32">
+      </div>
+      <div>
+        <label>Linked job</label>
+        <select data-op-field="job_id">
+          <option value="">No linked job</option>
+          ${(jobs || []).map(j => `<option value="${esc(j.id)}" data-job-name="${esc(j.name || j.id)}" ${op.job_id === j.id ? 'selected' : ''}>${esc(j.name || j.id)} (${esc(j.state)})</option>`).join('')}
+        </select>
       </div>
       <div>
         <label>Probe notes</label>
@@ -145,13 +182,13 @@ function operationEditorRow(op, index, total) {
       </div>
     </div>
     <div class="field">
-      <label>Operation notes</label>
-      <input type="text" data-op-field="notes" value="${esc(op.notes || '')}" placeholder="Flip orientation, parallel height, or tool notes">
+      <label>Operation / flip notes</label>
+      <input type="text" data-op-field="notes" value="${esc(op.notes || '')}" placeholder="Flip 180° around X, Op 2 Z offset, parallel height, or tool notes">
     </div>
   </div>`;
 }
 
-function sheetEditor(draft) {
+function sheetEditor(draft, toolLibrary, jobs) {
   if (!draft) return '';
   const ops = draft.operations?.length ? draft.operations : [blankOperation(1)];
   const editing = !!draft.id;
@@ -184,7 +221,7 @@ function sheetEditor(draft) {
         <button type="button" class="secondary" data-action="add-sheet-op">Add operation</button>
       </div>
       <div class="sheet-ops-editor-list">
-        ${ops.map((op, i) => operationEditorRow(op, i, ops.length)).join('')}
+        ${ops.map((op, i) => operationEditorRow(op, i, ops.length, toolLibrary, jobs)).join('')}
       </div>
       <div class="actions section-space">
         <button type="submit">${editing ? 'Save changes' : 'Create setup sheet'}</button>
@@ -210,12 +247,19 @@ function opActions(sheetId, op) {
   return `<button type="button" class="secondary" data-action="set-sheet-op-status" data-sheet-id="${sid}" data-op-id="${oid}" data-status="pending">Reopen</button>`;
 }
 
-function operationCard(sheetId, op, jobs, fmt) {
+function operationCard(sheetId, op, jobs, toolLibrary, fmt) {
   const meta = STATUS_META[op.status] || STATUS_META.pending;
-  const stock = Array.isArray(op.stock_size_mm) && op.stock_size_mm.some(v => v > 0)
+  const hasStock = Array.isArray(op.stock_size_mm) && op.stock_size_mm.every(v => Number(v) > 0);
+  const stock = hasStock
     ? `${fmt(op.stock_size_mm[0], 1)} × ${fmt(op.stock_size_mm[1], 1)} × ${fmt(op.stock_size_mm[2], 1)} mm`
     : 'Not specified';
-  const tools = op.required_tools?.length ? op.required_tools.map(t => `T${t}`).join(', ') : 'None listed';
+  const toolBadges = op.required_tools?.length
+    ? op.required_tools.map(n => {
+        const def = findLibraryTool(n, toolLibrary);
+        const tloTag = def?.last_measured_tlo_mm != null ? ' · TLO ✓' : '';
+        return `<span class="badge ${def ? '' : 'warn'}">${esc(toolShortLabel(n, toolLibrary))}${tloTag}</span>`;
+      }).join(' ')
+    : '<span class="fine">None listed</span>';
   const linkedJob = op.job_id ? (jobs || []).find(j => j.id === op.job_id) : null;
   const jobLabel = op.program_name || linkedJob?.name || op.job_id || '';
   const sid = esc(sheetId);
@@ -234,11 +278,17 @@ function operationCard(sheetId, op, jobs, fmt) {
     <dl class="setup-op-meta">
       <div><dt>Workholding</dt><dd>${esc(op.workholding || '—')}</dd></div>
       <div><dt>Stock XYZ</dt><dd class="mono">${esc(stock)}</dd></div>
-      <div><dt>Tools</dt><dd class="mono">${esc(tools)}</dd></div>
-      <div><dt>Linked job</dt><dd class="mono">${esc(jobLabel || 'Unlinked')}</dd></div>
+      <div><dt>Linked job</dt><dd class="mono">${esc(jobLabel || 'Unlinked')}${linkedJob ? ` · ${esc(linkedJob.state)}` : ''}</dd></div>
     </dl>
+    <div class="setup-op-tools-row">${toolBadges}</div>
     ${op.probe_notes ? `<p class="setup-op-note"><strong>Probe:</strong> ${esc(op.probe_notes)}</p>` : ''}
     ${op.notes ? `<p class="setup-op-note"><strong>Notes:</strong> ${esc(op.notes)}</p>` : ''}
+    <div class="actions setup-op-exec-bar">
+      ${hasStock ? `<button type="button" class="secondary" data-action="push-op-stock" data-stock-x="${esc(op.stock_size_mm[0])}" data-stock-y="${esc(op.stock_size_mm[1])}" data-stock-z="${esc(op.stock_size_mm[2])}">Push Stock to Setup</button>` : ''}
+      <a class="button secondary" href="#setup?tab=probe">Probe ${esc(op.wcs || 'G54')} →</a>
+      <a class="button secondary" href="#prepare?tab=sim">Simulate ${op.order > 1 ? 'Op 2 Flip' : 'Cut'} →</a>
+      ${linkedJob?.state === 'ready' ? `<button type="button" data-action="review-job" data-id="${esc(linkedJob.id)}">Review &amp; Run Job →</button>` : ''}
+    </div>
     <details class="setup-op-update">
       <summary>Link job or edit op notes</summary>
       <form class="setup-op-link-form" data-sheet-id="${sid}" data-op-id="${oid}" data-status="${esc(op.status || 'pending')}">
@@ -261,10 +311,18 @@ function operationCard(sheetId, op, jobs, fmt) {
   </div>`;
 }
 
-function sheetCard(sheet, jobs, fmt, date) {
+function sheetCard(sheet, state, fmt, date) {
   const ops = sheet.operations || [];
   const doneCount = ops.filter(o => o.status === 'completed').length;
   const id = esc(sheet.id);
+  const linkedFai = (state.faiReports || []).filter(r => r.setup_sheet_id === sheet.id || (sheet.part_number && r.part_number === sheet.part_number));
+  const linkedVision = (state.visionCheckpoints || []).filter(c => c.setup_sheet_id === sheet.id);
+  const linkedSummary = (linkedFai.length || linkedVision.length)
+    ? `<div class="setup-sheet-links fine">
+        ${linkedFai.length ? `<span class="badge ${linkedFai[0].passed ? '' : 'bad'}">FAI: ${linkedFai.length} report${linkedFai.length === 1 ? '' : 's'} (${linkedFai[0].passed ? 'Pass' : 'Fail'})</span>` : ''}
+        ${linkedVision.length ? `<span class="badge neutral">Vision checkpoints: ${linkedVision.length}</span>` : ''}
+      </div>`
+    : '';
   return `<section class="panel setup-sheet-card">
     <div class="panel-head">
       <div class="setup-sheet-heading">
@@ -281,8 +339,9 @@ function sheetCard(sheet, jobs, fmt, date) {
       </div>
     </div>
     ${sheet.notes ? `<p>${esc(sheet.notes)}</p>` : ''}
+    ${linkedSummary}
     <div class="setup-ops-list">
-      ${ops.length ? ops.map(op => operationCard(sheet.id, op, jobs, fmt)).join('') : '<p class="fine">No operations defined yet.</p>'}
+      ${ops.length ? ops.map(op => operationCard(sheet.id, op, state.jobs, state.toolLibrary, fmt)).join('') : '<p class="fine">No operations defined yet.</p>'}
     </div>
     <p class="fine section-space">Updated ${esc(date(sheet.updated_at))}</p>
   </section>`;
@@ -290,14 +349,14 @@ function sheetCard(sheet, jobs, fmt, date) {
 
 export function setupSheetsView(state, {fmt, date}) {
   const sheets = state.setupSheets || [];
-  const editor = sheetEditor(state.setupSheetDraft);
+  const editor = sheetEditor(state.setupSheetDraft, state.toolLibrary, state.jobs);
   const listHtml = sheets.length
-    ? sheets.map(s => sheetCard(s, state.jobs, fmt, date)).join('')
+    ? sheets.map(s => sheetCard(s, state, fmt, date)).join('')
     : `<section class="panel"><div class="empty"><strong>No setup sheets yet</strong>Create a multi-operation setup sheet to track workholding, WCS offsets, required cutters, and op completion across flips.</div></section>`;
 
   return `<div class="setup-sheets-console">
     <div class="setup-sheets-bar">
-      <p>Organize multi-operation parts, workholding, WCS offsets, and linked jobs.</p>
+      <p>Organize multi-operation parts, select cutters from your Tool Library, push stock to Setup, and launch linked jobs.</p>
       <button type="button" data-action="new-setup-sheet">New setup sheet</button>
     </div>
     ${editor}

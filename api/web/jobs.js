@@ -1,4 +1,4 @@
-import {toolName,toolProgress,xyz} from './machining.js';
+import {toolName,toolProgress,toolShortLabel,xyz} from './machining.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
@@ -14,6 +14,7 @@ const labels = {
 };
 
 export const jobName = job => job?.name || job?.file?.split('/').at(-1) || 'Program';
+export const isActiveJobState = state => running.includes(state);
 
 function fileSize(bytes) {
   if (!Number.isFinite(bytes)) return '';
@@ -31,41 +32,56 @@ function formatRuntime(seconds) {
   return `${hrs}h ${String(mins % 60).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
 }
 
-function jobActions(job) {
+export function resolveWaitingTool(job, setup, status) {
+  const cutterTool = setup?.cutter?.result?.tool;
+  if (cutterTool != null) return cutterTool;
+  const targetTool = status?.report?.tool?.[2];
+  if (Number.isFinite(targetTool) && targetTool >= 0) return targetTool;
+  const req = job?.required_tools;
+  if (Array.isArray(req) && req.length) return req[0];
+  return null;
+}
+
+function jobActions(job, waitingToolLabel) {
   const id=esc(job.id);
   const primary=job.state==='running'?`<button class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`:
     job.state==='paused'?`<button data-action="resume-job" data-id="${id}">Resume</button>`:
-    job.state==='tool_change_wait'?`<button data-action="finish-cutter">Confirm tool installed</button>`:'';
+    job.state==='tool_change_wait'?`<button data-action="finish-cutter">Confirm ${esc(waitingToolLabel || 'tool')} installed</button>`:'';
   const cancel=['running','paused','tool_change_wait'].includes(job.state)?
     `<button class="quiet" data-action="cancel-job" data-id="${id}">Cancel job</button>`:'';
   return `<div class="actions">${primary}<button class="danger" data-action="halt-machining">Halt</button>${cancel}</div>`;
 }
 
 export function updateJobProgress(status) {
-  const section=document.querySelector('[data-current-job]');
-  if(!section)return;
   const report=status?.report;
   const percent=report?.progress?.[1];
-  const jobState=section.dataset.currentJob;
-  const valid=status?.connected && !status.stale &&
-    ['running','paused','tool_change_wait'].includes(jobState) &&
-    ['Run','Pause','Hold','Wait','Tool'].includes(report?.state) && Number.isFinite(percent) && percent>=0 && percent<=100;
-  const progress=section.querySelector('.job-progress');
-  progress.hidden=!valid;
-  if(!valid)return;
-  progress.querySelector('progress').value=percent;
-  progress.querySelector('span').textContent=Math.round(percent)+'%';
+  for (const section of document.querySelectorAll('[data-current-job]')) {
+    const jobState=section.dataset.currentJob;
+    const valid=status?.connected && !status.stale &&
+      ['running','paused','tool_change_wait'].includes(jobState) &&
+      ['Run','Pause','Hold','Wait','Tool'].includes(report?.state) && Number.isFinite(percent) && percent>=0 && percent<=100;
+    const progress=section.querySelector('.job-progress');
+    if (!progress) continue;
+    progress.hidden=!valid;
+    if (!valid) continue;
+    const bar = progress.querySelector('progress');
+    const txt = progress.querySelector('span');
+    if (bar) bar.value=percent;
+    if (txt) txt.textContent=Math.round(percent)+'%';
+  }
 }
 
-function activeJobCard(job) {
+export function activeJobCard(job, setup = null, status = null, toolLibrary = null) {
+  const waitingTool = job.state === 'tool_change_wait' ? resolveWaitingTool(job, setup, status) : null;
+  const waitingLabel = waitingTool != null ? toolName(waitingTool, toolLibrary) : 'the requested tool';
   const toolWaitNote = job.state === 'tool_change_wait'
-    ? '<p class="job-tool-wait" role="status">Install the requested tool in the spindle, then confirm to probe TLO and continue the program.</p>'
+    ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then confirm below or press the button on the mill to probe TLO and continue.</p>`
     : '';
   return `<section class="panel job-active" data-current-job="${esc(job.state)}">
     <header class="job-panel-heading"><div><h2>Current job</h2><p>${esc(jobName(job))}</p></div><span class="job-state">${esc(labels[job.state])}</span></header>
     ${toolWaitNote}
     <div class="job-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
-    ${jobActions(job)}
+    ${jobActions(job, waitingTool != null ? `T${waitingTool}` : '')}
   </section>`;
 }
 
@@ -76,31 +92,51 @@ function currentOrigin(setup) {
     measurement?.state==='completed' && origin.result.measurement_id===measurement.id ? origin : null;
 }
 
-function setupPanel(setup, status, prepared, busy, origin, fmt) {
+function probedOriginInfo(setup) {
+  const wcs = setup?.active_wcs || 'G54';
+  const probed = setup?.probed_origins?.[wcs];
+  const vec = probed?.origin_machine_mm || probed?.offset_mm;
+  if (probed && probed.current_session !== false && Array.isArray(vec) && vec.length >= 3) {
+    const routine = Array.isArray(probed.routines) && probed.routines.length
+      ? probed.routines.join(' + ')
+      : (probed.routine || '3D probe');
+    return { wcs, offset: vec, routine, at: probed.updated_at || probed.at };
+  }
+  return null;
+}
+
+export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null) {
   const measurement=setup?.measurement;
-  const saved=!!origin;
-  const setNow=!saved && setup?.can_apply_origin && measurement?.result?.plan.revision===setup?.workspace_revision;
+  const probed = !origin ? probedOriginInfo(setup) : null;
+  const saved=!!origin || !!probed;
+  const setNow=!origin && setup?.can_apply_origin && measurement?.result?.plan.revision===setup?.workspace_revision;
   const tool=status?.report?.tool?.[0];
   const needs=prepared?.required_tools?.length===1 ? prepared.required_tools[0] : null;
   const cutterReady=tool>=1 && tool<=99 && Number.isFinite(status?.report?.tool?.[1]);
   const shouldPrepare=needs>=1 && needs<=99 && needs!==tool;
   const toolAction=shouldPrepare?`Prepare T${needs}`:'Change tool';
   const toolAttr=shouldPrepare?`data-tool-number="${needs}"`:'';
-  const toolState=toolProgress(setup?.cutter);
+  const toolState=toolProgress(setup?.cutter, true, toolLibrary);
   const measuring=['running','tool_change_wait'].includes(setup?.cutter?.state);
   const cutterActions=toolState||`<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Calibrate cutter</button>`:''}</div>`;
-  const frame=saved?`<strong>${esc(xyz(origin.result.g54))}</strong>`:'<span class="job-unset">Not set for this setup</span>';
+  const frame=origin
+    ? `<strong>${esc(xyz(origin.result.g54))}</strong><span class="job-subline">Source: SMW ModVise stock probe (G54)</span>`
+    : probed
+      ? `<strong>${esc(xyz(probed.offset))}</strong><span class="job-subline">Source: 3D Probe (${esc(probed.wcs)} · ${esc(probed.routine)})</span>`
+      : '<span class="job-unset">Not set for this setup</span>';
   const reading=measurement?.result;
   const spans=[Number.isFinite(reading?.x_span_mm)?'X '+fmt(reading.x_span_mm)+(reading.right_x_from_fixed_jaw_mm!=null?' (jaw)':''):'',
     Number.isFinite(reading?.y_span_mm)?'Y '+fmt(reading.y_span_mm):''].filter(Boolean);
-  const stock=saved&&spans.length?`<span class="job-subline">Stock ${spans.join(' · ')} mm</span>`:'';
-  return `<section class="panel job-setup"><h2>Setup</h2>
-    <div class="job-setup-row"><div><h3>G54 work origin</h3>${frame}${stock}</div>
-      <a class="button ${saved?'secondary':''}" href="#workspace">${saved?'Workspace':setNow?'Set G54':'Locate stock'}</a>
+  const stock=origin&&spans.length?`<span class="job-subline">Stock ${spans.join(' · ')} mm</span>`:'';
+  const skewBadge = setup?.stock_angle?.angle_degrees != null
+    ? `<span class="job-subline">Skew: ${Number(setup.stock_angle.angle_degrees).toFixed(3)}°</span>` : '';
+  return `<section class="panel job-setup"><h2>Setup readiness</h2>
+    <div class="job-setup-row"><div><h3>Work origin (${esc(probed?.wcs || 'G54')})</h3>${frame}${stock}${skewBadge}</div>
+      <a class="button ${saved?'secondary':''}" href="#setup">${saved?'Setup & stock':setNow?'Set G54':'Locate stock'}</a>
     </div>
     <div class="job-setup-row job-setup-tool">
-      <div><h3>Active tool</h3><strong>${esc(toolName(tool))}</strong>${Number.isFinite(status?.report?.tool?.[1])?`<span class="job-subline">TLO ${fmt(status.report.tool[1])} mm</span>`:''}
-      ${!measuring && shouldPrepare?`<span class="job-subline">${esc(jobName(prepared))} uses T${needs}</span>`:''}</div>
+      <div><h3>Active tool</h3><strong>${esc(toolName(tool, toolLibrary))}</strong>${Number.isFinite(status?.report?.tool?.[1])?`<span class="job-subline">TLO ${fmt(status.report.tool[1])} mm</span>`:''}
+      ${!measuring && shouldPrepare?`<span class="job-subline">${esc(jobName(prepared))} uses ${esc(toolShortLabel(needs, toolLibrary))}</span>`:''}</div>
       ${cutterActions}
     </div>
     ${setup?.cutter?.error?`<p class="job-error" role="alert">${esc(setup.cutter.error)}</p>`:''}
@@ -119,15 +155,17 @@ function uploadForm(file, unavailable, favorite) {
   </form>`;
 }
 
-function programRow(job, highlight, unavailable) {
+function programRow(job, highlight, unavailable, toolLibrary) {
   const id=esc(job.id);
   const filename=esc(jobName(job));
-  const metadata=[...(job.required_tools??[]).map(n=>'T'+n),fileSize(job.result?.bytes)].filter(Boolean);
+  const toolBadges=(job.required_tools??[]).map(n=>toolShortLabel(n, toolLibrary));
+  const metadata=[...toolBadges, fileSize(job.result?.bytes)].filter(Boolean);
   const review=job.state==='ready'? `<button class="${highlight?'':'secondary'}" data-action="review-job" data-id="${id}" ${unavailable?'disabled':''}>Review start</button>`:
     `<span class="job-state">${esc(labels[job.state]??job.state)}</span>`;
+  const prepare=job.file&&job.state==='ready'? `<button class="quiet" data-action="open-job-in-prepare" data-id="${id}" data-path="${esc(job.file)}" data-name="${filename}">Prepare &amp; sim</button>`:'';
   const restart=job.file&&job.state==='ready'? `<button class="secondary" data-action="open-restart-job" data-id="${id}">Restart from line…</button>`:'';
   const download=job.file&&job.state==='ready'? `<button class="quiet job-download" data-action="download-file" data-path="${esc(job.file)}" data-name="${filename}" ${unavailable?'disabled':''} aria-label="Download ${filename}">Download</button>`:'';
-  return `<tr><td><strong>${filename}</strong>${metadata.length?`<span class="job-subline">${esc(metadata.join(' · '))}</span>`:''}</td><td><div class="job-row-actions">${review}${restart}${download}</div></td></tr>`;
+  return `<tr><td><strong>${filename}</strong>${metadata.length?`<span class="job-subline">${esc(metadata.join(' · '))}</span>`:''}</td><td><div class="job-row-actions">${review}${prepare}${restart}${download}</div></td></tr>`;
 }
 
 export function jobHistory(jobs, date) {
@@ -160,7 +198,7 @@ export function restartPlanSummary(plan, fmt) {
   return `<dl class="job-review-summary">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${warnings}${leadIn}`;
 }
 
-export function machiningJobs(jobs, setup, status, file, fmt, date) {
+export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null) {
   const recent=jobs.toReversed();
   const active=recent.find(job=>running.includes(job.state));
   const transferring=recent.some(job=>transfers.includes(job.state));
@@ -169,17 +207,18 @@ export function machiningJobs(jobs, setup, status, file, fmt, date) {
   const newest=programs.find(job=>job.state==='ready');
   const tool=status?.report?.tool?.[0];
   const origin=currentOrigin(setup);
-  const g54Ready=!!origin;
-  const reviewReady=g54Ready && tool>=1 && tool<=99 && (!newest?.required_tools?.length || newest.required_tools.length===1 && newest.required_tools[0]===tool);
+  const probed=!origin ? probedOriginInfo(setup) : null;
+  const originReady=!!origin || !!probed;
+  const reviewReady=originReady && tool>=1 && tool<=99 && (!newest?.required_tools?.length || newest.required_tools.length===1 && newest.required_tools[0]===tool);
   const unavailable=!status?.connected || status.stale || status.report?.state!=='Idle' ||
     active || transferring || ['running','tool_change_wait'].includes(setup?.cutter?.state);
   return `<div class="jobs-console">
-    ${active?activeJobCard(active):''}
-    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs</h2><button type="button" class="quiet" data-action="open-restart-program">Restart G-code from line…</button></div>
-      ${active?'':uploadForm(file,unavailable,newest||!g54Ready)}
-      ${programs.length?`<table aria-label="Programs"><tbody>${programs.map(job=>programRow(job,job===newest&&reviewReady&&!file,unavailable)).join('')}</tbody></table>`:''}
+    ${active?activeJobCard(active, setup, status, toolLibrary):''}
+    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs &amp; queue</h2><div class="actions"><a class="button quiet" href="#prepare">Open Prepare &amp; simulate</a><button type="button" class="quiet" data-action="open-restart-program">Restart from line…</button></div></div>
+      ${active?'':uploadForm(file,unavailable,newest||!originReady)}
+      ${programs.length?`<table aria-label="Programs"><tbody>${programs.map(job=>programRow(job,job===newest&&reviewReady&&!file,unavailable,toolLibrary)).join('')}</tbody></table>`:'<p class="fine">Upload a G-code file here or queue an inspected/optimized program from Prepare &amp; simulate.</p>'}
     </section>`:''}
-    ${setupPanel(setup,status,newest,unavailable,origin,fmt)}
+    ${setupPanel(setup,status,newest,unavailable,origin,fmt,toolLibrary)}
     ${jobHistory(history,date)}
   </div>`;
 }
@@ -200,13 +239,19 @@ export function clearanceIssuesList(issues) {
   return `<div class="job-review-issues"><h3>Clearance issues (${issues.length})</h3><ul class="bullet-list">${items}</ul>${more}</div>`;
 }
 
-export function jobReviewSummary(review, fmt) {
-  const rows=[['G54',xyz(review.g54)],['Cutter',`T${review.tool} · TLO ${fmt(review.tlo_mm)} mm`],['Program moves',review.program.motion_blocks]];
+export function jobReviewSummary(review, fmt, toolLibrary = null) {
+  const wcsLabel = review.wcs || 'G54';
+  const sourceLabel = review.origin_source === 'probe_routine' ? ' (3D probed)' : review.origin_source === 'smw_stock' ? ' (SMW ModVise)' : '';
+  const rows=[
+    [wcsLabel + sourceLabel, xyz(review.g54)],
+    ['Cutter', `${toolName(review.tool, toolLibrary)} · TLO ${fmt(review.tlo_mm)} mm`],
+    ['Program moves', review.program.motion_blocks],
+  ];
   const runtime=formatRuntime(review.estimated_seconds);
   if(runtime)rows.push(['Estimated runtime',runtime]);
-  if(review.multi_tool && Array.isArray(review.tools) && review.tools.length>1)rows.push(['Tool sequence',review.tools.map(t=>'T'+t).join(' → ')]);
+  if(review.multi_tool && Array.isArray(review.tools) && review.tools.length>1)rows.push(['Tool sequence',review.tools.map(t=>toolShortLabel(t, toolLibrary)).join(' → ')]);
   if(review.tool_library_used)rows.push(['Envelopes','Tool library envelopes active']);
   const skipped=review.unchecked_moves?`<p>${review.unchecked_moves} moves are outside the straight tool-tip fixture check. Review those paths in CAM.</p>`:'';
   const issues=clearanceIssuesList(review.clearance_issues);
-  return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${issues}${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
+  return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${issues}${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
 }

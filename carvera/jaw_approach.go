@@ -13,8 +13,8 @@ import (
 	"cncdeck/workspace"
 )
 
-var jawApproachMoveSyntax = regexp.MustCompile(`^G53 G1 (X-?[0-9]{1,3}\.[0-9]{3} Y-?[0-9]{1,3}\.[0-9]{3} F300|Z-?[0-9]{1,3}\.[0-9]{3} F120)$`)
-var jawApproachProbeSyntax = regexp.MustCompile(`^G38\.(2 Z-[0-9]{1,2}\.[0-9]{3} F90|3 Z-[0-9]{1,2}\.[0-9]{3} F90|2 [XY]-?6\.000 F30)$`)
+var jawApproachMoveSyntax = regexp.MustCompile(`^G53 G1 (X-?[0-9]{1,3}\.[0-9]{3} Y-?[0-9]{1,3}\.[0-9]{3} F(?:300|600|900)|Z-?[0-9]{1,3}\.[0-9]{3} F(?:120|600))$`)
+var jawApproachProbeSyntax = regexp.MustCompile(`^G38\.(2 Z-[0-9]{1,2}\.[0-9]{3} F(?:90|180|240)|3 Z-[0-9]{1,2}\.[0-9]{3} F(?:90|180|240)|2 [XY]-?6\.000 F30)$`)
 
 type JawPosition struct {
 	Start      workspace.Vec3 `json:"start_machine_mm"`
@@ -95,8 +95,12 @@ func (c *Controller) jawPosition(s workspace.Setup, v workspace.Vise, profile Ma
 	if err != nil {
 		return position, plate, err
 	}
+	transitZ := clearance
+	if start[2] > clearance && start[2] <= 0 {
+		transitZ = start[2]
+	}
 	position.Overhead = plate.Apply(v.Jaws.Fixed.Pose.Apply(workspace.Vec3{0, workspace.SmoothInsert().FixedOffset[1], 0}))
-	position.Overhead[2] = clearance
+	position.Overhead[2] = transitZ
 	position.AtOverhead = true
 	for axis, want := range position.Overhead {
 		if math.Abs(start[axis]-want) > jawPositionTolerance {
@@ -112,8 +116,8 @@ func (c *Controller) planJawApproach(s workspace.Setup, v workspace.Vise, profil
 		return nil, err
 	}
 	a := &JawApproach{JawPosition: position, Gap: gap}
-	if math.Abs(start[2]-a.Overhead[2]) > jawPositionTolerance {
-		p.Problems = append(p.Problems, "Start at the machine's configured clearance Z before approaching the jaw.")
+	if start[2] < a.Overhead[2]-jawPositionTolerance || start[2] > 0 {
+		p.Problems = append(p.Problems, fmt.Sprintf("Raise Z to at least the machine's configured clearance Z (%.1f mm) before approaching the jaw.", a.Overhead[2]))
 	}
 	insert := workspace.SmoothInsert()
 	radius := s.Probe.TipDiameter / 2
@@ -195,9 +199,9 @@ func (c *Controller) planJawApproach(s workspace.Setup, v workspace.Vise, profil
 }
 
 func (c *Controller) approachMove(t *transaction, p JawSweep, to workspace.Vec3, xy bool) error {
-	cmd := fmt.Sprintf("G53 G1 Z%.3f F120", to[2])
+	cmd := fmt.Sprintf("G53 G1 Z%.3f F600", to[2])
 	if xy {
-		cmd = fmt.Sprintf("G53 G1 X%.3f Y%.3f F300", to[0], to[1])
+		cmd = fmt.Sprintf("G53 G1 X%.3f Y%.3f F600", to[0], to[1])
 	}
 	if err := c.ack(t, jawApproachMove, cmd); err != nil {
 		return err
@@ -220,7 +224,7 @@ func (c *Controller) approachProbe(t *transaction, p JawSweep, start workspace.V
 	}
 	feed := 30
 	if axis == 2 {
-		feed = 90
+		feed = 180
 	}
 	cmd := fmt.Sprintf("%s %c%.3f F%d", command, "XYZ"[axis], travel, feed)
 	if err := c.dispatch(t.ctx, t, jawApproachProbe, cmd); err != nil {
@@ -256,14 +260,19 @@ func (c *Controller) findJaw(t *transaction, r *JawReading) error {
 		return err
 	}
 	r.TopContact = &top
-	if err = c.approachMove(t, p, a.Start, false); err != nil {
+	// Retract only 5 mm above the measured top face before stepping outside the
+	// jaw, avoiding a full slow round-trip back up to machine top Z.
+	clearTopZ := math.Min(a.Start[2], top[2]+5.0)
+	retractTop := workspace.Vec3{a.Start[0], a.Start[1], clearTopZ}
+	if err = c.approachMove(t, p, retractTop, false); err != nil {
 		return err
 	}
-	if err = c.approachMove(t, p, a.Outside, true); err != nil {
+	outside := workspace.Vec3{a.Outside[0], a.Outside[1], clearTopZ}
+	if err = c.approachMove(t, p, outside, true); err != nil {
 		return err
 	}
-	drop := a.Outside[2] - top[2] + a.SideDrop
-	first, err := c.approachProbe(t, p, a.Outside, 2, -drop, false, drop, drop)
+	drop := clearTopZ - top[2] + a.SideDrop
+	first, err := c.approachProbe(t, p, outside, 2, -drop, false, drop, drop)
 	if err != nil {
 		return err
 	}

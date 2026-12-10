@@ -9,6 +9,7 @@
 
 /* Setup journeys: one step at a time, with less-used controls folded away. */
 .ws-layout{grid-template-columns:minmax(0,1fr) 350px;align-items:start}
+@media(min-width:951px){.ws-layout>div:first-child{position:sticky;top:20px;align-self:start}}
 .ws-canvas{height:clamp(540px,70vh,760px)}
 .ws-inspector{position:sticky;top:20px;padding:22px}
 .ws-summary{margin-bottom:12px}.ws-summary>small{font-size:12px}
@@ -510,7 +511,7 @@
 }
 .ws-sim-tabs{
   display:grid;
-  grid-template-columns:repeat(3,minmax(0,1fr));
+  grid-template-columns:repeat(4,minmax(0,1fr));
   gap:4px;
   padding:3px;
   margin:0 0 14px;
@@ -520,8 +521,9 @@
 }
 .ws-sim-tabs button{
   min-height:32px;
-  padding:5px 8px;
-  font-size:12px;
+  padding:5px 4px;
+  font-size:11px;
+  white-space:nowrap;
   border:1px solid transparent!important;
   border-radius:6px;
 }
@@ -616,4 +618,259 @@
 }
 @media(max-width:950px){
   .ws-layout-simulate{grid-template-columns:minmax(0,1fr)}
+}
+
+/* Setup & Stock — Locate & 3D Probe Inspector & Interactive Heatmap */
+.sp-root {
+  display: grid;
+  gap: 14px;
+}
+.sp-live-strip {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 12px;
+  background: #101613;
+  display: grid;
+  gap: 10px;
+}
+.sp-dro-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.sp-dro-cell {
+  border: 1px solid #24342b;
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: #0b110e;
+  display: grid;
+  gap: 2px;
+}
+.sp-dro-cell span {
+  font: 10px var(--mono);
+  color: var(--muted);
+}
+.sp-dro-cell strong {
+  font-size: 14px;
+  color: #edf6f0;
+}
+.sp-dro-cell small {
+  font-size: 10px;
+  color: var(--muted);
+}
+.sp-tool-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sp-tool-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.sp-jog-drawer {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  display: grid;
+  gap: 10px;
+}
+.sp-jog-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+.sp-jog-steps button {
+  min-height: 32px;
+  padding: 4px 6px;
+  font: 600 11px var(--mono);
+}
+.sp-jog-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(72px, 1fr);
+  gap: 8px;
+}
+.sp-xy-pad {
+  display: grid;
+  grid-template-areas: '. yp .' 'xm . xp' '. ym .';
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.sp-yp { grid-area: yp; }
+.sp-xm { grid-area: xm; }
+.sp-xp { grid-area: xp; }
+.sp-ym { grid-area: ym; }
+.sp-z-pad {
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  gap: 4px;
+}
+.sp-xy-pad button, .sp-z-pad button {
+  min-height: 36px;
+  padding: 4px;
+  font: 650 11px var(--mono);
+}
+.sp-card {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 13px;
+  background: #121916;
+  display: grid;
+  gap: 10px;
+}
+.sp-card .panel-head {
+  margin-bottom: 0;
+}
+.sp-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.sp-diagram-slot {
+  display: flex;
+  justify-content: center;
+  padding: 8px;
+  border: 1px solid #223028;
+  border-radius: 7px;
+  background: #0b100d;
+}
+.sp-diagram-slot svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+.sp-check-row {
+  margin: 8px 0;
+}
+.sp-adv-details {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.sp-map-toolbar {
+  display: grid;
+  gap: 8px;
+}
+.sp-relief-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sp-relief-pills button {
+  min-height: 30px;
+  padding: 4px 9px;
+  font: 650 11px var(--mono);
+}
+.metro-heatmap-wrap {
+  display: grid;
+  gap: 8px;
+}
+.metro-heatmap-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 6px;
+  background: #0a0e0c;
+  border: 1px solid #24332a;
+}
+.metro-heatmap-svg .hm-cell {
+  cursor: crosshair;
+  transition: opacity .1s ease;
+}
+.metro-heatmap-svg .hm-cell:hover,
+.metro-heatmap-svg .hm-cell.is-selected {
+  stroke: #ffffff;
+  stroke-width: 1.8;
+}
+.metro-heatmap-readout {
+  font-size: 11px;
+  color: #cfe0d6;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #25362c;
+  background: #0b110e;
+}
+.metro-heatmap-coverage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Prepare & Simulate — Active Program Bar & Transform Chain */
+.ws-prog-bar {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 11px 12px;
+  background: #101613;
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.ws-prog-bar-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+.ws-prog-file-btn {
+  min-height: 36px;
+  padding: 6px 11px;
+  font-size: 12px;
+  margin: 0;
+  white-space: nowrap;
+}
+.ws-prog-bar-row select {
+  min-height: 36px;
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.ws-prog-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+.ws-prog-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ws-prog-tools .badge {
+  font-size: 10px;
+  padding: 4px 8px;
+  text-decoration: none;
+}
+.ws-prog-handoff {
+  margin-top: 2px;
+}
+.ws-prog-handoff button {
+  min-height: 34px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.ws-inline-cad-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0 4px;
+}
+.ws-inline-cad-btn {
+  min-height: 32px;
+  padding: 4px 10px;
+  font-size: 11px;
+  margin: 0;
+}
+.ws-xfm-step {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #101613;
+  margin-bottom: 10px;
+  display: grid;
+  gap: 8px;
 }

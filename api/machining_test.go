@@ -332,3 +332,97 @@ func TestContinuousJogHTTP(t *testing.T) {
 		t.Fatalf("expected clean stop with >=1 segments, got %+v", stopped)
 	}
 }
+
+func TestMachiningSetupProbedOriginsAndStockAngleHTTP(t *testing.T) {
+	tool3D := 999990
+	zero := 0.0
+	surfZ := -30.0
+	start := [3]float64{-110.0, -96.0, -22.0}
+	c, err := carvera.Open(context.Background(), carvera.Config{
+		Database:     t.TempDir() + "/state.db",
+		PollInterval: time.Hour,
+		SimulatorFaults: simulator.Faults{
+			ToolNumber:  &tool3D,
+			ToolOffset:  &zero,
+			JawStart:    &start,
+			ProbeDelay:  5 * time.Millisecond,
+			MotionDelay: 5 * time.Millisecond,
+			ProbeTargets: &simulator.ProbeTargets{
+				BallRadius: 1.0,
+				SurfaceZ:   &surfZ,
+				Box: &simulator.ProbeBox{
+					Min: [2]float64{-115.0, -90.0},
+					Max: [2]float64{-65.0, -60.0},
+					Top: -30.0,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+	if _, err := c.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	h := Server{Machine: c}.Handler()
+
+	// Initial GET /machining/setup has empty probed_origins map and null stock_angle.
+	w := doJSON(t, h, http.MethodGet, "/machining/setup", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /machining/setup: %d %s", w.Code, w.Body.String())
+	}
+	var setupResp struct {
+		ActiveWCS     string                             `json:"active_wcs"`
+		ProbedOrigins map[string]carvera.ProbedWCSOrigin `json:"probed_origins"`
+		StockAngle    *carvera.StockAngleResult          `json:"stock_angle"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &setupResp); err != nil {
+		t.Fatal(err)
+	}
+	if setupResp.ProbedOrigins == nil || len(setupResp.ProbedOrigins) != 0 || setupResp.StockAngle != nil {
+		t.Fatalf("expected empty probed_origins and nil stock_angle initially, got %+v", setupResp)
+	}
+
+	// Run a general z_surface probe into G55 via HTTP.
+	w = doJSON(t, h, http.MethodPost, "/machining/probe-routines/review", carvera.GeneralProbeSpec{
+		Routine:          "z_surface",
+		WCS:              "G55",
+		SetOrigin:        true,
+		SearchDistanceMM: 20.0,
+		ClearanceMM:      5.0,
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /machining/probe-routines/review: %d %s", w.Code, w.Body.String())
+	}
+	var rev carvera.GeneralProbeReview
+	_ = json.Unmarshal(w.Body.Bytes(), &rev)
+	w = doJSON(t, h, http.MethodPost, "/machining/probe-routines/run", map[string]any{
+		"review_id": rev.ID,
+		"confirmed": true,
+	})
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("POST /machining/probe-routines/run: %d %s", w.Code, w.Body.String())
+	}
+
+	// GET /machining/setup now reflects active_wcs=G55 and probed_origins["G55"].
+	w = doJSON(t, h, http.MethodGet, "/machining/setup", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /machining/setup after probe: %d %s", w.Code, w.Body.String())
+	}
+	setupResp = struct {
+		ActiveWCS     string                             `json:"active_wcs"`
+		ProbedOrigins map[string]carvera.ProbedWCSOrigin `json:"probed_origins"`
+		StockAngle    *carvera.StockAngleResult          `json:"stock_angle"`
+	}{}
+	if err := json.Unmarshal(w.Body.Bytes(), &setupResp); err != nil {
+		t.Fatal(err)
+	}
+	if setupResp.ActiveWCS != "G55" {
+		t.Fatalf("expected active_wcs=G55, got %q", setupResp.ActiveWCS)
+	}
+	g55, ok := setupResp.ProbedOrigins["G55"]
+	if !ok || !g55.CurrentSession || !g55.ProbedAxes[2] {
+		t.Fatalf("expected current_session G55 probed origin with Z probed, got %+v", g55)
+	}
+}

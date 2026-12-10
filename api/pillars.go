@@ -120,7 +120,7 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
-		setup, err := s.Machine.Workspace()
+		setup, err := s.Machine.WorkspaceForSimulation()
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -188,6 +188,10 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			return
 		}
 		v, err := s.Machine.CalibrateProbe(r.Context(), q.Spec, q.Confirmed)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /metrology/stock-angle", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.LatestStockAngle()
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST /metrology/stock-angle", func(w http.ResponseWriter, r *http.Request) {
@@ -292,18 +296,26 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 				return
 			}
 		}
-		setup, err := s.Machine.Workspace()
+		setup, err := s.Machine.WorkspaceForSimulation()
 		if err != nil {
 			respond(w, nil, err)
 			return
 		}
 		zero := 0.0
 		report, err := gcode.Inspect([]byte(q.Program), gcode.Setup{
-			IncludeMoves:   true,
-			AllowMultiTool: true,
-			TLO:            &zero,
-			G92:            []float64{0, 0, 0},
-			WorkOffsets:    map[string][]float64{"G54": {0, 0, 0}},
+			CoordinateSystem: "G54",
+			IncludeMoves:     true,
+			AllowMultiTool:   true,
+			TLO:              &zero,
+			G92:              []float64{0, 0, 0},
+			WorkOffsets: map[string][]float64{
+				"G54": {0, 0, 0},
+				"G55": {0, 0, 0},
+				"G56": {0, 0, 0},
+				"G57": {0, 0, 0},
+				"G58": {0, 0, 0},
+				"G59": {0, 0, 0},
+			},
 		})
 		if err != nil {
 			respond(w, nil, err)

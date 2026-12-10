@@ -319,7 +319,7 @@ func TestAutomaticJawStopsOnAcquisitionFault(t *testing.T) {
 			if err != nil || r.State != "completed" || r.Kind != "jaw-position" {
 				t.Fatal(err, r)
 			}
-			if got := jawMotion(c.sim.Commands()); !slices.Equal(got, []string{"G53 G1 X-169.765 Y-64.894 F300"}) {
+			if got := jawMotion(c.sim.Commands()); !slices.Equal(got, []string{"G53 G1 X-169.765 Y-64.894 F600"}) {
 				t.Fatal(got)
 			}
 			if _, err := c.RunJawSweep(ctx, p.ID, true); err == nil {

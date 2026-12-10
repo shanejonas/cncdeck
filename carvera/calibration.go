@@ -3,6 +3,7 @@ package carvera
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -15,6 +16,7 @@ import (
 const (
 	probeCalibrationSettingKey = "probe_calibration"
 	probeCalibrationRecordKind = "probe-calibration"
+	stockAngleSettingKey       = "stock_angle"
 	stockAngleRecordKind       = "stock-angle"
 )
 
@@ -58,6 +60,7 @@ type StockAngleSpec struct {
 	SearchMM      float64 `json:"search_mm,omitempty"`
 	FeedMMMin     float64 `json:"feed_mm_min,omitempty"`
 	ApplyRotation bool    `json:"apply_rotation"`
+	AutoStage     bool    `json:"auto_stage,omitempty"`
 }
 
 // StockAngleResult records the two edge contacts, the computed CCW rotation
@@ -626,6 +629,24 @@ func (c *Controller) ProbeStockAngle(ctx context.Context, spec StockAngleSpec, c
 	}
 
 	start1 := snap.start
+	var transitZ, retractZ float64
+	var travelCheck []ProbeWaypoint
+	if spec.AutoStage {
+		radius := 1.0
+		if cal, calErr := c.GetProbeCalibration(); calErr == nil && cal.CalibratedBallDiameterMM > 0 {
+			radius = cal.CalibratedBallDiameterMM / 2
+		}
+		var stageErr error
+		start1, transitZ, retractZ, stageErr = c.planStockAngleAutoStage(spec, edgeCfg, snap.start, snap.tlo, radius, snap.profile)
+		if stageErr != nil {
+			return StockAngleResult{}, stageErr
+		}
+		travelCheck = append(travelCheck,
+			ProbeWaypoint{Label: "retract clearance Z", Position: workspace.Vec3{snap.start[0], snap.start[1], transitZ}},
+			ProbeWaypoint{Label: "transit XY to stock edge", Position: workspace.Vec3{start1[0], start1[1], transitZ}},
+			ProbeWaypoint{Label: "protected descent to edge", Position: start1},
+		)
+	}
 	probe1End := start1
 	probe1End[edgeCfg.searchAxis] += edgeCfg.searchDir * spec.SearchMM
 	start2 := start1
@@ -633,12 +654,16 @@ func (c *Controller) ProbeStockAngle(ctx context.Context, spec StockAngleSpec, c
 	probe2End := start2
 	probe2End[edgeCfg.searchAxis] += edgeCfg.searchDir * spec.SearchMM
 
-	if err := checkTravelPoints(snap.profile, []ProbeWaypoint{
-		{Label: "point 1 start", Position: start1},
-		{Label: "point 1 search end", Position: probe1End},
-		{Label: "point 2 start", Position: start2},
-		{Label: "point 2 search end", Position: probe2End},
-	}); err != nil {
+	travelCheck = append(travelCheck,
+		ProbeWaypoint{Label: "point 1 start", Position: start1},
+		ProbeWaypoint{Label: "point 1 search end", Position: probe1End},
+		ProbeWaypoint{Label: "point 2 start", Position: start2},
+		ProbeWaypoint{Label: "point 2 search end", Position: probe2End},
+	)
+	if spec.AutoStage {
+		travelCheck = append(travelCheck, ProbeWaypoint{Label: "retract above stock", Position: workspace.Vec3{start2[0], start2[1], retractZ}})
+	}
+	if err := checkTravelPoints(snap.profile, travelCheck); err != nil {
 		return StockAngleResult{}, err
 	}
 
@@ -667,8 +692,13 @@ func (c *Controller) ProbeStockAngle(ctx context.Context, spec StockAngleSpec, c
 		if t.generation != snap.generation || t.haltEpoch != snap.epoch {
 			return ErrDisconnected
 		}
-		if err := c.probeStateAt(t, snap.activeTool, snap.tlo, start1, false); err != nil {
+		if err := c.probeStateAt(t, snap.activeTool, snap.tlo, snap.start, false); err != nil {
 			return err
+		}
+		if spec.AutoStage {
+			if err := c.execAutoStageTransit(t, snap.activeTool, snap.tlo, snap.start, start1, transitZ); err != nil {
+				return err
+			}
 		}
 
 		hit1, err := c.probeSeek(t, snap.activeTool, snap.tlo, spec.FeedMMMin, start1, edgeCfg.searchAxis, edgeCfg.searchDir*spec.SearchMM, true)
@@ -687,6 +717,11 @@ func (c *Controller) ProbeStockAngle(ctx context.Context, spec StockAngleSpec, c
 		}
 		if err := c.probeMove(t, snap.activeTool, snap.tlo, start2, searchMoveMode); err != nil {
 			return err
+		}
+		if spec.AutoStage {
+			if err := c.probeMove(t, snap.activeTool, snap.tlo, workspace.Vec3{start2[0], start2[1], retractZ}, "z-fast"); err != nil {
+				return err
+			}
 		}
 
 		res.Point1 = hit1
@@ -730,6 +765,58 @@ func (c *Controller) ProbeStockAngle(ctx context.Context, spec StockAngleSpec, c
 	if err != nil {
 		return res, err
 	}
+	c.mu.Lock()
+	if setErr := c.store.setSetting(stockAngleSettingKey, res); setErr != nil {
+		c.fatal = setErr
+		c.mu.Unlock()
+		c.Events.Publish("storage_error", setErr.Error())
+		return res, setErr
+	}
+	c.mu.Unlock()
+	if res.Applied {
+		c.setActiveWCS(spec.WCS)
+	}
 	c.Events.Publish("stock_angle", res)
 	return res, nil
+}
+
+// LatestStockAngle returns the most recently saved stock skew measurement, or
+// nil with a nil error when no stock skew measurement has been recorded yet.
+func (c *Controller) LatestStockAngle() (*StockAngleResult, error) {
+	c.mu.Lock()
+	var res StockAngleResult
+	err := c.store.setting(stockAngleSettingKey, &res)
+	if err == nil {
+		c.mu.Unlock()
+		return &res, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		c.mu.Unlock()
+		return nil, err
+	}
+	rows, err := c.store.list(stockAngleRecordKind)
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	var latest *Record
+	var latestRes StockAngleResult
+	for _, row := range rows {
+		if row.State != "completed" {
+			continue
+		}
+		var parsed StockAngleResult
+		if json.Unmarshal(row.Result, &parsed) != nil {
+			continue
+		}
+		if latest == nil || row.UpdatedAt.After(latest.UpdatedAt) {
+			r := row
+			latest = &r
+			latestRes = parsed
+		}
+	}
+	if latest == nil {
+		return nil, nil
+	}
+	return &latestRes, nil
 }

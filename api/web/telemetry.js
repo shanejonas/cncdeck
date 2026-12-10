@@ -168,7 +168,23 @@ export function telemetryChartsMarkup(state) {
   </div>`;
 }
 
-export function updateTelemetryCharts(state) {
+export function telemetryAlertsMarkup(state, timeFn) {
+  const alerts = Array.isArray(state.telemetry?.alerts) ? state.telemetry.alerts : [];
+  if (!alerts.length) {
+    return '<p class="fine">No spindle droop or overtemperature watchdog alerts recorded.</p>';
+  }
+  const fmtTime = timeFn || (v => (v ? new Date(v).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : ''));
+  return `<ul class="tele-alerts-list">${alerts.slice(0, 8).map(a => `
+    <li>
+      <span class="badge ${a.severity === 'critical' || a.severity === 'error' ? 'bad' : 'warn'}">${esc(a.code || 'alert')}</span>
+      <time class="mono">${esc(fmtTime(a.at))}</time>
+      <span>${esc(a.message)}</span>
+      ${a.action_taken ? `<small class="mono">Action: ${esc(a.action_taken)}</small>` : ''}
+    </li>
+  `).join('')}</ul>`;
+}
+
+export function updateTelemetryCharts(state, timeFn) {
   const host = document.getElementById('tele-charts-live');
   if (host) host.innerHTML = telemetryChartsMarkup(state);
   const badge = document.getElementById('tele-sample-count');
@@ -176,6 +192,8 @@ export function updateTelemetryCharts(state) {
     const count = state.telemetry?.samples?.length || 0;
     badge.textContent = `${count} samples`;
   }
+  const alertsHost = document.getElementById('tele-alerts-live');
+  if (alertsHost) alertsHost.innerHTML = telemetryAlertsMarkup(state, timeFn);
 }
 
 export function vacuumAndTelemetryView(state, { time, date }) {
@@ -255,23 +273,31 @@ export function vacuumAndTelemetryView(state, { time, date }) {
 
   const tele = state.telemetry || {};
   const wd = tele.watchdog || { enabled: true, rpm_droop_percent: 25, min_target_rpm: 3000, consecutive_samples: 3, max_spindle_temp_c: 65, action: 'alert' };
-  const alerts = Array.isArray(tele.alerts) ? tele.alerts : [];
   const recordings = Array.isArray(state.recordings) ? state.recordings : [];
 
-  const alertsMarkup = alerts.length
-    ? `<ul class="tele-alerts-list">${alerts.slice(0, 8).map(a => `
-        <li>
-          <span class="badge ${a.severity === 'critical' || a.severity === 'error' ? 'bad' : 'warn'}">${esc(a.code || 'alert')}</span>
-          <time class="mono">${esc(time(a.at))}</time>
-          <span>${esc(a.message)}</span>
-          ${a.action_taken ? `<small class="mono">Action: ${esc(a.action_taken)}</small>` : ''}
-        </li>
-      `).join('')}</ul>`
-    : '<p class="fine">No spindle droop or overtemperature watchdog alerts recorded.</p>';
+  const alertsMarkup = telemetryAlertsMarkup(state, time);
+
+  const selectedRec = state.selectedRecording || null;
+  const replayMarkup = selectedRec ? (() => {
+    const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
+    const replayState = { telemetry: { samples: recSamples, watchdog: wd }, status: null };
+    const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
+    return `<div class="tele-replay-box section-space" id="tele-replay-panel">
+      <div class="panel-head">
+        <div>
+          <h3>Flight Replay · ${esc(selectedRec.job_name || selectedRec.job_id)}</h3>
+          <span class="fine">${recSamples.length} recorded samples · ${esc(date(selectedRec.started_at))} → ${esc(date(selectedRec.ended_at))}</span>
+        </div>
+        <button type="button" class="quiet" data-action="close-flight-recording">Close replay</button>
+      </div>
+      ${recSamples.length ? telemetryChartsMarkup(replayState) : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
+      ${recAlerts.length ? `<ul class="tele-alerts-list section-space">${recAlerts.map(a => `<li><span class="badge warn">${esc(a.code || 'alert')}</span><time class="mono">${esc(time(a.at))}</time><span>${esc(a.message)}</span></li>`).join('')}</ul>` : ''}
+    </div>`;
+  })() : '';
 
   const recordingsMarkup = recordings.length
     ? `<div class="table-wrap"><table>
-        <thead><tr><th>Job</th><th>Samples</th><th>Peak RPM</th><th>Min Load RPM</th><th>Peak Temp</th><th>Alerts</th><th>Ended</th></tr></thead>
+        <thead><tr><th>Job</th><th>Samples</th><th>Peak RPM</th><th>Min Load RPM</th><th>Peak Temp</th><th>Alerts</th><th>Ended</th><th></th></tr></thead>
         <tbody>${recordings.slice(0, 12).map(rec => `<tr>
           <td><strong>${esc(rec.job_name || rec.job_id)}</strong></td>
           <td class="mono">${esc(rec.sample_count ?? 0)}</td>
@@ -280,8 +306,9 @@ export function vacuumAndTelemetryView(state, { time, date }) {
           <td class="mono">${Number.isFinite(rec.peak_temp_c) && rec.peak_temp_c > 0 ? rec.peak_temp_c.toFixed(1) + ' °C' : '—'}</td>
           <td class="mono">${Array.isArray(rec.alerts) ? rec.alerts.length : (rec.alerts ?? 0)}</td>
           <td>${esc(date(rec.ended_at || rec.started_at))}</td>
+          <td><button type="button" class="quiet" data-action="inspect-flight-recording" data-job-id="${esc(rec.job_id)}">Replay</button></td>
         </tr>`).join('')}</tbody>
-      </table></div>`
+      </table></div>${replayMarkup}`
     : '<p class="fine">Completed jobs automatically save flight telemetry summaries here.</p>';
 
   const telemetryPanel = `<section class="panel machine-telemetry" id="machine-telemetry-panel" aria-labelledby="telemetry-title">
@@ -340,7 +367,7 @@ export function vacuumAndTelemetryView(state, { time, date }) {
     <div class="tele-bottom-grid section-space">
       <div>
         <h3>Watchdog alerts</h3>
-        ${alertsMarkup}
+        <div id="tele-alerts-live">${alertsMarkup}</div>
       </div>
       <div>
         <h3>Flight recordings</h3>

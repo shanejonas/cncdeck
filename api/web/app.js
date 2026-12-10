@@ -1,12 +1,12 @@
-import {isProbeTool,machineControls,machineToolControls,toolName} from './machining.js';
-import {clearanceIssuesList,jobHistory,jobName,jobReviewSummary,machiningJobs,restartPlanSummary,updateJobProgress} from './jobs.js';
-import {agenticView,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
+import {findLibraryTool,isProbeTool,machineControls,machineToolControls,toolName,toolShortLabel} from './machining.js';
+import {activeJobCard,clearanceIssuesList,isActiveJobState,jobHistory,jobName,jobReviewSummary,machiningJobs,resolveWaitingTool,restartPlanSummary,updateJobProgress} from './jobs.js';
+import {agenticView,approvalDrawerBody,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
 import {blankToolDefinition,toolLibraryPanel} from './tool-library.js';
 import {buildProbeSpec,defaultProbeForm,fetchCameraDataURL,fetchImageAsDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
 import {updateTelemetryCharts,vacuumAndTelemetryView} from './telemetry.js';
 import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
-import {metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
+import {attachHeatmapInteractions,blankFaiFeature,buildFaiProbeSpecFromRow,metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
 import {createGamepadController,pendantView} from './pendant.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = value => String(value ?? 'Unknown').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -23,20 +23,38 @@ const panel = (title, body, actions = '') => `<section class="panel"><div class=
 const empty = (title, message) => `<div class="empty"><strong>${esc(title)}</strong>${esc(message)}</div>`;
 const button = (action, title, extra = '', style = 'secondary') => `<button class="${style}" data-action="${action}" ${extra}>${esc(title)}</button>`;
 const pages = {
-  simulate:['Simulate & verify','Carve the 3D stock billet, inspect cutting forces, compare CAD tolerances, optimize feeds, and preview Op 2 flips.'],
-  workspace:['Workspace','Configure the SMW fixture plate, vise jaws, clamps, stock placement, and vendor CAD models.'],
-  machine:['Machine',''],
-  tools:['Tools & inputs','Inspect tool offsets, manage the tool library, and verify physical input transitions.'],
-  configuration:['Configuration','Private backups, selected settings, and a profile for this machine.'],
-  program:['Program inspection','Understand a program before it ever reaches the machine.'],
-  files:['Files & jobs',''],
-  firmware:['Firmware','Check release versions and download a verified image.'],
+  pendant:['Control & pendant','Live machine status, jogging, overrides, tool changes, and gamepad control.'],
+  setup:['Setup & stock','Configure workholding, stock placement, 3D probing, stock skew, and Z height heatmaps.'],
+  prepare:['Prepare & simulate','Inspect G-code, apply transforms or OptiPath, simulate in 3D, and queue jobs.'],
+  run:['Run & monitor','Queue programs, review pre-flight safety, and monitor active cuts, chatter FFT, camera, and telemetry.'],
+  inspect:['Inspect & ops','Multi-operation setup sheets, first-article inspection, and 3D probe calibration.'],
+  tools:['Tool library','Manage your cutter crib, bulk import/export tools, and check live offsets.'],
   agent:['Agent & approvals','Configure agent autonomy and approve or reject proposed machine actions.'],
-  'setup-sheets':['Setup sheets','Track multi-operation parts, workholding, WCS offsets, and op completion.'],
-  metrology:['Metrology & auto-leveling','Calibrate the 3D probe, measure stock skew, run first-article inspection, and warp G-code to Z height maps.'],
-  pendant:['Shop-floor pendant','Touchscreen & gamepad cockpit for jogging, EXT vacuum, overrides, and live agent approvals.'],
+  system:['System','Machine profile, configuration backups, physical input commissioning, and firmware updates.'],
 };
-const state = {page:'machine',status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolImportResult:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,gcodeRotateDraft:{},gcodeRotateResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+function resolveRoute(rawHash) {
+  const cleaned = String(rawHash || '').replace(/^#/, '');
+  const [rawName, queryStr] = cleaned.split('?');
+  const name = rawName.trim().toLowerCase();
+  const params = new URLSearchParams(queryStr || '');
+  const tab = params.get('tab') || '';
+  if (!name || name === 'pendant' || name === 'control') return { page: 'pendant' };
+  if (name === 'setup' || name === 'workspace') return { page: 'setup', sub: tab || '' };
+  if (name === 'prepare') return { page: 'prepare', sub: tab || 'sim' };
+  if (name === 'simulate') return { page: 'prepare', sub: 'sim' };
+  if (name === 'program') return { page: 'prepare', sub: 'inspect' };
+  if (name === 'run' || name === 'machine' || name === 'files') return { page: 'run', sub: tab || '' };
+  if (name === 'inspect') return { page: 'inspect', sub: tab || 'sheets' };
+  if (name === 'setup-sheets') return { page: 'inspect', sub: 'sheets' };
+  if (name === 'metrology') return { page: 'inspect', sub: 'metrology' };
+  if (name === 'tools') return { page: 'tools', sub: tab || 'crib' };
+  if (name === 'agent' || name === 'approvals') return { page: 'agent' };
+  if (name === 'system') return { page: 'system', sub: tab || 'profile' };
+  if (name === 'configuration') return { page: 'system', sub: 'profile' };
+  if (name === 'firmware') return { page: 'system', sub: 'firmware' };
+  return { page: 'pendant' };
+}
+const state = {page:'pendant',subtabs:{setup:'',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,probeForm:defaultProbeForm(),probeReview:null,probeResult:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],probeCalibration:null,stockAngleResult:null,gcodeRotateDraft:{},gcodeRotateResult:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,surfaceMaps:[],selectedSurfaceMapId:'',surfaceMapReview:null,surfaceWarpDraft:'',surfaceWarpResult:null,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='';
@@ -225,7 +243,7 @@ async function api(path, method = 'GET', body = undefined, raw = false) {
 async function optionalProfile() { try { return await api('/profile'); } catch(e) { if(e.status===404) return null; throw e; } }
 function stopCameraTimer() { if(cameraTimer) { clearInterval(cameraTimer); cameraTimer = null; } }
 function syncCameraTimer() {
-  const shouldRun = state.authenticated && state.page === 'machine' && !!state.cameraStatus?.configured && state.cameraAutoRefresh;
+  const shouldRun = state.authenticated && state.page === 'run' && !!state.cameraStatus?.configured && state.cameraAutoRefresh;
   if(!shouldRun) { stopCameraTimer(); return; }
   if(!cameraTimer) cameraTimer = setInterval(() => { refreshCameraSnapshot(); }, 3000);
 }
@@ -335,12 +353,14 @@ async function readVacuumAndTelemetry(includeRecordings = false) {
   await Promise.all(tasks);
 }
 async function readMetrology() {
-  const [cal, fai, maps] = await Promise.all([
+  const [cal, angle, fai, maps] = await Promise.all([
     api('/metrology/probe-calibration').catch(e => e.status === 404 ? null : null),
+    api('/metrology/stock-angle').catch(() => null),
     api('/metrology/fai').catch(() => []),
     api('/metrology/surface-maps').catch(() => []),
   ]);
   state.probeCalibration = cal;
+  if (angle && Number.isFinite(angle.angle_degrees)) state.stockAngleResult = angle;
   state.faiReports = Array.isArray(fai) ? fai : [];
   state.surfaceMaps = Array.isArray(maps) ? maps : [];
   if (!state.selectedSurfaceMapId && state.surfaceMaps.length) {
@@ -375,8 +395,72 @@ function showLogin() {
   $('#connection-label').textContent='Authentication required'; $('#connection-dot').className='dot';
   $('#state-badge').textContent='Locked'; $('#state-badge').className='badge neutral';
 }
+function updateGlobalRunBar() {
+  const bar = $('#global-run-bar');
+  if (!bar) return;
+  if (!state.authenticated) { bar.hidden = true; return; }
+  const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
+  const cutterWait = state.machining?.cutter?.state === 'tool_change_wait';
+  const chatterAlert = chatterMonitor.state?.running && (chatterMonitor.state?.lastScore?.severity === 'chatter' || chatterMonitor.state?.lastScore?.severity === 'warn');
+  const latestAlert = (state.telemetry?.alerts || [])[0] || null;
+  const recentAlert = latestAlert && (Date.now() - Date.parse(latestAlert.at || 0)) < 120000 ? latestAlert : null;
+  if (!activeJob && !cutterWait && !chatterAlert && !recentAlert) {
+    bar.hidden = true;
+    return;
+  }
+  const waitingTool = (activeJob?.state === 'tool_change_wait' || cutterWait) ? resolveWaitingTool(activeJob, state.machining, state.status) : null;
+  const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'Tool';
+  const parts = [];
+  if (activeJob) {
+    const id = esc(activeJob.id);
+    const primary = activeJob.state === 'running'
+      ? `<button type="button" class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`
+      : activeJob.state === 'paused'
+        ? `<button type="button" data-action="resume-job" data-id="${id}">Resume</button>`
+        : activeJob.state === 'tool_change_wait'
+          ? `<button type="button" data-action="finish-cutter">Confirm ${esc(waitingLabel)}</button>`
+          : '';
+    parts.push(`<div class="global-run-main" data-current-job="${esc(activeJob.state)}">
+      <div class="global-run-meta">
+        <span class="badge ${activeJob.state === 'tool_change_wait' || activeJob.state === 'paused' ? 'warn' : ''}">${esc(activeJob.state.replaceAll('_', ' '))}</span>
+        <strong>${esc(jobName(activeJob))}</strong>
+        ${activeJob.state === 'tool_change_wait' ? `<span class="fine">Install ${esc(waitingLabel)} (UI or mill button)</span>` : ''}
+      </div>
+      <div class="job-progress global-run-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
+      <div class="actions">
+        ${primary}
+        <button type="button" class="danger" data-action="halt-machining">Halt</button>
+        ${state.page !== 'run' ? '<a class="button secondary" href="#run">Run cockpit →</a>' : ''}
+      </div>
+    </div>`);
+  } else if (cutterWait) {
+    parts.push(`<div class="global-run-main">
+      <div class="global-run-meta">
+        <span class="badge warn">Tool change</span>
+        <strong>Install ${esc(waitingLabel)}</strong>
+        <span class="fine">Confirm below or press the button on the mill</span>
+      </div>
+      <div class="actions">
+        <button type="button" data-action="finish-cutter">Confirm installed</button>
+        <button type="button" class="danger" data-action="halt-machining">Halt</button>
+      </div>
+    </div>`);
+  }
+  if (chatterAlert) {
+    parts.push(`<a class="badge bad global-alert-pill" href="#run">Chatter detected · open Run &amp; monitor</a>`);
+  }
+  if (recentAlert) {
+    parts.push(`<a class="badge warn global-alert-pill" href="#run">Watchdog: ${esc(recentAlert.message || recentAlert.code)}</a>`);
+  }
+  bar.innerHTML = parts.join('');
+  bar.hidden = false;
+  updateJobProgress(state.status);
+}
+
 function updateLive() {
   const s=state.status, r=s?.report, daemonDown=state.offline, machineOffline=!daemonDown && !s?.connected, identityErr=s?.identity_error || '', stale=daemonDown || machineOffline || s?.stale;
+  const machineModel = s?.capability==='simulator' ? 'SIMULATOR' : (state.readiness?.identity?.model || state.profile?.model || 'CARVERA AIR').toUpperCase();
+  if($('#machine-eyebrow')) $('#machine-eyebrow').textContent=machineModel;
   $('#state-badge').textContent=daemonDown ? 'Disconnected' : identityErr ? 'Identity mismatch' : machineOffline ? 'Machine offline' : s?.stale ? 'Stale observation' : r?.state || 'Waiting';
   $('#state-badge').className=`badge ${daemonDown || identityErr ? 'bad' : machineOffline || s?.stale || r?.state!=='Idle' ? 'warn' : ''}`;
   $('#connection-dot').className=`dot ${daemonDown || identityErr ? 'offline' : machineOffline || s?.stale ? '' : 'live'}`;
@@ -390,13 +474,20 @@ function updateLive() {
     element.textContent=fmt(r?.[key]?.[Number(element.dataset.axis)]);
   }
   if($('#rpm')) $('#rpm').textContent=fmt(r?.spindle?.[0],0);
-  if($('#active-tool')) $('#active-tool').textContent=toolName(r?.tool?.[0]);
+  if($('#active-tool')) $('#active-tool').textContent=toolName(r?.tool?.[0], state.toolLibrary);
   if($('#active-tlo')) $('#active-tlo').textContent=fmt(r?.tool?.[1]);
   if($('#position-age')) $('#position-age').hidden=!stale;
   if($('#activity')) $('#activity').innerHTML=activity();
+  // Auto-sync active cutter flutes into chatter FFT when present and not running.
+  const activeDef = findLibraryTool(r?.tool?.[0], state.toolLibrary);
+  const fluteInp = $('#chatter-flutes');
+  if (activeDef?.flutes > 0 && fluteInp && !chatterMonitor.state.running && !fluteInp.dataset.userEdited) {
+    fluteInp.value = String(activeDef.flutes);
+  }
   updateOverrideLive(s);
   updateJobProgress(s);
-  if(state.page==='machine') chatterMonitor.syncFromStatus();
+  updateGlobalRunBar();
+  if(state.page==='run' || chatterMonitor.state.running) chatterMonitor.syncFromStatus();
 }
 function activity() {
   if(!state.events.length) return '<p>Waiting for new machine events.</p>';
@@ -406,21 +497,27 @@ function addEvent(message, at = new Date().toISOString()) { state.events.unshift
 function checkRow(label, value, yes='Confirmed', no='Needs attention', goodValue=true) {
   return `<li><span>${esc(label)}</span><span class="check-value ${value==null ? 'warn' : value===goodValue ? 'good' : 'warn'}">${esc(bool(value,yes,no))}</span></li>`;
 }
-function machineView() {
+function subtabBar(group, tabs, active) {
+  return `<div class="subtab-bar" role="tablist" aria-label="${esc(group)} sections">
+    ${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${active === id ? 'true' : 'false'}" class="subtab-btn${active === id ? ' active' : ''}" data-action="set-subtab" data-group="${esc(group)}" data-tab="${esc(id)}">${esc(label)}</button>`).join('')}
+  </div>`;
+}
+function runView() {
   const s=state.status, r=s?.report, ready=state.readiness, d=ready?.diagnostic;
   const unit={'0':'mm','1':'in'}[r?.fields?.C?.split(',')[2]] || '';
   const hasControls=machiningEnabled();
   const controls=hasControls?machineControls(s,ready,state.manual,state.jogStep):null;
+  const activeJob=(state.jobs||[]).find(j=>isActiveJobState(j.state));
   const axes=['X','Y','Z'].map((axis,i)=>`<tr>
     <th scope="row"><span>${axis}</span></th>
-    <td class="axis-value" data-axis="${i}">${fmt(r?.machine_position?.[i])}</td>
-    <td data-axis="${i}" data-coordinate="work">${fmt(r?.work_position?.[i])}</td>
+    <td class="axis-value" data-axis="${i}" data-coordinate="work">${fmt(r?.work_position?.[i])}</td>
+    <td data-axis="${i}">${fmt(r?.machine_position?.[i])}</td>
   </tr>`).join('');
   const motion=`<section class="panel machine-motion" aria-labelledby="machine-motion-title">
-    <header class="machine-panel-heading"><h2 id="machine-motion-title">${hasControls?'Position & jog':'Position'}</h2>${controls?.motion??''}</header>
+    <header class="machine-panel-heading"><h2 id="machine-motion-title">${hasControls?'Live position &amp; jog':'Position'}</h2>${controls?.motion??''}</header>
     <div class="machine-motion-body${hasControls?'':' machine-position-only'}">
       <div>
-        <table class="machine-dials" aria-label="Axis positions"><thead><tr><th scope="col">Axis</th><th scope="col">Machine ${unit?`<small>${unit}</small>`:''}</th><th scope="col">Work</th></tr></thead><tbody>${axes}</tbody></table>
+        <table class="machine-dials" aria-label="Axis positions"><thead><tr><th scope="col">Axis</th><th scope="col">Work ${unit?`<small>${unit}</small>`:''}</th><th scope="col">Machine</th></tr></thead><tbody>${axes}</tbody></table>
         <p id="position-age" class="machine-action-status" hidden>Last reported positions</p>
       </div>
       ${controls?.jog??''}
@@ -428,32 +525,55 @@ function machineView() {
     ${controls?.pending??''}
   </section>`;
   const tool=`<section class="panel machine-tool" aria-labelledby="machine-tool-title">
-    <h2 id="machine-tool-title">Tool</h2>
+    <h2 id="machine-tool-title">Active tool</h2>
     <dl class="machine-tool-current">
-      <div><dt>Active</dt><dd id="active-tool">${esc(toolName(r?.tool?.[0]))}</dd></div>
+      <div><dt>Loaded</dt><dd id="active-tool">${esc(toolName(r?.tool?.[0], state.toolLibrary))}</dd></div>
       <div><dt>TLO</dt><dd><span id="active-tlo">${fmt(r?.tool?.[1])}</span><small> mm</small></dd></div>
     </dl>
-    ${hasControls?machineToolControls(state.machining,s,state.manual):''}
-    ${controls?.ext??''}
+    ${hasControls?machineToolControls(state.machining,s,state.manual,state.toolLibrary):''}
   </section>`;
   const checks=`<ul class="checks machine-checks"><li><span>Spindle</span><span class="check-value"><span id="rpm">${fmt(r?.spindle?.[0],0)}</span> RPM</span></li>${checkRow('XYZ',ready?.homed,'Homed','Needs homing')}${checkRow('E-stop',d?.emergency_stop,'Active','Clear',false)}${checkRow('Probe',d?.probe_triggered,'Contact','Clear',false)}</ul>`;
-  const details=`<div class="machine-detail-list">
+  const detailHtml=`<div class="machine-detail-list">
     <details><summary>Inputs and connection</summary>
       <ul class="checks">${checkRow('Cover',ready?.lid_closed,'Closed','Open')}${checkRow('Spindle enable',d?.spindle_on,'On','Off',false)}${checkRow('Laser enable',d?.laser_on,'On','Off',false)}</ul>
       ${kv([['Model',ready?.identity?.model],['Firmware',ready?.identity?.version],['Connection',s?.target],['Protocol',s?.protocol]])}
     </details>
     <details><summary>Recent activity</summary><div id="activity">${activity()}</div></details>
   </div>`;
-  return `<div class="machine-console">${motion}${tool}<section class="panel machine-status"><h2>Machine status</h2>${checks}${details}</section>${machineExtrasView(state,{fmt,date,time})}${chatterPanelMarkup(state,chatterMonitor.state)}${vacuumAndTelemetryView(state,{time,date})}</div>`;
+  const jobsSection = filesView();
+  if (activeJob) {
+    return `<div class="run-cockpit is-cutting">
+      ${activeJobCard(activeJob, state.machining, s, state.toolLibrary)}
+      <div class="machine-console">
+        ${motion}${tool}
+        <section class="panel machine-status"><h2>Machine status</h2>${checks}${detailHtml}</section>
+        ${chatterPanelMarkup(state, chatterMonitor.state)}
+        ${machineExtrasView(state, {fmt, date, time})}
+        ${vacuumAndTelemetryView(state, {time, date})}
+      </div>
+      ${jobHistory((state.jobs||[]).toReversed().filter(j=>j.id!==activeJob.id), date)}
+    </div>`;
+  }
+  return `<div class="run-cockpit">
+    ${jobsSection}
+    <div class="machine-console section-space">
+      ${motion}${tool}
+      <section class="panel machine-status"><h2>Machine status</h2>${checks}${detailHtml}</section>
+      ${machineExtrasView(state, {fmt, date, time})}
+      ${chatterPanelMarkup(state, chatterMonitor.state)}
+      ${vacuumAndTelemetryView(state, {time, date})}
+    </div>
+  </div>`;
 }
 
 function inputView() {
   const r=state.input, v=r?.result, saved=state.profile?.input_checks || {};
-  let body=`<p>Verify a closed/open/closed or released/pressed/released transition while the machine stays stopped.</p><form id="input-form"><div class="form-grid"><div><label for="input-kind">Input</label><select id="input-kind" name="input"><option value="cover">Cover</option><option value="probe">Probe / touchplate</option><option value="toolsetter">Tool setter</option><option value="estop">Emergency stop</option></select></div><div><label>Saved checks</label><p>${Object.keys(saved).length ? esc(Object.keys(saved).join(', ')) : 'None yet'}</p></div></div><button type="submit" ${!state.profile?'disabled':''}>Begin input check</button>${!state.profile?'<p>Save a machine profile in Configuration first.</p>':''}</form>`;
+  const canCheck = !!state.profile && !!state.status?.connected;
+  let body=`<p>Verify a closed/open/closed or released/pressed/released transition while the machine stays stopped.</p><form id="input-form"><div class="form-grid"><div><label for="input-kind">Input</label><select id="input-kind" name="input"><option value="cover">Cover</option><option value="probe">Probe / touchplate</option><option value="toolsetter">Tool setter</option><option value="estop">Emergency stop</option></select></div><div><label>Saved checks</label><p>${Object.keys(saved).length ? esc(Object.keys(saved).join(', ')) : 'None yet'}</p></div></div><button type="submit" ${canCheck?'':'disabled'}>Begin input check</button>${!state.profile?'<p class="fine">Save a machine profile in Profile &amp; backups first.</p>':!state.status?.connected?'<p class="fine">Connect to the machine to run live physical input checks.</p>':''}</form>`;
   if(r && v) {
     const index=v.samples?.length || 0, next=v.steps?.[index];
     body+=`<div class="section-space"><h3>${esc(v.input)} · ${esc(r.state)}</h3><ol class="step-list">${(v.steps||[]).map((step,i)=>`<li class="${i<index?'done':i===index?'current':''}">${i+1}. ${esc(step)}${i<index?' ✓':''}</li>`).join('')}</ol>`;
-    if(r.state==='sampling' && next) body+=`<p>Place <strong>${esc(v.input)}</strong> in state <strong>${esc(next)}</strong> and hold it there. Click below only after you have done this.</p>${button('input-sample',`I have ${next==='pressed'?'pressed':next==='released'?'released':next} it — take readings`,`data-state="${esc(next)}"`,'')}`;
+    if(r.state==='sampling' && next) body+=`<p>Place <strong>${esc(v.input)}</strong> in state <strong>${esc(next)}</strong> and hold it there.</p>${button('input-sample',`Confirm ${next==='pressed'?'pressed':next==='released'?'released':next} — take readings`,`data-state="${esc(next)}"`,'')}`;
     if(r.state==='completed') body+='<div class="result">Input changed and returned as expected. Verification saved.</div>';
     if(r.error) body+=`<div class="result failed">${esc(r.error)}</div>`;
     if(v.input==='estop') body+='<p class="fine">Pressing E-stop may leave the machine in Alarm. This interface does not unlock it.</p>';
@@ -462,38 +582,58 @@ function inputView() {
   return body;
 }
 function toolsView() {
+  const activeTab = state.subtabs.tools || 'crib';
+  const tabs = subtabBar('tools', [['crib', `Tool crib (${(state.toolLibrary || []).length})`], ['offsets', 'Live offset check']], activeTab);
+  if (activeTab === 'crib') {
+    return `${tabs}${toolLibraryPanel(state, {fmt, date})}`;
+  }
   const t=state.tools, c=state.toolCheck;
-  const summary=t ? kv([['Active tool',t.active_tool],['Target tool',t.target_tool],['Status TLO',`${fmt(t.status_tlo_mm,4)} mm`],['Coordinate TLO',`${fmt(t.coordinate_tlo_mm,4)} mm`],['Reports agree',bool(t.tlo_reports_consistent)],['Work coordinates',t.coordinate_system],['Current measurement',`${fmt(t.current_tool_measurement_mm)} mm`],['Reference measurement',`${fmt(t.reference_tool_measurement_mm)} mm`],['Setter position',(t.setter_position_machine_mm||[]).map(v=>fmt(v)).join(', ')+' mm'],['Probe input',bool(t.diagnostic?.probe_triggered,'Contact','Clear')],['Tool setter input',bool(t.diagnostic?.calibration_triggered,'Contact','Clear')],['Observed',date(t.status?.last_observed_at)]])+`<p class="fine">Offset agreement does not establish physical calibration. Last probe data may predate this session.</p>${details(t)}` : !state.status?.connected ? empty('Machine offline','Tool Library and bulk import/export below work offline. Power on the machine to query live TLO and probe inputs.') : empty('Tool report unavailable','Refresh to query tool offsets and inputs.');
-  const form=`<form id="tool-form"><p>Compare the installed setup with the tool and offset you expect. These values are never written to the machine.</p><div class="form-grid"><div><label for="expected-tool">Expected tool</label><input id="expected-tool" name="tool" type="number" min="0" max="999999" step="1" placeholder="e.g. 3" required></div><div><label for="expected-tlo">Expected TLO (mm, optional)</label><input id="expected-tlo" name="tlo" type="number" step="any" placeholder="e.g. −20.734"></div><div><label for="tolerance">Tolerance (mm)</label><input id="tolerance" name="tolerance" type="number" min="0.0001" max="1" step="any" value="0.002" required></div><div><label for="probe-type">Probe check</label><select id="probe-type" name="probe"><option value="">Tool and TLO only</option><option value="wired-touchplate">Wired touchplate</option><option value="wireless-probe">Wireless probe</option></select></div></div><button type="submit">Check expected setup</button></form>${c?`<div class="result ${c.passed?'':'failed'}"><strong>${c.passed?'Check passed':'Setup needs attention'}</strong>${list(c.problems)}</div>`:''}`;
-  return `<div class="grid equal"><div>${panel('Reported tool setup',summary)}</div><div>${panel('Compare expected setup',form)}${panel('Physical input checks',inputView())}</div></div>${toolLibraryPanel(state,{fmt,date})}`;
+  const summary=t ? kv([['Active tool',toolName(t.active_tool, state.toolLibrary)],['Target tool',toolName(t.target_tool, state.toolLibrary)],['Status TLO',`${fmt(t.status_tlo_mm,4)} mm`],['Coordinate TLO',`${fmt(t.coordinate_tlo_mm,4)} mm`],['Reports agree',bool(t.tlo_reports_consistent)],['Work coordinates',t.coordinate_system],['Current measurement',`${fmt(t.current_tool_measurement_mm)} mm`],['Reference measurement',`${fmt(t.reference_tool_measurement_mm)} mm`],['Setter position',(t.setter_position_machine_mm||[]).map(v=>fmt(v)).join(', ')+' mm'],['Probe input',bool(t.diagnostic?.probe_triggered,'Contact','Clear')],['Tool setter input',bool(t.diagnostic?.calibration_triggered,'Contact','Clear')],['Observed',date(t.status?.last_observed_at)]])+`<p class="fine">Offset agreement does not establish physical calibration. Last probe data may predate this session.</p>${details(t)}` : !state.status?.connected ? empty('Machine offline','Power on the machine to query live TLO and probe inputs. Tool Crib management works offline.') : empty('Tool report unavailable','Refresh to query tool offsets and inputs.');
+  const form=`<form id="tool-form"><p>Compare the installed setup with the tool and offset you expect. These values are never written to the machine.</p><div class="form-grid"><div><label for="expected-tool">Expected tool</label><input id="expected-tool" name="tool" type="number" min="0" max="999999" step="1" placeholder="e.g. 11" required></div><div><label for="expected-tlo">Expected TLO (mm, optional)</label><input id="expected-tlo" name="tlo" type="number" step="any" placeholder="e.g. −20.734"></div><div><label for="tolerance">Tolerance (mm)</label><input id="tolerance" name="tolerance" type="number" min="0.0001" max="1" step="any" value="0.002" required></div><div><label for="probe-type">Probe check</label><select id="probe-type" name="probe"><option value="">Tool and TLO only</option><option value="wired-touchplate">Wired Z probe (T0)</option><option value="wireless-probe">3D Touch Probe (T999990)</option></select></div></div><button type="submit" ${state.status?.connected?'':'disabled'}>Check expected setup</button></form>${c?`<div class="result ${c.passed?'':'failed'}"><strong>${c.passed?'Check passed':'Setup needs attention'}</strong>${list(c.problems)}</div>`:''}`;
+  return `${tabs}<div class="grid equal"><div>${panel('Reported tool setup',summary)}</div><div>${panel('Compare expected setup',form)}</div></div>`;
 }
 function configurationView() {
-  const p=state.profile, configs=state.configurations;
+  const p=state.profile, configs=state.configurations, connected=!!state.status?.connected;
   const rows=['X','Y','Z'].map(axis=>{const l=p?.axes?.[axis];return [esc(axis),esc(l?.minimum_mm ?? 'Unknown'),esc(l?.maximum_mm ?? 'Unknown'),esc(l?.max_feed_mm_min ?? 'Unknown')];});
   const profile=p ? kv([['Machine',p.model],['Firmware',p.firmware],['Protocol',p.protocol],['Backup',p.configuration_id],['Saved',date(p.saved_at)]])+table(['Axis','Min · mm','Max · mm','Feed · mm/min'],rows)+`<p class="fine">Only explicit settings are included. Missing limits remain unknown. Input checks are invalidated when a new backup detects a changed configuration.</p><div class="actions">${button('export-profile','Export connection profile')}</div>` : empty('No machine profile','Take a configuration backup, then save a profile from it.');
   const options=configs.map(c=>`<option value="${esc(c.id)}">${esc(date(c.captured_at))} · ${esc(c.id.slice(0,8))}</option>`).join('');
   const backups=table(['Captured','Firmware','Files','Actions'],[...configs].reverse().map(c=>[esc(date(c.captured_at)),esc(c.identity?.version),esc(c.files?.map(f=>f.local).join(', ')),`<div class="actions">${button('save-profile','Save profile',`data-id="${esc(c.id)}"`)}${button('show-config','Settings',`data-id="${esc(c.id)}"`)}</div>`]));
   const diff=`<form id="diff-form"><div class="form-grid"><div><label for="before">Before</label><select id="before" name="before">${options}</select></div><div><label for="after">After</label><select id="after" name="after">${options}</select></div></div><button type="submit" ${configs.length<2?'disabled':''}>Compare backups</button></form>${state.diff?`<p>Configuration content ${state.diff.content_changed?'changed':'is unchanged'}.</p>${state.diff.settings?.length?table(['Setting','Before','After'],state.diff.settings.map(s=>[esc(s.key),esc(s.before ?? 'Not set'),esc(s.after ?? 'Not set')])):'<p>No selected settings changed.</p>'}<p class="fine">${esc(state.diff.notes)}</p>`:''}`;
   const settings=state.selectedConfig || (p ? {settings:p.settings,id:p.configuration_id}:null);
-  return `<div class="grid equal"><div>${panel('Saved profile',profile)}${panel('Compare configuration',diff)}</div><div>${panel('Configuration backups',`<p>Selected SD files are stored privately on the daemon. Public reports show selected settings and hashes, without credentials.</p>${configs.length?backups:empty('No backups yet','Create your first snapshot of the machine configuration.')}`,button('backup','Take backup','',''))}${settings?panel('Selected settings',`<p class="fine">Backup ${esc(settings.id)}</p>${table(['Setting','Value'],Object.entries(settings.settings||{}).sort().map(([k,v])=>[esc(k),esc(v)]))}`):''}</div></div>`;
+  return `<div class="grid equal"><div>${panel('Saved profile',profile)}${panel('Compare configuration',diff)}</div><div>${panel('Configuration backups',`<p>Selected SD files are stored privately on the daemon. Public reports show selected settings and hashes, without credentials.</p>${configs.length?backups:empty('No backups yet','Create your first snapshot of the machine configuration.')}`,button('backup','Take backup',connected?'':'disabled',''))}${settings?panel('Selected settings',`<p class="fine">Backup ${esc(settings.id)}</p>${table(['Setting','Value'],Object.entries(settings.settings||{}).sort().map(([k,v])=>[esc(k),esc(v)]))}`):''}</div></div>`;
+}
+function systemView() {
+  const activeTab = state.subtabs.system || 'profile';
+  const tabs = subtabBar('system', [['profile', 'Profile & backups'], ['inputs', 'Physical input commissioning'], ['firmware', 'Firmware updates']], activeTab);
+  if (activeTab === 'inputs') return `${tabs}${panel('Physical input commissioning', inputView())}`;
+  if (activeTab === 'firmware') return `${tabs}${firmwareView()}`;
+  return `${tabs}${configurationView()}`;
+}
+function inspectView() {
+  const activeTab = state.subtabs.inspect || 'sheets';
+  const tabs = subtabBar('inspect', [['sheets', 'Setup sheets & ops'], ['metrology', 'Metrology & FAI']], activeTab);
+  if (activeTab === 'metrology') return `${tabs}${metrologyView(state, {fmt, date})}`;
+  return `${tabs}${setupSheetsView(state, {fmt, date})}`;
 }
 function programResult(result) {
   if(!result) return empty('No program inspected','Choose a local G-code file or paste a program. Inspection never uploads or executes it.');
   const p=result.program || result;
   const extents=Object.entries(p.machine_bounds_mm||{}).map(([a,v])=>[esc(a),fmt(v.min),fmt(v.max)]);
-  return `<div class="panel-head"><h2>Inspection result</h2>${badge(p.geometry_complete?'Geometry covered':'Partial geometry',p.geometry_complete?'neutral':'warn')}</div>${kv([['Program',state.programName || 'Pasted program'],['Motion blocks',p.motion_blocks],['Units',(p.units_used||[]).join(', ')||'Unknown'],['Coordinates',(p.coordinate_systems||[]).join(', ')||'Unknown'],['Requested tools',(p.requested_tools||[]).join(', ')||'None'],['Feed range',p.feed_mm_min?`${fmt(p.feed_mm_min.min,1)} – ${fmt(p.feed_mm_min.max,1)} mm/min`:'Not established'],['Spindle commands',p.spindle_rpm_commands?`${fmt(p.spindle_rpm_commands.min,0)} – ${fmt(p.spindle_rpm_commands.max,0)} RPM`:'None']])}${extents.length?`<h3>Machine extents</h3>${table(['Axis','Minimum · mm','Maximum · mm'],extents)}`:''}${result.setup_problems?.length?`<div class="result failed"><strong>Machine setup needs attention</strong>${list(result.setup_problems)}</div>`:''}<h3 class="section-space">Program issues</h3>${p.issues?.length?`<ol class="issues">${p.issues.map(i=>`<li><strong>Line ${esc(i.line)}</strong> · ${esc(i.message)}</li>`).join('')}</ol>`:'<p>No issues reported by the supported checks.</p>'}${p.details_truncated?'<p>Additional details were omitted after the report limit.</p>':''}<p class="fine">Geometry coverage is not a collision check or permission to run. Unknown commands, offsets and limits must be reviewed separately.</p><div class="actions">${button('export-program','Export report')}</div>${details(result)}`;
+  const toolsSummary = (p.requested_tools||[]).length ? (p.requested_tools||[]).map(t => toolShortLabel(t, state.toolLibrary)).join(', ') : 'None';
+  return `<div class="panel-head"><h2>Inspection result</h2>${badge(p.geometry_complete?'Geometry covered':'Partial geometry',p.geometry_complete?'neutral':'warn')}</div>${kv([['Program',state.programName || 'Pasted program'],['Motion blocks',p.motion_blocks],['Units',(p.units_used||[]).join(', ')||'Unknown'],['Coordinates',(p.coordinate_systems||[]).join(', ')||'Unknown'],['Requested tools',toolsSummary],['Feed range',p.feed_mm_min?`${fmt(p.feed_mm_min.min,1)} – ${fmt(p.feed_mm_min.max,1)} mm/min`:'Not established'],['Spindle commands',p.spindle_rpm_commands?`${fmt(p.spindle_rpm_commands.min,0)} – ${fmt(p.spindle_rpm_commands.max,0)} RPM`:'None']])}${extents.length?`<h3>Machine extents</h3>${table(['Axis','Minimum · mm','Maximum · mm'],extents)}`:''}${result.setup_problems?.length?`<div class="result failed"><strong>Machine setup needs attention</strong>${list(result.setup_problems)}</div>`:''}<h3 class="section-space">Program issues</h3>${p.issues?.length?`<ol class="issues">${p.issues.map(i=>`<li><strong>Line ${esc(i.line)}</strong> · ${esc(i.message)}</li>`).join('')}</ol>`:'<p>No issues reported by the supported checks.</p>'}${p.details_truncated?'<p>Additional details were omitted after the report limit.</p>':''}<p class="fine">Geometry coverage is not a collision check or permission to run. Unknown commands, offsets and limits must be reviewed separately.</p><div class="actions">${button('export-program','Export report')}</div>${details(result)}`;
 }
 function programView() {
-  return `<div class="grid equal">${panel('G-code program',`<div class="field"><label for="program-file">Choose a local file (up to 32 MiB)</label><input id="program-file" type="file" accept=".nc,.gcode,.tap,.txt"></div><label for="program-text">Or paste G-code</label><textarea id="program-text" spellcheck="false" placeholder="G21 G90 G54&#10;G1 X10 F100">${esc(state.programText)}</textarea><p>Offline inspection uses only the program. Machine preflight also queries current offsets, tools and inputs, and uses your saved profile.</p><div class="actions">${button('inspect','Inspect offline','','')}${button('preflight','Check against machine')}${button('simulate-program','Simulate in 3D →')}</div><p class="fine">The program is sent to the local daemon for analysis. It is never sent to the machine.</p>`)}<section class="panel" id="program-result">${programResult(state.program)}</section></div>`;
+  const connected = !!state.status?.connected;
+  return `${subtabBar('prepare', [['sim', '3D Cut Sim & OptiPath'], ['inspect', 'G-code Inspect & Preflight']], 'inspect')}<div class="grid equal">${panel('G-code program',`<div class="field"><label for="program-file">Choose a local file (up to 32 MiB)</label><input id="program-file" type="file" accept=".nc,.gcode,.tap,.cnc,.txt"></div><label for="program-text">Or paste G-code</label><textarea id="program-text" spellcheck="false" placeholder="G21 G90 G54&#10;G1 X10 F100">${esc(state.programText)}</textarea><p>Offline inspection uses only the program. Machine preflight also queries current offsets, tools and inputs, and uses your saved profile.</p><div class="actions">${button('inspect','Inspect offline','','')}${button('preflight','Check against machine',connected?'':'disabled')}${button('simulate-program','Simulate in 3D →')}</div><p class="fine">The program is sent to the local daemon for analysis. It is never sent to the machine.</p>`)}<section class="panel" id="program-result">${programResult(state.program)}</section></div>`;
 }
 function storageAllowed() { return ['stationary-storage','firmware-maintenance','simulator'].includes(state.status?.capability); }
-function machiningEnabled(){return state.status?.capability==='machining';}
+function machiningEnabled(){return ['machining','simulator'].includes(state.status?.capability);}
 async function readJobs(){
   state.jobs=await api('/jobs');
   if(machiningEnabled())state.machining=await api('/machining/setup');
 }
 function filesView() {
-  if(machiningEnabled())return machiningJobs(state.jobs,state.machining,state.status,state.jobFile,fmt,date);
+  if(machiningEnabled())return machiningJobs(state.jobs,state.machining,state.status,state.jobFile,fmt,date,state.toolLibrary);
   const enabled=storageAllowed();
   const rows=state.files.map(f=>[esc(f.name),esc(f.size),esc(f.modified || '—')]);
   const uploaded=state.upload?`<div class="result"><strong>${esc(state.upload.path.split('/').pop())}</strong>
@@ -511,62 +651,93 @@ function firmwareView() {
   return `<div class="grid equal">${panel('Check releases',`<form id="firmware-form"><p>Community releases are the default. Checking a release and downloading it do not install firmware or restart the machine.</p><label for="firmware-source">Release source</label><select id="firmware-source" name="source"><option value="community" ${state.source==='community'?'selected':''}>Carvera Community</option><option value="official" ${state.source==='official'?'selected':''}>Makera official</option></select><div class="actions section-space"><button type="submit">Check for updates</button></div></form>${f?`<div class="section-space">${kv([['Installed',f.installed_version],['Latest',f.latest?.version],['Comparison',f.status?.replaceAll('_',' ')],['Pending installations',f.pending_installations?.length ?? 0]])}<div class="actions">${button('download-firmware','Download this release','','')}</div></div>${details(f)}`:''}${a?`<div class="result"><strong>Firmware downloaded</strong>${kv([['Version',a.release?.version],['Artifact',a.id],['Bytes',a.release?.bytes],['SHA-256',a.release?.sha256]])}</div>`:''}<p class="fine">Installation is available through the CLI in firmware maintenance mode. It resets the controller and may trigger startup movement.</p>`)}${panel('Installation history',state.firmwareOperations.length?table(['Operation','State','Updated'],state.firmwareOperations.map(o=>[esc(o.id),badge(o.state,o.state==='completed'?'':'warn'),esc(date(o.updated_at))])):empty('No installations recorded','Firmware operations are saved in the daemon’s database.'))}</div>`;
 }
 function render() {
-  const [title,description]=pages[state.page]; document.title=`CNCdeck · ${title}`;
+  const [title,description]=pages[state.page] || pages.pendant; document.title=`CNCdeck · ${title}`;
   $('#page-title').textContent=title; $('#page-description').textContent=description;
   for(const a of document.querySelectorAll('nav a')) { if(a.dataset.page===state.page) a.setAttribute('aria-current','page'); else a.removeAttribute('aria-current'); }
   if(!state.authenticated) return;
-  if(state.page==='workspace' || state.page==='simulate') {
+  const isWorkspaceStage = state.page==='setup' || (state.page==='prepare' && state.subtabs.prepare==='sim');
+  if(isWorkspaceStage) {
     stopCameraTimer();
-    chatterMonitor.stop();
     gamepadController.stop();
-    const targetMode = state.page;
+    const targetMode = state.page==='prepare' ? 'simulate' : 'workspace';
     if(workspaceUI && workspaceMode !== targetMode) {
       workspaceUI.dispose();
       workspaceUI = null;
       workspaceMode = '';
       $('#content').innerHTML = '';
     }
-    if(!$('#workspace-root')) $('#content').innerHTML=`<div id="workspace-root"><p>Loading ${targetMode==='simulate'?'3D simulation cockpit':'workspace'}…</p></div>`;
+    const prepareTabs = state.page==='prepare' ? subtabBar('prepare', [['sim', '3D Cut Sim & OptiPath'], ['inspect', 'G-code Inspect & Preflight']], 'sim') : '';
+    if(!$('#workspace-root')) $('#content').innerHTML=`${prepareTabs}<div id="workspace-root"><p>Loading ${targetMode==='simulate'?'3D simulation cockpit':'workspace'}…</p></div>`;
     if(!workspaceUI&&!workspaceLoading){
       workspaceLoading=true;const host=$('#workspace-root');
-      const handoff = targetMode === 'simulate' ? state.pendingSimProgram : null;
-      if(handoff) state.pendingSimProgram = null;
+      const handoff = targetMode === 'simulate' ? (state.pendingSimProgram || (state.programText?.trim() ? state.programText : null)) : null;
+      if(state.pendingSimProgram) state.pendingSimProgram = null;
       import('./workspace.js').then(async module=>{
-        if(host.isConnected&&state.authenticated&&state.page===targetMode){
+        const stillMatches = state.page==='setup' || (state.page==='prepare' && state.subtabs.prepare==='sim');
+        if(host.isConnected&&state.authenticated&&stillMatches){
           const ui=await module.mountWorkspace(host,api,headers,{
             mode: targetMode,
+            initialPanel: state.page==='setup' ? (state.subtabs.setup || '') : '',
             openRestartWithProgram,
             initialProgram: handoff || '',
+            initialProgramName: state.programName || '',
             autoSimulate: !!handoff,
+            getToolLibrary: () => state.toolLibrary || [],
+            getProgramBounds: () => (state.program?.program || state.program)?.work_bounds_mm || (state.program?.program || state.program)?.machine_bounds_mm || null,
+            onProgramChanged(name, text) {
+              state.programName = name || state.programName;
+              state.programText = text || '';
+            },
+            consumePendingTransform() {
+              const p = state.pendingTransform || null;
+              state.pendingTransform = null;
+              return p;
+            },
+            onJobQueued(name) {
+              api('/jobs').then(j => { if (Array.isArray(j)) state.jobs = j; }).catch(() => {});
+              location.hash = '#run';
+              notify(`Queued ${name} on the mill. Review and start in Run & monitor.`);
+            },
+            carrySkewToPrepare(angleDeg) {
+              state.pendingTransform = { ...(state.pendingTransform || {}), rotateEnabled: true, rotateAngle: Number(angleDeg.toFixed(4)) };
+              state.gcodeRotateDraft = { ...(state.gcodeRotateDraft || {}), angle_degrees: Number(angleDeg.toFixed(4)) };
+              state.subtabs.prepare = 'sim';
+              location.hash = '#prepare?tab=sim';
+              notify(`Carried ${angleDeg >= 0 ? '+' : ''}${angleDeg.toFixed(3)}° skew into Prepare & simulate.`);
+            },
+            carrySurfaceMapToPrepare(mapId) {
+              state.selectedSurfaceMapId = mapId;
+              state.pendingTransform = { ...(state.pendingTransform || {}), warpEnabled: true, surfaceMapId: mapId };
+              state.subtabs.prepare = 'sim';
+              location.hash = '#prepare?tab=sim';
+              notify('Selected Z surface map for Z-Warp in Prepare & simulate.');
+            },
           });
-          if(host.isConnected&&state.authenticated&&state.page===targetMode){
+          if(host.isConnected&&state.authenticated&&(state.page==='setup'||(state.page==='prepare'&&state.subtabs.prepare==='sim'))){
             workspaceUI=ui;
             workspaceMode=targetMode;
           } else ui.dispose();
         }
       }).catch(showError).finally(()=>{
         workspaceLoading=false;
-        if(state.authenticated&&(state.page==='workspace'||state.page==='simulate')&&!workspaceUI&&!host.isConnected)render();
+        const stillMatches = state.page==='setup' || (state.page==='prepare' && state.subtabs.prepare==='sim');
+        if(state.authenticated&&stillMatches&&!workspaceUI&&!host.isConnected)render();
       });
     }
     $('#refresh').disabled=state.busy;updateLive();return;
   }
-  workspaceUI?.dispose();workspaceUI=null;workspaceMode='';workspaceMode='';
-  if(state.page!=='machine') chatterMonitor.stop();
+  workspaceUI?.dispose();workspaceUI=null;workspaceMode='';
   rememberFields();
   const views={
-    machine:machineView,
+    pendant:()=>pendantView(state,{fmt,date}),
+    run:runView,
+    prepare:programView,
+    inspect:inspectView,
     tools:toolsView,
-    configuration:configurationView,
-    program:programView,
-    files:filesView,
-    firmware:firmwareView,
     agent:()=>agenticView(state,{date}),
-    'setup-sheets':()=>setupSheetsView(state,{fmt,date}),
-    metrology:()=>metrologyView(state,{fmt,date}),
-    pendant:()=>pendantView(state,{fmt}),
+    system:systemView,
   };
-  $('#content').innerHTML=views[state.page]();
+  $('#content').innerHTML=(views[state.page] || views.pendant)();
   restoreFields();
   for(const detail of document.querySelectorAll('.machine-detail-list details')){
     detail.open=drafts.get('machine-'+detail.querySelector('summary').textContent)===true;
@@ -574,18 +745,25 @@ function render() {
   const probingDetail=$('#machine-probing-panel');
   if(probingDetail) probingDetail.open=drafts.get('machine-probing-panel')===true || !!state.probeReview || !!state.probeResult;
   const chatterDetail=$('#machine-chatter-panel');
-  if(chatterDetail) chatterDetail.open=drafts.get('machine-chatter-panel')===true || chatterMonitor.state.running;
+  const activeJobRunning = (state.jobs||[]).some(j=>isActiveJobState(j.state));
+  if(chatterDetail) chatterDetail.open=drafts.get('machine-chatter-panel')===true || chatterMonitor.state.running || activeJobRunning;
   const wdDetail=$('#watchdog-config-details');
   if(wdDetail) wdDetail.open=drafts.get('watchdog-config-details')===true;
+  const pendantMdi=$('#pendant-mdi-details');
+  if(pendantMdi) pendantMdi.open=drafts.get('pendant-mdi-details')===true || !!state.mdiResult;
   for(const b of $('#content').querySelectorAll('button')) { if(state.busy && b.dataset.action!=='halt-machining') b.disabled=true; }
   $('#refresh').disabled=state.busy; updateLive(); syncCameraTimer(); syncGamepad();
-  if(state.page==='machine'){ chatterMonitor.attach(); hydrateCheckpointImages(); }
+  if(state.page==='run'){ chatterMonitor.attach(); hydrateCheckpointImages(); }
+  if(state.page==='inspect' && state.subtabs.inspect==='metrology'){ attachHeatmapInteractions($('#content')); }
 }
 async function loadPage() {
   const generation=++pageLoad, page=state.page;
   try {
-    if(page==='machine') {
-      await readMachine();
+    if(page==='pendant') await readPendant();
+    if(page==='run') {
+      await Promise.all([readMachine(), readJobs()]);
+      if(state.status?.connected && !machiningEnabled() && storageAllowed()) state.files=await api('/files');
+      else if(!state.status?.connected) state.files=[];
       if(['machining','simulator'].includes(state.status?.capability)) {
         await Promise.all([ensureCameraStatus(), readVisionCheckpoints(), readVacuumAndTelemetry(true), chatterMonitor.refreshStatus()]);
       }
@@ -593,19 +771,24 @@ async function loadPage() {
     if(page==='tools') {
       state.profile=await optionalProfile();
       try { await readToolLibrary(); } catch(e) { if(e.status!==404) throw e; }
+      try { state.probeCalibration=await api('/metrology/probe-calibration'); } catch(e) { if(e.status===404) state.probeCalibration=null; }
       if(state.status?.connected) {
         try { state.tools=await api('/tools'); } catch { state.tools=null; }
       } else {
         state.tools=null;
       }
     }
-    if(page==='configuration') { state.configurations=await api('/configuration'); state.profile=await optionalProfile(); }
-    if(page==='files') { await readJobs(); if(state.status?.connected && !machiningEnabled() && storageAllowed()) state.files=await api('/files'); else if(!state.status?.connected) state.files=[]; }
-    if(page==='firmware') state.firmwareOperations=await api('/firmware/operations');
+    if(page==='system') {
+      await Promise.all([
+        api('/configuration').then(c => { state.configurations = c; }).catch(() => {}),
+        optionalProfile().then(p => { state.profile = p; }).catch(() => {}),
+        api('/firmware/operations').then(ops => { state.firmwareOperations = ops; }).catch(() => {}),
+      ]);
+    }
     if(page==='agent') await readAgentPage();
-    if(page==='setup-sheets') await readSetupSheets();
-    if(page==='metrology') await readMetrology();
-    if(page==='pendant') await readPendant();
+    if(page==='inspect') {
+      await Promise.all([readSetupSheets().catch(() => {}), readMetrology().catch(() => {})]);
+    }
     if(generation===pageLoad) render();
   } catch(e) { if(generation===pageLoad) showError(e); }
 }
@@ -673,7 +856,7 @@ async function openJobReview(id) {
       jobReviewError(result.problems.join('\n'));
       return;
     }
-    body.innerHTML=jobReviewSummary(result,fmt);
+    body.innerHTML=jobReviewSummary(result,fmt,state.toolLibrary);
     jobReview=result;
     jobReviewStart.hidden=false;
     jobReviewStart.disabled=false;
@@ -728,9 +911,52 @@ document.addEventListener('drop',event=>{
   if(!$('#job-program').disabled && !state.busy)selectJobFile(event.dataTransfer.files[0]);
 });
 
+const approvalDrawer = $('#approval-drawer');
+function renderApprovalDrawer() {
+  const body = $('#approval-drawer-body');
+  if (!body) return;
+  body.innerHTML = approvalDrawerBody(state.approvals, date);
+}
+function openApprovalDrawer() {
+  renderApprovalDrawer();
+  if (!approvalDrawer.open) approvalDrawer.showModal();
+  $('#approval-drawer-title')?.focus();
+}
+$('#approval-drawer-close')?.addEventListener('click', () => approvalDrawer.close());
+$('#approval-drawer-all')?.addEventListener('click', () => approvalDrawer.close());
+
 const toolDialog = $('#machine-tool-dialog');
 const toolChoice = $('#machine-tool-choice');
 const toolNumber = $('#machine-tool-number');
+function populateMachineToolSelect(suggested) {
+  const cutters = (state.toolLibrary || [])
+    .filter(t => t.number >= 1 && t.number <= 99)
+    .sort((a, b) => a.number - b.number);
+  const probesHtml = `<optgroup label="Probes">
+    <option value="0">Wired Z Probe (T0)</option>
+    <option value="999990">3D Touch Probe (T999990)</option>
+  </optgroup>`;
+  const cribHtml = cutters.length
+    ? `<optgroup label="Tool Library (${cutters.length})">${cutters.map(t => `<option value="${esc(t.number)}">${esc(toolShortLabel(t.number, state.toolLibrary))}</option>`).join('')}</optgroup>`
+    : `<optgroup label="Cutters">${[1,2,3,4,5,6].map(n => `<option value="${n}">T${n}</option>`).join('')}</optgroup>`;
+  toolChoice.innerHTML = `<option value="">Select a tool</option>${probesHtml}${cribHtml}<option value="custom">Enter custom tool # (1–99)</option>`;
+  if (Number.isInteger(suggested)) {
+    const str = String(suggested);
+    if (Array.from(toolChoice.options).some(o => o.value === str)) {
+      toolChoice.value = str;
+      toolNumber.value = '';
+    } else if (suggested >= 1 && suggested <= 99) {
+      toolChoice.value = 'custom';
+      toolNumber.value = str;
+    } else {
+      toolChoice.value = '';
+      toolNumber.value = '';
+    }
+  } else {
+    toolChoice.value = '';
+    toolNumber.value = '';
+  }
+}
 function chosenMachineTool() {
   if (toolChoice.value === 'custom') return toolNumber.valueAsNumber;
   return toolChoice.value === '' ? NaN : Number(toolChoice.value);
@@ -744,7 +970,7 @@ function refreshMachineToolDialog() {
   const valid = Number.isInteger(tool) && (custom ? tool >= 1 && tool <= 99 : toolChoice.value !== '');
   const detail = $('#machine-tool-detail');
   detail.hidden = !valid;
-  detail.textContent = installed ? toolName(tool)+' is already installed.' : 'Check that the path to the tool change position is clear.';
+  detail.textContent = installed ? toolName(tool, state.toolLibrary)+' is already installed.' : 'Check that the path to the tool change position is clear.';
   const ready = state.status?.connected && !state.status.stale && state.status.report?.state==='Idle';
   $('#machine-tool-submit').disabled = state.busy || !ready || !valid || installed;
 }
@@ -762,7 +988,7 @@ $('#machine-tool-form').addEventListener('submit',event=>{
   toolDialog.close();
   runAction(async()=>{
     await api('/machining/cutter','POST',{tool,confirmed:true});
-    await (state.page==='files'?readJobs():readMachine());
+    await (state.page==='run'?Promise.all([readJobs(),readMachine()]):readMachine());
   });
 });
 const restartDialog = $('#job-restart-dialog');
@@ -1099,11 +1325,24 @@ document.addEventListener('click',event=>{
     return;
   }
   if(action==='select-machine-tool'){
-    const suggested=Number(b.dataset.toolNumber);
-    toolChoice.value=suggested>=1 && suggested<=6?String(suggested):suggested>6 && suggested<=99?'custom':'';
-    toolNumber.value=toolChoice.value==='custom'?String(suggested):'';
+    const suggested=b.dataset.toolNumber != null ? Number(b.dataset.toolNumber) : NaN;
+    populateMachineToolSelect(Number.isInteger(suggested) ? suggested : null);
     refreshMachineToolDialog();
     toolDialog.showModal();
+    return;
+  }
+  if(action==='open-approval-drawer'){openApprovalDrawer();return;}
+  if(action==='set-subtab'){
+    const group=b.dataset.group, tab=b.dataset.tab;
+    if(group && tab) {
+      state.subtabs[group]=tab;
+      render();
+    }
+    return;
+  }
+  if(action==='set-tool-filter'){
+    state.toolFilter=b.dataset.filter||'all';
+    render();
     return;
   }
 
@@ -1113,15 +1352,62 @@ document.addEventListener('click',event=>{
     const raw = $('#program-text')?.value ?? state.programText ?? '';
     state.programText = raw;
     state.pendingSimProgram = raw.trim() ? raw : null;
-    location.hash = '#simulate';
+    state.subtabs.prepare = 'sim';
+    location.hash = '#prepare?tab=sim';
+    render();
     return;
   }
   if(action==='show-config') {state.selectedConfig=state.configurations.find(c=>c.id===b.dataset.id);render();return;}
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
+  if(action==='close-flight-recording') {state.selectedRecording=null;render();return;}
+  if(action==='export-fai-csv'||action==='export-fai-md') {
+    const rep=(state.faiReports||[]).find(r=>r.id===b.dataset.reportId);
+    if(!rep) return;
+    const rows=rep.features||rep.results||[];
+    if(action==='export-fai-csv') {
+      const lines=['feature,kind,nominal_mm,measured_mm,deviation_mm,tol_minus_mm,tol_plus_mm,passed,suggested_radial_comp_mm'];
+      for(const r of rows) {
+        lines.push([JSON.stringify(r.name||r.id||''),r.kind||'',r.nominal_mm??'',r.measured_mm??'',r.deviation_mm??'',r.tolerance_minus_mm??'',r.tolerance_plus_mm??'',r.pass?'PASS':'FAIL',r.suggested_radial_comp_mm??''].join(','));
+      }
+      saveFile(`fai-${(rep.part_number||rep.id||'report').replace(/[^a-zA-Z0-9_-]/g,'_')}.csv`, lines.join('\n')+'\n', 'text/csv');
+    } else {
+      const total=(rep.pass_count??0)+(rep.fail_count??0) || rows.length;
+      const md=[
+        `# First-Article Inspection: ${rep.name||'FAI Report'}`,
+        `- Part: ${rep.part_number||'—'}`,
+        `- Result: ${rep.passed?'PASS':'FAIL'} (${rep.pass_count??0}/${total})`,
+        `- Measured: ${date(rep.completed_at||rep.created_at)}`,
+        '',
+        '| Feature | Nominal (mm) | Measured (mm) | Deviation (mm) | Status | Radial Comp (mm) |',
+        '| :--- | ---: | ---: | ---: | :---: | ---: |',
+        ...rows.map(r=>`| ${r.name||r.id||''} | ${fmt(r.nominal_mm,3)} | ${fmt(r.measured_mm,3)} | ${fmt(r.deviation_mm,4)} | ${r.pass?'PASS':'FAIL'} | ${r.suggested_radial_comp_mm!=null?fmt(r.suggested_radial_comp_mm,4):'—'} |`),
+      ].join('\n')+'\n';
+      saveFile(`fai-${(rep.part_number||rep.id||'report').replace(/[^a-zA-Z0-9_-]/g,'_')}.md`, md, 'text/markdown');
+    }
+    return;
+  }
+  if(action==='fai-add-feature') {
+    let list; try { list = JSON.parse(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON); } catch { list = []; }
+    if (!Array.isArray(list)) list = [];
+    list.push(blankFaiFeature(list.length + 1));
+    state.faiFeaturesDraft = JSON.stringify(list, null, 2);
+    render();
+    return;
+  }
+  if(action==='fai-remove-feature') {
+    let list; try { list = JSON.parse(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON); } catch { list = []; }
+    const idx = Number(b.dataset.index);
+    if (Array.isArray(list) && list.length > 1 && idx >= 0 && idx < list.length) {
+      list.splice(idx, 1);
+      state.faiFeaturesDraft = JSON.stringify(list, null, 2);
+      render();
+    }
+    return;
+  }
   if(action==='refresh-camera') {refreshCameraSnapshot();return;}
   if(action==='clear-probe-review') {state.probeReview=null;render();return;}
   if(action==='clear-surface-review') {state.surfaceMapReview=null;render();return;}
-  if(action==='load-sample-fai') {state.faiFeaturesDraft=SAMPLE_FAI_FEATURES_JSON;const ta=$('#fai-features-json');if(ta)ta.value=SAMPLE_FAI_FEATURES_JSON;return;}
+  if(action==='load-sample-fai') {state.faiFeaturesDraft=SAMPLE_FAI_FEATURES_JSON;render();return;}
   if(action==='copy-warped-gcode') {if(state.surfaceWarpResult?.program)copyText(state.surfaceWarpResult.program);return;}
   if(action==='download-warped-gcode') {if(state.surfaceWarpResult?.program)saveFile('warped-autolevel.nc',state.surfaceWarpResult.program,'text/plain');return;}
   if(action==='use-measured-skew') {
@@ -1136,6 +1422,16 @@ document.addEventListener('click',event=>{
   if(action==='download-rotated-gcode') {if(state.gcodeRotateResult?.program)saveFile('rotated-xy.nc',state.gcodeRotateResult.program,'text/plain');return;}
   if(action==='open-restart-job') {openRestartModal(b.dataset.id||'');return;}
   if(action==='open-restart-program') {openRestartModal('');return;}
+  if(action==='toggle-probe-cal') {
+    state.probeCalOpen=!state.probeCalOpen;
+    render();
+    return;
+  }
+  if(action==='close-probe-cal') {
+    state.probeCalOpen=false;
+    render();
+    return;
+  }
   if(action==='new-tool-def') {
     const used=new Set((state.toolLibrary||[]).map(t=>t.number));
     let next=1; while(used.has(next)&&next<99) next++;
@@ -1180,6 +1476,17 @@ document.addEventListener('click',event=>{
     if(action==='save-profile') {state.profile=await api('/profile','POST',{configuration_id:b.dataset.id});notify('Machine profile saved.');}
     if(action==='input-sample') {try {state.input=await api(`/input-checks/${state.input.id}/samples`,'POST',{state:b.dataset.state});} catch(e) {state.input=await api(`/input-checks/${state.input.id}`);throw e;}state.profile=await optionalProfile();}
     if(action==='inspect'||action==='preflight') {state.program=null;if(!state.programText.trim())throw new Error('Choose a G-code file or paste a program first.');if(new Blob([state.programText]).size>33554432)throw new Error('Programs must be no larger than 32 MiB.');state.program=await api(`/gcode/${action}`,'POST',state.programText,true);}
+    if(action==='open-job-in-prepare'){
+      const res=await fetch(`/files/content?path=${encodeURIComponent(b.dataset.path)}`,{headers:headers(),credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
+      if(!res.ok){const error=await res.json().catch(()=>({}));throw new Error(error.error||`Failed to load job (${res.status})`);}
+      const gcode=await res.text();
+      state.programText=gcode;
+      state.programName=b.dataset.name||b.dataset.path.split('/').pop()||'program.nc';
+      state.pendingSimProgram=gcode;
+      state.subtabs.prepare='sim';
+      location.hash='#prepare?tab=sim';
+      return;
+    }
     if(action==='download-file') await downloadFile(b.dataset.path,b.dataset.name);
     if(action==='delete-file' && await confirmAction('Delete the uploaded file?',b.dataset.path)) {await api(`/files?path=${encodeURIComponent(b.dataset.path)}`,'DELETE');state.upload=null;state.files=await api('/files');notify('Owned file deleted.');}
     if(action==='review-job')await openJobReview(b.dataset.id);
@@ -1191,17 +1498,20 @@ document.addEventListener('click',event=>{
       }
     }
     if(action==='finish-cutter'){
-      const probe=isProbeTool(state.machining?.cutter?.result?.tool);
-      if(await confirmAction(probe?'Measure the probe?':'Measure the cutter?',probe?'Confirm the probe is seated.':'Confirm the cutter is seated.')){
+      const activeJob=(state.jobs||[]).find(j=>j.state==='tool_change_wait');
+      const target=resolveWaitingTool(activeJob, state.machining, state.status);
+      const probe=isProbeTool(target);
+      const label=target!=null?toolName(target, state.toolLibrary):(probe?'probe':'cutter');
+      if(await confirmAction(`Measure ${label}?`,probe?'Confirm the probe is seated.':'Confirm the cutter is seated.')){
         await api('/machining/cutter/continue','POST',{confirmed:true});
-        await readJobs();
+        await Promise.all([readJobs(), readMachine()]);
       }
     }
     if(action==='calibrate-machine-tool'){
       const tool=state.status?.report?.tool?.[0];
-      if(await confirmAction('Calibrate '+toolName(tool)+'?','Check that the path to the tool setter is clear.')){
+      if(await confirmAction('Calibrate '+toolName(tool, state.toolLibrary)+'?','Check that the path to the tool setter is clear.')){
         await api('/machining/tools/calibrate','POST',{tool,confirmed:true});
-        await (state.page==='files'?readJobs():readMachine());
+        await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
       }
     }
     if(action.startsWith('manual-')){
@@ -1223,9 +1533,10 @@ document.addEventListener('click',event=>{
       const verb=action==='approve-proposal'?'approve':'reject';
       await api(`/approvals/${encodeURIComponent(id)}/${verb}`,'POST',{decided_by:'operator',note});
       await readAgentPage();
+      if(approvalDrawer.open) renderApprovalDrawer();
       notify(verb==='approve'?'Proposal approved and dispatched.':'Proposal rejected.');
     }
-    if(action==='refresh-approvals') { await readAgentPage(); }
+    if(action==='refresh-approvals') { await readAgentPage(); if(approvalDrawer.open) renderApprovalDrawer(); }
     if(action==='delete-tool-def'){
       const num=Number(b.dataset.toolNumber);
       if(await confirmAction(`Delete T${num}?`,'Remove this cutter definition from the CNCdeck tool library?')){
@@ -1235,20 +1546,22 @@ document.addEventListener('click',event=>{
         notify(`Deleted T${num} from tool library.`);
       }
     }
-    if(action==='import-tool-library'){
-      const file=$('#tl-import-file')?.files?.[0];
+    if(action==='preview-import-tool-library'||action==='import-tool-library'){
+      const isDryRun = action==='preview-import-tool-library';
+      const file=$('#tl-import-file')?.files?.[0] || state.toolImportFile;
       if(!file) throw new Error('Choose a .json, .camtools, .tools, or .csv file first.');
+      state.toolImportFile = file;
       const mode=$('#tl-import-mode')?.value||'merge';
       const numbering=$('#tl-import-numbering')?.value||'preserve';
       const autoAssign=$('#tl-import-auto-assign')?.checked ?? true;
       state.toolImportAutoAssign=autoAssign;
-      if(mode==='replace' && !await confirmAction('Replace all cutters?','Existing cutters T1–T99 will be replaced by the imported file. Built-in probes T0 and T999990 are kept.')) return;
+      if(!isDryRun && mode==='replace' && !await confirmAction('Replace all cutters?','Existing cutters T1–T99 will be replaced by the imported file. Built-in probes T0 and T999990 are kept.')) return;
       const params=new URLSearchParams({
         filename:file.name||'tools',
         mode,
         numbering,
         auto_assign_numbers:autoAssign?'true':'false',
-        dry_run:'false',
+        dry_run:isDryRun?'true':'false',
       });
       const res=await fetch('/tool-library/import?'+params.toString(),{
         method:'POST',
@@ -1262,13 +1575,21 @@ document.addEventListener('click',event=>{
       const text=await res.text();
       let data; try{data=JSON.parse(text);}catch{data=null;}
       if(!res.ok){const error=new Error(data?.error||text.trim()||`Import failed (${res.status})`);error.status=res.status;throw error;}
-      state.toolImportResult=data;
       state.toolImportOpen=true;
-      await readToolLibrary();
-      const imported=Number(data?.imported||0), created=Number(data?.created||0), updated=Number(data?.updated||0), skipped=Number(data?.skipped||0);
-      const parts=[`${created} created`,`${updated} updated`];
-      if(skipped>0) parts.push(`${skipped} skipped`);
-      notify(`Imported ${imported} tool${imported===1?'':'s'} (${parts.join(', ')}).`);
+      if(isDryRun){
+        state.toolImportPreview=data;
+        state.toolImportResult=null;
+        notify(`Dry run parsed ${Number(data?.imported||0)} tool(s). Review below before confirming.`);
+      } else {
+        state.toolImportPreview=null;
+        state.toolImportFile=null;
+        state.toolImportResult=data;
+        await readToolLibrary();
+        const imported=Number(data?.imported||0), created=Number(data?.created||0), updated=Number(data?.updated||0), skipped=Number(data?.skipped||0);
+        const parts=[`${created} created`,`${updated} updated`];
+        if(skipped>0) parts.push(`${skipped} skipped`);
+        notify(`Imported ${imported} tool${imported===1?'':'s'} (${parts.join(', ')}).`);
+      }
     }
     if(action==='export-tool-library'){
       const format=b.dataset.format||'json';
@@ -1344,11 +1665,43 @@ document.addEventListener('click',event=>{
       if(state.surfaceMaps.length)state.selectedSurfaceMapId=state.surfaceMaps[0].id;
       notify('Z surface map completed.');
     }
+    if(action==='push-op-stock'){
+      const sx=Number(b.dataset.stockX), sy=Number(b.dataset.stockY), sz=Number(b.dataset.stockZ);
+      if(!(sx>0 && sy>0 && sz>0)) throw new Error('Operation stock dimensions must be positive.');
+      const ws=await api('/workspace');
+      ws.stock.size=[sx,sy,sz];
+      await api('/workspace','PUT',ws);
+      location.hash='#setup';
+      notify(`Updated Setup & Stock dimensions to ${sx} × ${sy} × ${sz} mm.`);
+    }
+    if(action==='inspect-flight-recording'){
+      const jobId=b.dataset.jobId;
+      if(!jobId) return;
+      state.selectedRecording=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}`);
+    }
+    if(action==='apply-fai-wear-comp'){
+      const selEl=b.dataset.toolSelect ? document.getElementById(b.dataset.toolSelect) : null;
+      const toolNum=Number(selEl ? selEl.value : b.dataset.toolNumber);
+      const radialComp=Number(b.dataset.radialComp);
+      if(!Number.isInteger(toolNum) || toolNum<1 || toolNum>99 || !Number.isFinite(radialComp)) throw new Error('Select a valid cutter T1–T99 to apply radial wear compensation.');
+      const def=findLibraryTool(toolNum, state.toolLibrary);
+      if(!def) throw new Error(`T${toolNum} is not in the Tool Library.`);
+      const nextDia=Number((Number(def.diameter_mm) + radialComp * 2).toFixed(4));
+      if(nextDia<=0.05) throw new Error('Resulting effective tool diameter would be invalid.');
+      if(!await confirmAction(`Apply radial wear comp to T${toolNum}?`, `Update ${def.name} effective diameter from ${def.diameter_mm.toFixed(4)} mm to ${nextDia.toFixed(4)} mm (radial Δ ${radialComp>=0?'+':''}${radialComp.toFixed(4)} mm)?`)) return;
+      await api(`/tool-library/${encodeURIComponent(toolNum)}`,'PUT',{...def, diameter_mm: nextDia});
+      await readToolLibrary();
+      notify(`Updated T${toolNum} effective diameter to ${nextDia.toFixed(4)} mm.`);
+    }
     if(action==='pendant-hold'){
-      const res=await api('/machining/overrides/feed','POST',{percent:10});
-      state.overrideSliders.feed=res?.reported_percent ?? 10;
+      await api('/control/hold','POST');
       state.status=await api('/status');
-      notify('Feed override dropped to 10% hold crawl.');
+      notify('Feed hold (!) sent.');
+    }
+    if(action==='pendant-resume'){
+      await api('/control/resume','POST');
+      state.status=await api('/status');
+      notify('Cycle resume (~) sent.');
     }
   });
 });
@@ -1367,15 +1720,55 @@ document.addEventListener('toggle',event=>{
   if(detail.id==='watchdog-config-details'){
     drafts.set('watchdog-config-details',detail.open);
   }
+  if(detail.id==='pendant-mdi-details'){
+    drafts.set('pendant-mdi-details',detail.open);
+  }
   if(detail.id==='tool-import-panel'){
     state.toolImportOpen=detail.open;
   }
 },true);
 document.addEventListener('change',event=>{
   const t=event.target;
+  if(t.id==='chatter-flutes') t.dataset.userEdited='1';
   if(chatterMonitor.handleInputOrChange(t,'change')) return;
+  if(t.dataset?.faiField){
+    const builder=$('#fai-visual-builder');
+    if(builder){
+      let list; try { list = JSON.parse(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON); } catch { list = []; }
+      if(!Array.isArray(list)) list = [];
+      const rows=[...builder.querySelectorAll('[data-fai-row]')];
+      const next=rows.map((row, idx)=>{
+        const prev=list[idx] || blankFaiFeature(idx + 1);
+        const val=k=>row.querySelector(`[data-fai-field="${k}"]`)?.value ?? '';
+        const kind=val('kind') || prev.kind || 'bore_diameter';
+        const nominal=Number(val('nominal_mm'));
+        const tolP=Number(val('tolerance_plus_mm'));
+        const tolM=Number(val('tolerance_minus_mm'));
+        const wcs=val('wcs') || prev.probe_spec?.wcs || 'G54';
+        const axis=val('axis') || prev.probe_spec?.axis || 'X';
+        return {
+          ...prev,
+          id: prev.id || `feat-${idx+1}`,
+          name: val('name') || `Feature ${idx+1}`,
+          kind,
+          nominal_mm: Number.isFinite(nominal) ? nominal : 20,
+          tolerance_plus_mm: Number.isFinite(tolP) ? tolP : 0.05,
+          tolerance_minus_mm: Number.isFinite(tolM) ? tolM : 0.05,
+          probe_spec: buildFaiProbeSpecFromRow(kind, Number.isFinite(nominal) ? nominal : 20, wcs, axis),
+        };
+      });
+      state.faiFeaturesDraft=JSON.stringify(next, null, 2);
+      const ta=$('#fai-features-json');
+      if(ta) ta.value=state.faiFeaturesDraft;
+      if(t.dataset.faiField==='kind') render();
+    }
+    return;
+  }
   if(t.id==='tl-import-auto-assign'){
     state.toolImportAutoAssign=t.checked;
+  }
+  if(t.id==='tl-import-file'||t.id==='tl-import-mode'||t.id==='tl-import-numbering'){
+    state.toolImportPreview=null;
   }
   if(t.id==='tl-kind'){
     const det=$('#tl-threadmill-details');
@@ -1417,18 +1810,38 @@ document.addEventListener('change',async event=>{
 });
 document.addEventListener('input',event=>{
   const t=event.target;
+  if(t.id==='chatter-flutes') t.dataset.userEdited='1';
   if(chatterMonitor.handleInputOrChange(t,'input')) return;
+  if(t.id==='tl-search'){
+    const pos=t.selectionStart;
+    state.toolSearch=t.value;
+    render();
+    const inp=$('#tl-search');
+    if(inp){inp.focus();if(pos!=null)inp.setSelectionRange(pos,pos);}
+    return;
+  }
   if(t.id==='program-text'){state.programText=t.value;state.programName='Pasted program';state.program=null;if($('#program-result'))$('#program-result').innerHTML=programResult(null);}
   if(t.id==='override-feed-slider'){state.overrideSliders.feed=Number(t.value);const el=$('#override-feed-slider-val');if(el)el.textContent=`${t.value}%`;}
   if(t.id==='override-spindle-slider'){state.overrideSliders.spindle=Number(t.value);const el=$('#override-spindle-slider-val');if(el)el.textContent=`${t.value}%`;}
 });
+function applyHashRoute() {
+  const route = resolveRoute(location.hash);
+  state.page = route.page;
+  if (route.sub && state.subtabs[route.page] !== undefined) {
+    state.subtabs[route.page] = route.sub;
+  }
+}
 $('#refresh').addEventListener('click',()=>runAction(async()=>{state.status=await api('/status?refresh=true');state.offline=false;await loadPage();}));
-window.addEventListener('hashchange',()=>{state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'machine';clearMessages();render();if(state.authenticated)loadPage();});
+window.addEventListener('hashchange',()=>{applyHashRoute();clearMessages();render();if(state.authenticated)loadPage();});
 $('#login-form').addEventListener('submit',async event=>{event.preventDefault();state.token=$('#token').value;$('#token').value='';clearMessages();try{await connect();}catch(e){showError(e);}});
 $('#lock').addEventListener('click',()=>{state.status=null;state.readiness=null;state.tools=null;state.profile=null;showLogin();});
 
 async function connect() {
   state.status=await api('/status');state.authenticated=true;state.offline=false;$('#login').hidden=true;$('#content').hidden=false;$('#lock').hidden=!authRequired;
+  await Promise.all([
+    readToolLibrary().catch(()=>{}),
+    api('/jobs').then(j=>{if(Array.isArray(j))state.jobs=j;}).catch(()=>{}),
+  ]);
   render();await loadPage();refreshAgentOverview();eventsAbort?.abort();eventsAbort=new AbortController();followEvents(eventsAbort.signal);addEvent('Connected to the CNCdeck daemon.');
 }
 async function followEvents(signal) {
@@ -1446,7 +1859,10 @@ async function followEvents(signal) {
           else if(['connected','disconnected','job','operation','input-check','configuration','file_verified','firmware'].includes(e.kind)){
             addEvent(`${e.kind.replaceAll('-',' ')}${e.data?.state?' · '+e.data.state:''}${e.data?.error?' · '+e.data.error:''}`,e.at);
             if(e.kind==='connected'||e.kind==='disconnected'){
-              api('/status').then(st=>{state.status=st;state.offline=false;updateLive();if(!state.busy&&['machine','pendant','tools','files'].includes(state.page))loadPage();}).catch(()=>{});
+              api('/status').then(st=>{state.status=st;state.offline=false;updateLive();if(!state.busy&&['run','pendant','tools','system'].includes(state.page))loadPage();}).catch(()=>{});
+            }
+            if(e.kind==='job'){
+              api('/jobs').then(j=>{if(Array.isArray(j)){state.jobs=j;updateGlobalRunBar();if(state.page==='run'&&!state.busy)render();}}).catch(()=>{});
             }
           }
           else if(e.kind==='approval_created'||e.kind==='approval_updated'){
@@ -1455,6 +1871,7 @@ async function followEvents(signal) {
               if(!Array.isArray(list))return;
               state.approvals=list;
               updateApprovalBadge(list);
+              if(approvalDrawer.open) renderApprovalDrawer();
               if((state.page==='agent'||state.page==='pendant')&&!state.busy)render();
             }).catch(()=>{});
           }
@@ -1465,11 +1882,14 @@ async function followEvents(signal) {
           }
           else if(e.kind==='tool_library'){
             addEvent('tool library updated',e.at);
-            if(state.page==='tools'&&!state.busy&&!state.toolDraft)readToolLibrary().then(()=>render()).catch(()=>{});
+            readToolLibrary().then(()=>{
+              updateLive();
+              if(state.page==='tools'&&!state.busy&&!state.toolDraft)render();
+            }).catch(()=>{});
           }
           else if(e.kind==='setup_sheet'||e.kind==='setup_sheet_deleted'){
             addEvent(e.kind==='setup_sheet_deleted'?'setup sheet deleted':'setup sheet updated',e.at);
-            if(state.page==='setup-sheets'&&!state.busy&&!state.setupSheetDraft)readSetupSheets().then(()=>render()).catch(()=>{});
+            if(state.page==='inspect'&&state.subtabs.inspect==='sheets'&&!state.busy&&!state.setupSheetDraft)readSetupSheets().then(()=>render()).catch(()=>{});
           }
         }
       }
@@ -1481,10 +1901,26 @@ function filesDisplayState() {
   const status=state.status;
   return JSON.stringify([state.jobs,state.machining,status?.connected,status?.stale,status?.report?.state,status?.report?.tool]);
 }
+function editingFormInsideContent() {
+  const active = document.activeElement;
+  if (!active || !$('#content')?.contains(active)) return false;
+  return ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+}
+function pendantDisplayState() {
+  const s = state.status;
+  return JSON.stringify([
+    s?.connected, s?.stale, s?.report?.state, s?.report?.tool?.[0],
+    state.readiness?.homed, state.vacuum?.ext_on,
+    state.approvals.filter(p => p.state === 'pending').map(p => p.id),
+    state.machining?.cutter?.state,
+    (state.jobs || []).find(j => isActiveJobState(j.state))?.state,
+  ]);
+}
 async function poll() {
   if(state.authenticated)try{
     const oldMachine=machineDisplayState();
-    const oldFiles=state.page==='files'?filesDisplayState():null;
+    const oldFiles=state.page==='run'?filesDisplayState():null;
+    const oldPendant=state.page==='pendant'?pendantDisplayState():null;
     state.status=await api('/status');
     state.offline=false;
     updateLive();
@@ -1497,28 +1933,30 @@ async function poll() {
         if(latest.state!=='completed')showError(new Error(latest.error||latest.state));
       }
     }
-    if(state.page==='machine' && !state.busy){
+    if(state.page==='run' && !state.busy){
       const oldVac=JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active]);
-      await readMachine();
+      await Promise.all([readMachine(), readJobs()]);
       if(['machining','simulator'].includes(state.status?.capability)){
         await readVacuumAndTelemetry(false);
-        updateTelemetryCharts(state);
+        updateTelemetryCharts(state, time);
       }
-      if(state.page==='machine'&&!state.busy&&(oldMachine!==machineDisplayState()||oldVac!==JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active])))render();
-    }
-    if(state.page==='pendant' && !state.busy && !contJogActive){
-      const oldPendant=JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]);
+      updateGlobalRunBar();
+      if(state.page==='run'&&!state.busy&&!editingFormInsideContent()&&(oldMachine!==machineDisplayState()||oldFiles!==filesDisplayState()||oldVac!==JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active])))render();
+    } else if(state.page==='pendant' && !state.busy && !contJogActive){
       await readPendant();
-      if(state.page==='pendant'&&!state.busy&&!contJogActive&&oldPendant!==JSON.stringify([state.vacuum?.ext_on,state.approvals.filter(p=>p.state==='pending').map(p=>p.id),state.status?.report?.state]))render();
-    }
-    if(state.page==='files'&&machiningEnabled()&&!state.busy){
-      await readJobs();
-      if(state.page==='files'&&!state.busy&&oldFiles!==filesDisplayState())render();
+      updateGlobalRunBar();
+      if(state.page==='pendant'&&!state.busy&&!contJogActive&&!editingFormInsideContent()&&oldPendant!==pendantDisplayState())render();
+    } else if(!state.busy && (state.jobs||[]).some(j=>isActiveJobState(j.state))) {
+      await Promise.all([
+        api('/jobs').then(j=>{if(Array.isArray(j))state.jobs=j;}).catch(()=>{}),
+        api('/telemetry?limit=30').then(t=>{state.telemetry=t;}).catch(()=>{}),
+      ]);
+      updateGlobalRunBar();
     }
   }catch(e){state.offline=true;if(state.authenticated)updateLive();}
   setTimeout(poll,2000);
 }
 window.addEventListener('pagehide',()=>{stopCameraTimer();chatterMonitor.stop();gamepadController.stop();eventsAbort?.abort();});
-state.page=pages[location.hash.slice(1)]?location.hash.slice(1):'machine';render();
+applyHashRoute();render();
 try {const config=await api('/ui/config');authRequired=config.authentication_required;if(authRequired)showLogin();else await connect();}catch(e){showError(e);}
 poll();

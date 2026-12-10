@@ -327,6 +327,8 @@ func (p *peer) handle(f protocol.Frame) {
 			p.s.mu.Lock()
 			if p.s.playing {
 				p.s.state = "Run"
+			} else if p.s.state == "Hold" {
+				p.s.state = "Idle"
 			}
 			p.s.mu.Unlock()
 			p.status()

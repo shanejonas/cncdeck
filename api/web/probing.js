@@ -2,15 +2,15 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
-const WCS_OPTIONS = ['G54', 'G55', 'G56', 'G57', 'G58', 'G59'];
-const ROUTINES = [
-  ['z_surface', 'Z surface'],
-  ['xy_corner', 'XY corner'],
+export const WCS_OPTIONS = ['G54', 'G55', 'G56', 'G57', 'G58', 'G59'];
+export const ROUTINES = [
+  ['xy_corner', 'XYZ corner (Z + X + Y)'],
+  ['z_surface', 'Z height only'],
   ['bore_center', 'Bore center (inside)'],
   ['boss_center', 'Boss center (outside)'],
   ['web_pocket', 'Web / Pocket center'],
 ];
-const CORNERS = [
+export const CORNERS = [
   ['front_left', 'Front-left (−X, −Y)'],
   ['front_right', 'Front-right (+X, −Y)'],
   ['back_left', 'Back-left (−X, +Y)'],
@@ -19,9 +19,10 @@ const CORNERS = [
 
 export function defaultProbeForm() {
   return {
-    routine: 'z_surface',
+    routine: 'xy_corner',
     wcs: 'G54',
     set_origin: true,
+    auto_stage: false,
     corner: 'front_left',
     axis: 'X',
     feature: 'pocket',
@@ -43,11 +44,16 @@ export function buildProbeSpec(form) {
     const raw = data.get(key);
     return raw === null || raw === '' ? 0 : Number(raw);
   };
-  const routine = String(data.get('routine') || 'z_surface');
+  const routine = String(data.get('routine') || 'xy_corner');
+  const rawWCS = String(data.get('wcs') || 'G54');
+  const dontStore = rawWCS === 'none';
+  const hasSetOriginCheckbox = form.querySelector('input[name="set_origin"]') != null;
+  const setOrigin = hasSetOriginCheckbox ? (data.get('set_origin') === 'on') : !dontStore;
   const spec = {
     routine,
-    wcs: String(data.get('wcs') || 'G54'),
-    set_origin: data.get('set_origin') === 'on',
+    wcs: dontStore ? 'G54' : rawWCS,
+    set_origin: setOrigin,
+    auto_stage: data.get('auto_stage') === 'on',
     probe_depth_mm: num('probe_depth_mm'),
     clearance_mm: num('clearance_mm'),
     search_distance_mm: num('search_distance_mm'),
@@ -182,9 +188,225 @@ function mdiPanel(state, date) {
   </section>`;
 }
 
-function probeRoutineFields(pf) {
-  const r = pf.routine || 'z_surface';
+export function probeRoutineDiagramSVG(routine = 'z_surface', opts = {}) {
+  const r = ROUTINES.some(([id]) => id === routine) ? routine : 'z_surface';
+  const corner = CORNERS.some(([id]) => id === opts?.corner) ? opts.corner : 'front_left';
+  const axis = String(opts?.axis || 'X').toUpperCase() === 'Y' ? 'Y' : 'X';
+  const feature = opts?.feature === 'web' ? 'web' : 'pocket';
+  const markerId = `probe-arr-${r}-${corner}-${axis}-${feature}`;
+
+  const defs = `<defs>
+    <marker id="${markerId}" viewBox="0 0 8 8" refX="6.5" refY="4" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M1 1.2 L7 4 L1 6.8 Z" fill="#64e3a4"/>
+    </marker>
+  </defs>`;
+  const frame = `<rect x="0.5" y="0.5" width="259" height="111" rx="6" fill="#101013" stroke="#363639" stroke-width="1"/>`;
+  const compass = `<g stroke="#706d68" stroke-width="1">
+    <line x1="12" y1="100" x2="25" y2="100"/>
+    <line x1="12" y1="100" x2="12" y2="87"/>
+  </g>
+  <text x="28" y="102.5" fill="#9a9690" font-size="7" font-family="monospace">+X</text>
+  <text x="9.5" y="83.5" fill="#9a9690" font-size="7" font-family="monospace">+Y</text>`;
+
+  let headerLeft = 'TOP VIEW';
+  let headerRight = '';
+  let body = '';
+  let ariaLabel = 'Probing routine diagram';
+
   if (r === 'z_surface') {
+    headerLeft = 'SIDE VIEW · Z';
+    headerRight = 'Start 5–10 mm above top';
+    ariaLabel = 'Z surface probing diagram: stylus hovering 5 to 10 mm above stock top with downward probe arrow';
+    body = `
+      <rect x="52" y="74" width="156" height="28" rx="2" fill="#29231b" stroke="#8a7452" stroke-width="1.2"/>
+      <line x1="52" y1="74" x2="208" y2="74" stroke="#ff8a36" stroke-width="2.4"/>
+      <text x="130" y="92" text-anchor="middle" fill="#b4a080" font-size="8.5" font-family="monospace">STOCK TOP</text>
+      <rect x="118" y="19" width="24" height="13" rx="2" fill="#2b2e35" stroke="#767c87" stroke-width="1.1"/>
+      <line x1="130" y1="32" x2="130" y2="46" stroke="#cbd5e1" stroke-width="2"/>
+      <circle cx="130" cy="49" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+      <line x1="130" y1="55" x2="130" y2="70" stroke="#64e3a4" stroke-width="1.7" marker-end="url(#${markerId})"/>
+      <circle cx="130" cy="74" r="2.6" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.9"/>
+      <line x1="142" y1="49" x2="156" y2="49" stroke="#706d68" stroke-width="0.9" stroke-dasharray="2 2"/>
+      <line x1="142" y1="74" x2="156" y2="74" stroke="#706d68" stroke-width="0.9" stroke-dasharray="2 2"/>
+      <line x1="152" y1="50" x2="152" y2="73" stroke="#9a9690" stroke-width="0.9"/>
+      <text x="158" y="64" fill="#b4b0aa" font-size="8" font-family="monospace">5–10 mm</text>
+      <text x="108" y="69" text-anchor="end" fill="#ff8a36" font-size="8" font-weight="700" font-family="monospace">Z0</text>
+    `;
+  } else if (r === 'xy_corner') {
+    const isLeft = corner === 'front_left' || corner === 'back_left';
+    const isFront = corner === 'front_left' || corner === 'front_right';
+    const cornerLabel = CORNERS.find(([id]) => id === corner)?.[1] || corner;
+    headerLeft = 'TOP VIEW · XY';
+    headerRight = cornerLabel;
+    ariaLabel = `XY corner probing diagram for ${cornerLabel}`;
+
+    const sx = 84;
+    const sy = 32;
+    const sw = 92;
+    const sh = 48;
+    const cx = isLeft ? sx : sx + sw;
+    const cy = isFront ? sy + sh : sy;
+    const px = isLeft ? cx - 22 : cx + 22;
+    const py = isFront ? cy + 15 : cy - 15;
+    const xEdgeEnd = isLeft ? cx + 34 : cx - 34;
+    const yEdgeEnd = isFront ? cy - 26 : cy + 26;
+    const xTouchY = isFront ? cy - 16 : cy + 16;
+    const xTouchStart = px;
+    const xTouchEnd = isLeft ? cx - 4 : cx + 4;
+    const yTouchX = isLeft ? cx + 20 : cx - 20;
+    const yTouchStart = py;
+    const yTouchEnd = isFront ? cy + 4 : cy - 4;
+
+    body = `
+      <rect x="${sx}" y="${sy}" width="${sw}" height="${sh}" rx="2" fill="#29231b" stroke="#8a7452" stroke-width="1.2"/>
+      <text x="${sx + sw / 2}" y="${sy + sh / 2 + 3}" text-anchor="middle" fill="#b4a080" font-size="8.5" font-family="monospace">STOCK</text>
+      <line x1="${cx}" y1="${cy}" x2="${xEdgeEnd}" y2="${cy}" stroke="#ff8a36" stroke-width="2.6"/>
+      <line x1="${cx}" y1="${cy}" x2="${cx}" y2="${yEdgeEnd}" stroke="#ff8a36" stroke-width="2.6"/>
+      <circle cx="${cx}" cy="${cy}" r="4.2" fill="none" stroke="#ff8a36" stroke-width="1.4"/>
+      <circle cx="${cx}" cy="${cy}" r="1.8" fill="#ff8a36"/>
+      <line x1="${px}" y1="${py}" x2="${xTouchStart}" y2="${xTouchY}" stroke="#706d68" stroke-width="0.9" stroke-dasharray="2.5 2"/>
+      <line x1="${px}" y1="${py}" x2="${yTouchX}" y2="${yTouchStart}" stroke="#706d68" stroke-width="0.9" stroke-dasharray="2.5 2"/>
+      <line x1="${xTouchStart}" y1="${xTouchY}" x2="${xTouchEnd}" y2="${xTouchY}" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="${yTouchX}" y1="${yTouchStart}" x2="${yTouchX}" y2="${yTouchEnd}" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <circle cx="${cx}" cy="${xTouchY}" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="${yTouchX}" cy="${cy}" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="${px}" cy="${py}" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+      <text x="${isLeft ? px - 9 : px + 9}" y="${xTouchY + 3}" text-anchor="middle" fill="#64e3a4" font-size="7.5" font-weight="700" font-family="monospace">X</text>
+      <text x="${yTouchX + (isLeft ? 10 : -10)}" y="${isFront ? py + 3 : py + 2}" text-anchor="middle" fill="#64e3a4" font-size="7.5" font-weight="700" font-family="monospace">Y</text>
+      ${compass}
+    `;
+  } else if (r === 'bore_center') {
+    headerLeft = 'TOP VIEW · BORE';
+    headerRight = 'Start centered inside bore';
+    ariaLabel = 'Bore center probing diagram: stylus centered inside circular bore with 4-way X and Y touch arrows';
+    body = `
+      <rect x="64" y="23" width="132" height="76" rx="2" fill="#29231b" stroke="#8a7452" stroke-width="1.2"/>
+      <circle cx="130" cy="61" r="28" fill="#0d0d10" stroke="#ff8a36" stroke-width="2"/>
+      <line x1="136" y1="61" x2="154" y2="61" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="124" y1="61" x2="106" y2="61" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="130" y1="55" x2="130" y2="37" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="130" y1="67" x2="130" y2="85" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <circle cx="158" cy="61" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="102" cy="61" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="130" cy="33" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="130" cy="89" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="130" cy="61" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+      <text x="167" y="63.5" fill="#b4b0aa" font-size="7.5" font-family="monospace">+X</text>
+      <text x="93" y="63.5" text-anchor="end" fill="#b4b0aa" font-size="7.5" font-family="monospace">−X</text>
+      <text x="142" y="34" fill="#b4b0aa" font-size="7.5" font-family="monospace">+Y</text>
+      <text x="142" y="93" fill="#b4b0aa" font-size="7.5" font-family="monospace">−Y</text>
+      ${compass}
+    `;
+  } else if (r === 'boss_center') {
+    headerLeft = 'TOP VIEW · BOSS';
+    headerRight = 'Start centered above boss';
+    ariaLabel = 'Boss center probing diagram: stylus centered above rectangular boss with 4-way outside drop and touch arrows';
+    body = `
+      <rect x="56" y="22" width="148" height="78" rx="3" fill="#16161a" stroke="#46464a" stroke-width="1" stroke-dasharray="3 2"/>
+      <rect x="98" y="43" width="64" height="36" rx="2" fill="#2e261d" stroke="#ff8a36" stroke-width="2"/>
+      <circle cx="130" cy="61" r="6.8" fill="none" stroke="#f8fafc" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2"/>
+      <circle cx="130" cy="61" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+      <circle cx="74" cy="61" r="2.4" fill="#b4b0aa"/>
+      <circle cx="186" cy="61" r="2.4" fill="#b4b0aa"/>
+      <circle cx="130" cy="27" r="2.4" fill="#b4b0aa"/>
+      <circle cx="130" cy="95" r="2.4" fill="#b4b0aa"/>
+      <line x1="78" y1="61" x2="94" y2="61" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="182" y1="61" x2="166" y2="61" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="130" y1="30" x2="130" y2="39" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <line x1="130" y1="92" x2="130" y2="83" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+      <circle cx="98" cy="61" r="2.4" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="162" cy="61" r="2.4" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="130" cy="43" r="2.4" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      <circle cx="130" cy="79" r="2.4" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+      ${compass}
+    `;
+  } else {
+    headerLeft = `TOP VIEW · ${feature === 'web' ? 'WEB' : 'POCKET'}`;
+    headerRight = `${feature === 'web' ? 'Outside web' : 'Inside pocket'} · ${axis} axis`;
+    ariaLabel = `${feature === 'web' ? 'Outside web' : 'Inside pocket'} probing diagram along ${axis} axis`;
+
+    if (feature === 'pocket' && axis === 'X') {
+      body = `
+        <rect x="60" y="24" width="140" height="72" rx="2" fill="#29231b" stroke="#8a7452" stroke-width="1.2"/>
+        <rect x="92" y="34" width="76" height="52" fill="#0d0d10" stroke="#5a5248" stroke-width="1"/>
+        <line x1="92" y1="34" x2="92" y2="86" stroke="#ff8a36" stroke-width="2.4"/>
+        <line x1="168" y1="34" x2="168" y2="86" stroke="#ff8a36" stroke-width="2.4"/>
+        <line x1="123" y1="60" x2="96" y2="60" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <line x1="137" y1="60" x2="164" y2="60" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <circle cx="92" cy="60" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <circle cx="168" cy="60" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <circle cx="130" cy="60" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+        <text x="80" y="63" text-anchor="end" fill="#b4b0aa" font-size="7.5" font-family="monospace">−X</text>
+        <text x="180" y="63" fill="#b4b0aa" font-size="7.5" font-family="monospace">+X</text>
+        ${compass}
+      `;
+    } else if (feature === 'pocket' && axis === 'Y') {
+      body = `
+        <rect x="60" y="24" width="140" height="72" rx="2" fill="#29231b" stroke="#8a7452" stroke-width="1.2"/>
+        <rect x="76" y="37" width="108" height="46" fill="#0d0d10" stroke="#5a5248" stroke-width="1"/>
+        <line x1="76" y1="37" x2="184" y2="37" stroke="#ff8a36" stroke-width="2.4"/>
+        <line x1="76" y1="83" x2="184" y2="83" stroke="#ff8a36" stroke-width="2.4"/>
+        <line x1="130" y1="53" x2="130" y2="41" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <line x1="130" y1="67" x2="130" y2="79" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <circle cx="130" cy="37" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <circle cx="130" cy="83" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <circle cx="130" cy="60" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+        <text x="130" y="33" text-anchor="middle" fill="#b4b0aa" font-size="7.5" font-family="monospace">+Y</text>
+        <text x="130" y="93" text-anchor="middle" fill="#b4b0aa" font-size="7.5" font-family="monospace">−Y</text>
+        ${compass}
+      `;
+    } else if (feature === 'web' && axis === 'X') {
+      body = `
+        <rect x="56" y="24" width="148" height="72" rx="3" fill="#16161a" stroke="#46464a" stroke-width="1" stroke-dasharray="3 2"/>
+        <rect x="110" y="30" width="40" height="60" rx="2" fill="#2e261d" stroke="#8a7452" stroke-width="1.1"/>
+        <line x1="110" y1="30" x2="110" y2="90" stroke="#ff8a36" stroke-width="2.4"/>
+        <line x1="150" y1="30" x2="150" y2="90" stroke="#ff8a36" stroke-width="2.4"/>
+        <circle cx="130" cy="60" r="6.8" fill="none" stroke="#f8fafc" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2"/>
+        <circle cx="130" cy="60" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+        <circle cx="80" cy="60" r="2.4" fill="#b4b0aa"/>
+        <circle cx="180" cy="60" r="2.4" fill="#b4b0aa"/>
+        <line x1="84" y1="60" x2="106" y2="60" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <line x1="176" y1="60" x2="154" y2="60" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <circle cx="110" cy="60" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <circle cx="150" cy="60" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <text x="78" y="51" text-anchor="middle" fill="#b4b0aa" font-size="7.5" font-family="monospace">+X</text>
+        <text x="182" y="51" text-anchor="middle" fill="#b4b0aa" font-size="7.5" font-family="monospace">−X</text>
+        ${compass}
+      `;
+    } else {
+      body = `
+        <rect x="56" y="24" width="148" height="72" rx="3" fill="#16161a" stroke="#46464a" stroke-width="1" stroke-dasharray="3 2"/>
+        <rect x="76" y="46" width="108" height="28" rx="2" fill="#2e261d" stroke="#8a7452" stroke-width="1.1"/>
+        <line x1="76" y1="46" x2="184" y2="46" stroke="#ff8a36" stroke-width="2.4"/>
+        <line x1="76" y1="74" x2="184" y2="74" stroke="#ff8a36" stroke-width="2.4"/>
+        <circle cx="130" cy="60" r="6.8" fill="none" stroke="#f8fafc" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2 2"/>
+        <circle cx="130" cy="60" r="3.8" fill="#ef4444" stroke="#fecaca" stroke-width="0.9"/>
+        <circle cx="130" cy="28" r="2.4" fill="#b4b0aa"/>
+        <circle cx="130" cy="92" r="2.4" fill="#b4b0aa"/>
+        <line x1="130" y1="31" x2="130" y2="42" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <line x1="130" y1="89" x2="130" y2="78" stroke="#64e3a4" stroke-width="1.6" marker-end="url(#${markerId})"/>
+        <circle cx="130" cy="46" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <circle cx="130" cy="74" r="2.5" fill="#64e3a4" stroke="#0b0b0d" stroke-width="0.8"/>
+        <text x="145" y="34" fill="#b4b0aa" font-size="7.5" font-family="monospace">−Y</text>
+        <text x="145" y="92" fill="#b4b0aa" font-size="7.5" font-family="monospace">+Y</text>
+        ${compass}
+      `;
+    }
+  }
+
+  return `<svg class="probe-diagram-svg" viewBox="0 0 260 112" role="img" aria-label="${esc(ariaLabel)}">
+    ${defs}
+    ${frame}
+    <text x="10" y="13" fill="#9a9690" font-size="7.5" font-family="monospace">${esc(headerLeft)}</text>
+    <text x="250" y="13" text-anchor="end" fill="#b4b0aa" font-size="7.5" font-family="monospace">${esc(headerRight)}</text>
+    ${body}
+  </svg>`;
+}
+
+export function probeRoutineFields(pf, opts = {}) {
+  const r = pf.routine || 'xy_corner';
+  if (r === 'z_surface') {
+    if (opts.plateThicknessInAdvanced) return '';
     return `<div>
       <label for="probe-plate-thickness">Touchplate thickness (mm)</label>
       <input id="probe-plate-thickness" name="plate_thickness_mm" type="number" min="0" max="50" step="0.01" value="${esc(pf.plate_thickness_mm ?? 0)}">
@@ -242,7 +464,7 @@ function formatVec3(vec, fmt) {
   return vec.slice(0, 3).map(v => fmt(v, 3)).join(', ') + ' mm';
 }
 
-function probeReviewSection(review, fmt, date) {
+export function probeReviewSection(review, fmt, date) {
   if (!review) return '';
   const waypoints = (review.waypoints || []).map((wp, idx) => `<tr>
     <td class="mono">${idx + 1}</td>
@@ -262,8 +484,10 @@ function probeReviewSection(review, fmt, date) {
     </div>
     <dl class="kv">
       <dt>Start (machine)</dt><dd class="mono">${esc(formatVec3(review.start_machine_mm, fmt))}</dd>
+      ${review.auto_staged && review.stage_position_machine_mm ? `<dt>Auto-stage target</dt><dd class="mono">${esc(formatVec3(review.stage_position_machine_mm, fmt))}</dd>` : ''}
       <dt>WCS target</dt><dd class="mono">${esc(review.spec?.wcs || 'G54')}${review.spec?.set_origin ? ' (will write origin)' : ' (measure only)'}</dd>
     </dl>
+    ${review.stage_note ? `<p class="fine">${esc(review.stage_note)}</p>` : ''}
     ${warnings}
     ${waypoints ? `<div class="table-wrap section-space"><table>
       <thead><tr><th>#</th><th>Step</th><th>Type</th><th>Machine XYZ</th></tr></thead>
@@ -271,7 +495,7 @@ function probeReviewSection(review, fmt, date) {
     </table></div>` : ''}
     <label class="inline-check section-space">
       <input id="probe-run-confirm" type="checkbox">
-      <span>Probe is seated, the planned waypoints are clear, and I am ready to stop motion.</span>
+      <span>The probe is seated, the planned waypoints are clear, and the machine is safe for motion.</span>
     </label>
     <div class="actions">
       <button type="button" id="probe-run-submit" data-action="run-probe-routine" disabled>Run probe</button>
@@ -280,7 +504,7 @@ function probeReviewSection(review, fmt, date) {
   </div>`;
 }
 
-function probeResultSection(record, fmt) {
+export function probeResultSection(record, fmt) {
   if (!record) return '';
   const r = record.result || {};
   const pairs = [];
@@ -331,6 +555,7 @@ function probingPanel(state, fmt, date) {
             </label>
           </div>
         </div>
+        <div class="probe-diagram-wrap">${probeRoutineDiagramSVG(pf.routine, pf)}</div>
         <div class="form-grid three">${probeRoutineFields(pf)}</div>
         <div class="form-grid three">
           <div>
@@ -437,7 +662,7 @@ function visionCheckpointsPanel(state, date) {
         ${VISION_STAGES.map(([id, label]) => `<option value="${id}">${esc(label)}</option>`).join('')}
       </select>
       <input id="vision-notes" name="notes" type="text" maxlength="200" placeholder="Optional checkpoint note (e.g. Stock seated on fixed jaw)">
-      <button type="submit" class="secondary" id="vision-capture-btn">Capture Checkpoint</button>
+      <button type="submit" class="secondary" id="vision-capture-btn" ${configured ? '' : 'disabled'}>Capture Checkpoint</button>
     </form>
     ${state.visionError ? `<p class="job-error" role="alert">${esc(state.visionError)}</p>` : ''}
     ${cards}

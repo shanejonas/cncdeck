@@ -329,7 +329,7 @@ def scenario_auth(pw) -> None:
                 page.goto(f"{base}/#workspace")
                 page.locator(".ws-canvas canvas").wait_for()
                 assert not page.locator("#login").is_visible()
-                expect(page).to_have_title("CNCdeck · Workspace")
+                expect(page).to_have_title("CNCdeck · Setup & stock")
                 assert_clean(page_errors, bad_responses, "auth-default")
                 page.close()
 
@@ -448,7 +448,7 @@ def scenario_workspace_fixtures(pw) -> None:
 
             page.goto(f"{base}/#workspace")
             page.locator(".ws-canvas canvas").wait_for()
-            expect(page).to_have_title("CNCdeck · Workspace")
+            expect(page).to_have_title("CNCdeck · Setup & stock")
             assert page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--green').trim()") == "#ff8a36"
             assert page.locator("#ws-cutsim-panel").count() == 0, "#ws-cutsim-panel must NOT appear on #workspace"
             wait_clean()
@@ -671,8 +671,8 @@ def scenario_workspace_fixtures(pw) -> None:
             page.locator("#ws-fit").click()
 
             # View lifecycle across route switch & mobile layout
-            page.locator('nav a[href="#machine"]').click()
-            page.locator('nav a[href="#workspace"]').click()
+            page.locator('nav a[href="#run"]').click()
+            page.locator('nav a[href="#setup"]').click()
             page.locator(".ws-canvas canvas").wait_for()
             assert page.locator(".ws-canvas canvas").count() == 1
 
@@ -782,7 +782,7 @@ def scenario_simulate_cockpit(pw) -> None:
             expect(pop).to_be_hidden()
 
             # 9. #program offline inspection + "Simulate in 3D →" handoff
-            page.locator('nav a[href="#program"]').click()
+            page.goto(f"{base}/#program")
             page.locator("#program-text").fill("G21 G90 G54\nG1 X-2 F100\nM30")
             page.get_by_role("button", name="Inspect offline", exact=True).click()
             expect(page.get_by_text("Partial geometry", exact=True)).to_be_visible()
@@ -796,7 +796,7 @@ def scenario_simulate_cockpit(pw) -> None:
             )
             page.locator('[data-action="simulate-program"]').click()
             expect(page.locator("#ws-cockpit-hud")).to_be_visible(timeout=12000)
-            assert page.evaluate("() => location.hash") == "#simulate"
+            assert page.evaluate("() => location.hash") == "#prepare?tab=sim"
 
             assert_clean(page_errors, bad_responses, "simulate_cockpit")
             page.close()
@@ -819,9 +819,9 @@ def scenario_machine_chatter_vision(pw) -> None:
                 page = browser.new_page(viewport={"width": 1440, "height": 1100})
                 page_errors, bad_responses = attach_error_collectors(page)
 
-                page.goto(base)
+                page.goto(f"{base}/#run")
                 expect(page.locator("#connection-label")).to_have_text("Simulator connected")
-                expect(page).to_have_title("CNCdeck · Machine")
+                expect(page).to_have_title("CNCdeck · Run & monitor")
                 expect(page.get_by_role("heading", name="Machine status")).to_be_visible()
 
                 # 1. Feed & spindle overrides
@@ -927,8 +927,8 @@ def scenario_machine_chatter_vision(pw) -> None:
                 expect(page.locator("#chatter-btn-mic")).to_have_text("Start Capture", timeout=8000)
                 expect(page.locator("#chatter-index-badge")).to_have_text("Standby", timeout=8000)
 
-                # 7. Stationary Configuration, Files, and Firmware workflows (migrated from web_smoke.py)
-                page.locator('nav a[href="#configuration"]').click()
+                # 7. Stationary Configuration, Jobs, and Firmware workflows
+                page.locator('nav a[href="#system"]').click()
                 page.get_by_role("button", name="Take backup").click()
                 page.get_by_role("button", name="Save profile", exact=True).click()
                 expect(page.locator("#notice")).to_have_text("Machine profile saved.")
@@ -943,8 +943,8 @@ def scenario_machine_chatter_vision(pw) -> None:
                 page.get_by_role("button", name="Compare backups").click()
                 expect(page.get_by_text("Configuration content is unchanged.")).to_be_visible()
 
-                # Machine preflight against the saved profile (migrated from web_smoke.py)
-                page.locator('nav a[href="#program"]').click()
+                # Machine preflight against the saved profile
+                page.goto(f"{base}/#program")
                 page.locator("#program-text").fill("G21 G90 G54\nG1 X-2 F100\nM30")
                 page.get_by_role("button", name="Check against machine").click()
                 expect(page.get_by_text("Geometry covered", exact=True)).to_be_visible()
@@ -952,25 +952,18 @@ def scenario_machine_chatter_vision(pw) -> None:
                 page.get_by_role("button", name="Check against machine").click()
                 expect(page.locator(".issues").get_by_text(re.compile("below minimum"))).to_be_visible()
 
-                page.locator('nav a[href="#files"]').click()
-                page.locator("#upload-file").wait_for()
-                # Fresh simulator has no /sd/headless-tests directory before first upload, so initial GET /files returns 400.
-                bad_responses[:] = [b for b in bad_responses if not (b.startswith("400 GET ") and b.endswith("/files"))]
-                payload = b"CNCdeck offline e2e file transfer verification\n"
-                page.locator("#upload-file").set_input_files(
-                    {"name": "e2e-test.txt", "mimeType": "text/plain", "buffer": payload}
+                # Job upload & download in #run (simulator now has full machining job UI parity)
+                page.locator('nav a[href="#run"]').click()
+                page.locator("#job-program").wait_for(state="attached")
+                payload = b"G21 G90 G17 G54\nG0 Z10\nG0 X10 Y10\nG1 Z-1 F120\nG1 X20 Y10 F300\nG0 Z10\nM5\nM30\n"
+                page.locator("#job-program").set_input_files(
+                    {"name": "e2e-test.nc", "mimeType": "text/plain", "buffer": payload}
                 )
-                page.get_by_role("button", name="Upload file", exact=True).click()
-                expect(page.locator("table")).to_contain_text(str(len(payload)), timeout=8000)
+                page.get_by_role("button", name="Upload program", exact=True).click()
+                expect(page.locator(".jobs-programs table")).to_contain_text("e2e-test.nc", timeout=8000)
                 with page.expect_download() as file_dl:
-                    page.get_by_role("button", name="Download", exact=True).click()
+                    page.locator(".jobs-programs .job-download").first.click()
                 assert Path(file_dl.value.path()).read_bytes() == payload
-                page.get_by_role("button", name="Delete", exact=True).click()
-                page.get_by_role("button", name="Cancel", exact=True).click()
-                expect(page.get_by_role("button", name="Delete", exact=True)).to_be_visible()
-                page.get_by_role("button", name="Delete", exact=True).click()
-                page.get_by_role("button", name="Confirm", exact=True).click()
-                expect(page.locator("#notice")).to_have_text("Owned file deleted.")
 
                 # Firmware routes mocked locally (zero GitHub network calls)
                 release = {"source": "community", "version": "2.2.0c", "bytes": 400000, "sha256": "a" * 64}
@@ -986,18 +979,19 @@ def scenario_machine_chatter_vision(pw) -> None:
                         json={"id": "a" * 64, "release": release, "publisher_digest_verified": True}
                     ),
                 )
-                page.locator('nav a[href="#firmware"]').click()
+                page.goto(f"{base}/#firmware")
                 page.get_by_role("button", name="Check for updates").click()
                 expect(page.get_by_text("current", exact=True)).to_be_visible()
                 page.get_by_role("button", name="Download this release").click()
                 expect(page.get_by_text("Firmware downloaded", exact=True)).to_be_visible()
                 expect(page.get_by_text("400000", exact=True)).to_be_visible()
 
-                # Mobile viewport check on #machine + disconnect observation
+                # Mobile viewport check on #run + connection health still visible on <=760px + disconnect observation
                 page.set_viewport_size({"width": 414, "height": 896})
-                page.locator('nav a[href="#machine"]').click()
+                page.locator('nav a[href="#run"]').click()
                 expect(page.get_by_role("heading", name="Machine status")).to_be_visible()
-                assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), "Mobile overflow on #machine"
+                expect(page.locator("#connection-label")).to_be_visible()
+                assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth"), "Mobile overflow on #run"
 
                 assert_clean(page_errors, bad_responses, "machine_chatter_vision")
 
@@ -1023,23 +1017,29 @@ def scenario_metrology_tools_sheets(pw) -> None:
             prof_resp = page.request.post(f"{base}/profile", data={"configuration_id": cfg["id"]})
             assert prof_resp.status == 200, f"Failed to save profile: {prof_resp.status}"
 
-            # 1. #tools: expected tool/TLO check + constant input failure + T3 flat endmill + T8 single-form threadmill + edit/delete
+            # 1. #tools: Crib-first above the fold + Live offset check sub-tab + System input commissioning
             page.goto(f"{base}/#tools")
             expect(page.get_by_role("heading", name="Tool library (Crib)")).to_be_visible()
             expect(page.locator(".tool-library-panel table")).to_contain_text("Wired Z Probe")
 
+            page.locator('[data-action="set-subtab"][data-tab="offsets"]').click()
             page.get_by_label("Expected tool", exact=True).fill("1")
             page.get_by_label("Expected TLO (mm, optional)").fill("0")
             page.get_by_role("button", name="Check expected setup").click()
             expect(page.get_by_text("Check passed", exact=True)).to_be_visible()
 
+            page.locator('nav a[href="#system"]').click()
+            page.locator('[data-action="set-subtab"][data-tab="inputs"]').click()
             page.get_by_role("button", name="Begin input check").click()
             for state in ("closed", "open", "closed"):
-                page.get_by_role("button", name=f"I have {state} it — take readings").click()
+                page.get_by_role("button", name=f"Confirm {state} — take readings").click()
             expect(page.locator("#error")).to_contain_text("input did not change")
             expect(page.get_by_role("heading", name="cover · failed")).to_be_visible()
             # Clear the intentional 400 from constant input check failure
             bad_responses[:] = [b for b in bad_responses if "/input-checks/" not in b]
+
+            page.locator('nav a[href="#tools"]').click()
+            expect(page.get_by_role("heading", name="Tool library (Crib)")).to_be_visible()
 
             # Create T3 flat endmill
             page.locator('[data-action="new-tool-def"]').click()
@@ -1117,9 +1117,9 @@ def scenario_metrology_tools_sheets(pw) -> None:
             expect(tool_table.locator("tr", has_text="3mm 2F Ballnose")).to_contain_text(f"T{n_ballnose}")
             expect(tool_table.locator("tr", has_text="4.2mm Carbide Drill")).to_contain_text(f"T{n_drill}")
 
-            # 2. #setup-sheets: create multi-op setup sheet and verify persistence across reload
-            page.locator('nav a[href="#setup-sheets"]').click()
-            expect(page.get_by_role("heading", name="Setup sheets")).to_be_visible()
+            # 2. #inspect (Setup sheets): create multi-op setup sheet with Crib tool picker and verify persistence across reload
+            page.locator('nav a[href="#inspect"]').click()
+            expect(page.get_by_role("heading", name="Inspect & ops")).to_be_visible()
             page.locator('[data-action="new-setup-sheet"]').click()
             page.locator("#sheet-name").fill("Motor Mount v2")
             page.locator("#sheet-material").fill("6061-T6")
@@ -1134,13 +1134,23 @@ def scenario_metrology_tools_sheets(pw) -> None:
             expect(page.locator("main")).to_contain_text("Motor Mount v2", timeout=8000)
             expect(page.locator("main")).to_contain_text("6061-T6")
 
-            # 3. #metrology: Host-Side XY Rotation (1.5° with G1 + G17 G2 arc) + verify all metrology forms render cleanly
-            page.locator('nav a[href="#metrology"]').click()
-            expect(page.locator("#probe-cal-form")).to_be_visible()
+            # 3. #inspect (Metrology & FAI sub-tab): Visual FAI builder + Host-Side XY Rotation (1.5° with G1 + G17 G2 arc)
+            # Probe calibration lives exclusively on #tools (T999990 row), NOT on #inspect.
+            page.locator('[data-action="set-subtab"][data-tab="metrology"]').click()
+            expect(page.locator("#probe-cal-form")).to_have_count(0)
             expect(page.locator("#stock-angle-form")).to_be_visible()
-            expect(page.locator("#fai-run-form")).to_be_visible()
+            expect(page.locator("#fai-visual-builder")).to_be_visible()
             expect(page.locator("#surface-map-review-form")).to_be_visible()
             expect(page.locator("#surface-warp-form")).to_be_visible()
+
+            # Verify 3D Probe Calibration opens directly from T999990 row on #tools
+            page.locator('nav a[href="#tools"]').click()
+            page.locator('[data-action="toggle-probe-cal"]').click()
+            expect(page.locator("#probe-cal-form")).to_be_visible()
+            page.locator('[data-action="close-probe-cal"]').click()
+            expect(page.locator("#probe-cal-form")).to_have_count(0)
+            page.locator('nav a[href="#inspect"]').click()
+            page.locator('[data-action="set-subtab"][data-tab="metrology"]').click()
 
             page.locator("#rotate-angle-deg").fill("1.5")
             page.locator("#rotate-program").fill(
@@ -1353,6 +1363,161 @@ def scenario_agent_pendant(pw) -> None:
         browser.close()
 
 
+# ---------------------------------------------------------------------------
+# Scenario 7: e2e_job_journey
+# ---------------------------------------------------------------------------
+def scenario_e2e_job_journey(pw) -> None:
+    """Full end-to-end CNC job workflow across all job-sequenced tabs."""
+    browser = launch_browser(pw)
+    try:
+        with run_daemon() as (base, _proc, _tmp):
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page_errors, bad_responses = attach_error_collectors(page)
+
+            # 0. Save simulator configuration backup & profile (matches shop commissioning prerequisite)
+            cfg = page.request.post(f"{base}/configuration").json()
+            assert page.request.post(f"{base}/profile", data={"configuration_id": cfg["id"]}).status == 200
+
+            # 1. Default landing view is Control & pendant (#pendant) right at top of nav
+            page.goto(base)
+            expect(page).to_have_title("CNCdeck · Control & pendant")
+            expect(page.locator("#pendant-cockpit")).to_be_visible()
+            expect(page.locator("nav a").first).to_have_attribute("href", "#pendant")
+
+            # Verify FEED HOLD sends real /control/hold (!) and RESUME MOTION sends /control/resume (~)
+            with page.expect_response(lambda r: r.url.endswith("/control/hold") and r.request.method == "POST") as hold_info:
+                page.locator('[data-action="pendant-hold"]').click()
+            assert hold_info.value.status == 200
+            with page.expect_response(lambda r: r.url.endswith("/control/resume") and r.request.method == "POST") as resume_info:
+                page.locator('[data-action="pendant-resume"]').click()
+            assert resume_info.value.status == 200
+            expect(page.locator("#state-badge")).to_have_text("Idle", timeout=8000)
+
+            # 2. Tool Library: dry-run preview -> confirm import -> search filter -> hydrates Change Tool dialog
+            page.locator('nav a[href="#tools"]').click()
+            expect(page.get_by_role("heading", name="Tool library (Crib)")).to_be_visible()
+            page.locator("#tool-import-panel > summary").click()
+            csv_tools = (
+                "number,name,kind,diameter_mm,flute_length_mm,stickout_mm,flutes,holder_diameter_mm,holder_length_mm,material\n"
+                "11,Speed Tiger 1/4 1F ZrN,endmill,6.35,19.05,29.8,1,16,30,carbide\n"
+                "32,Monster 1/8 90 Chamfer,chamfer,3.175,6,20,2,16,30,carbide\n"
+            ).encode("utf-8")
+            page.locator("#tl-import-file").set_input_files(
+                {"name": "journey-tools.csv", "mimeType": "text/csv", "buffer": csv_tools}
+            )
+            page.locator('[data-action="preview-import-tool-library"]').click()
+            expect(page.locator("#tl-import-result")).to_contain_text("Dry-run preview: 2 tools parsed", timeout=8000)
+            page.locator('#tl-import-result [data-action="import-tool-library"]').click()
+            expect(page.locator("#tl-import-result")).to_contain_text("Imported 2 tools", timeout=8000)
+
+            page.locator("#tl-search").fill("Speed Tiger")
+            expect(page.locator(".tool-library-panel table")).to_contain_text("T11")
+            expect(page.locator(".tool-library-panel table")).not_to_contain_text("Monster")
+            page.locator("#tl-search").fill("")
+
+            # Verify Change Tool dialog on Control & pendant is hydrated with Tool Library names
+            page.locator('nav a[href="#pendant"]').click()
+            expect(page.locator("#pendant-cockpit")).to_be_visible()
+            page.locator('#pendant-cockpit [data-action="select-machine-tool"]').click()
+            expect(page.locator("#machine-tool-dialog")).to_be_visible()
+            opts_text = page.locator("#machine-tool-choice").inner_text()
+            assert "Speed Tiger 1/4 1F ZrN" in opts_text, f"Tool Library not hydrated in dialog: {opts_text}"
+            page.locator("#machine-tool-cancel").click()
+
+            # 3. Setup & Stock -> Locate & 3D Probe: Quick Jog + SVG diagram + Z Surface Probe + 2x2 Z Height Heatmap + 3D Relief
+            page.locator('nav a[href="#setup"]').click()
+            page.locator(".ws-canvas canvas").wait_for()
+            page.locator('button[data-ws-panel="probe"]').click()
+            expect(page.locator("#sp-probe-form")).to_be_visible()
+            expect(page.locator(".sp-diagram-slot svg").first).to_be_visible()
+
+            # Toggle inline Quick Jog drawer inside #setup and Home XYZ
+            page.locator('[data-sp-action="toggle-jog"]').click()
+            expect(page.locator(".sp-jog-drawer")).to_be_visible()
+            page.locator('[data-sp-action="home"]').click()
+            expect(page.locator("#state-badge")).to_have_text("Idle", timeout=8000)
+            page.wait_for_timeout(400)
+            # Set nominal G54 XY inside Carvera travel limits
+            r1 = page.request.post(f"{base}/commands", data={"command": "G10 L2 P1 X-180 Y-120 Z-55"})
+            assert r1.status == 200, f"G10 failed: {r1.status} {r1.text()}"
+
+            # Load 3D Touch Probe (T999990) right inside #setup so probing safety check passes
+            page.locator('[data-sp-action="load-probe"]').click()
+            confirm_probe_btn = page.locator('[data-sp-action="confirm-probe"]')
+            confirm_probe_btn.wait_for(timeout=8000)
+            confirm_probe_btn.click()
+            expect(page.locator("#ws-probe-mount")).to_contain_text("3D Probe ready", timeout=10000)
+
+            # Jog into work area via Quick Jog inside #setup so Z clearance stays below Z=0 soft limit
+            page.locator('[data-sp-step="5"]').click()
+            for axis_cmd in ("Z:-1", "Z:-1", "X:-1", "Y:-1"):
+                page.locator(f'[data-sp-jog="{axis_cmd}"]').click()
+                page.wait_for_timeout(350)
+
+            # Verify default routine is XYZ corner (Z + X + Y), then run direct 1-click Z height probe on G54
+            expect(page.locator("#sp-probe-routine")).to_have_value("xy_corner")
+            page.locator("#sp-probe-routine").select_option("z_surface")
+            expect(page.locator("#sp-probe-submit")).to_have_text("Probe Z height")
+            page.locator("#sp-probe-submit").click()
+            expect(page.locator("#ws-probe-mount")).to_contain_text("Probe run · completed", timeout=15000)
+
+            # Run direct 1-click 2x2 Z Surface Map right inside #setup and inspect the interactive SVG heatmap
+            page.locator("#sp-surf-ox").fill("5")
+            page.locator("#sp-surf-oy").fill("5")
+            page.locator("#sp-surf-w").fill("30")
+            page.locator("#sp-surf-h").fill("30")
+            page.locator("#sp-surf-nx").fill("2")
+            page.locator("#sp-surf-ny").fill("2")
+            page.locator("#sp-surface-submit").click()
+            expect(page.locator("#ws-probe-mount .metro-heatmap-svg")).to_be_visible(timeout=20000)
+            cells = page.locator("#ws-probe-mount [data-hm-cell]")
+            assert cells.count() == 4, f"Expected 4 heatmap cells for 2x2 grid, got {cells.count()}"
+            cells.first.click()
+            expect(page.locator("#ws-probe-mount [data-heatmap-readout]")).to_contain_text("Pt (1, 1)")
+
+            # Toggle 3D relief scale 10x and hand off Z-Warp to Prepare & Simulate
+            page.locator('[data-sp-relief="10"]').click()
+            page.locator('[data-sp-action="carry-surface-map"]').click()
+
+            # 4. Prepare & Simulate: zero-copy-paste load -> Crib tool resolution -> Transform stack -> 3D Sim -> Queue Job on Mill
+            expect(page.locator("#ws-cutsim-panel")).to_be_visible(timeout=10000)
+            expect(page.locator('button[data-sim-tab="transform"]')).to_have_attribute("aria-selected", "true", timeout=8000)
+            expect(page.locator("#ws-xfm-warp-on")).to_be_checked()
+
+            prog_nc = (
+                "G21 G90 G17 G54\n"
+                "T11 M6\n"
+                "M3 S14000\n"
+                "G0 Z10\n"
+                "G0 X10 Y10\n"
+                "G1 Z-1.0 F150\n"
+                "G1 X40 Y10 F450\n"
+                "G1 X40 Y30 F450\n"
+                "G0 Z10\n"
+                "M5\n"
+                "M30\n"
+            ).encode("utf-8")
+            page.locator("#ws-cutsim-file").set_input_files(
+                {"name": "bracket-op1.nc", "mimeType": "text/plain", "buffer": prog_nc}
+            )
+            expect(page.locator("#ws-cutsim-tools-resolved")).to_contain_text("Speed Tiger 1/4 1F ZrN")
+
+            page.locator("#ws-xfm-apply").click()
+            expect(page.locator("#ws-xfm-summary")).to_contain_text("Z-Warp:", timeout=12000)
+            expect(page.locator("#ws-cockpit-hud")).to_be_visible(timeout=12000)
+            expect(page.locator("#ws-cutsim-prog-meta")).to_contain_text("Z-Warped")
+
+            # One-click Queue Job on Mill -> lands cleanly on #run with the prepared job
+            page.locator("#ws-cutsim-queue-job").click()
+            expect(page).to_have_title("CNCdeck · Run & monitor", timeout=8000)
+            expect(page.locator(".jobs-programs table")).to_contain_text("bracket-op1-prep.nc", timeout=8000)
+
+            assert_clean(page_errors, bad_responses, "e2e_job_journey")
+            page.close()
+    finally:
+        browser.close()
+
+
 SCENARIOS = {
     "auth": scenario_auth,
     "workspace_fixtures": scenario_workspace_fixtures,
@@ -1360,6 +1525,7 @@ SCENARIOS = {
     "machine_chatter_vision": scenario_machine_chatter_vision,
     "metrology_tools_sheets": scenario_metrology_tools_sheets,
     "agent_pendant": scenario_agent_pendant,
+    "e2e_job_journey": scenario_e2e_job_journey,
 }
 
 

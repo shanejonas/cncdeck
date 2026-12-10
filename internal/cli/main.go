@@ -214,7 +214,18 @@ func (a *cli) serve(args []string) error {
 	if a.JSON {
 		slog.SetDefault(slog.New(slog.NewJSONHandler(a.Err, nil)))
 	}
-	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy), AudioInput: *audioInput, AudioAutoStart: *audioAutoStart, AllowOffline: *allowOffline})
+	var simFaults simulator.Faults
+	if *target == "" {
+		surfaceZ := -16.0
+		simFaults.ProbeTargets = &simulator.ProbeTargets{
+			BallRadius:    1.0,
+			SurfaceZ:      &surfaceZ,
+			SurfaceSlopeX: 0.0025,
+			SurfaceSlopeY: -0.0035,
+			SurfaceRef:    [2]float64{-120.0, -90.0},
+		}
+	}
+	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy), AudioInput: *audioInput, AudioAutoStart: *audioAutoStart, AllowOffline: *allowOffline, SimulatorFaults: simFaults})
 	if err != nil {
 		return err
 	}

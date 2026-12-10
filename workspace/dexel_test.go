@@ -891,3 +891,57 @@ M30
 	}
 }
 
+func TestSimulateCutG55AndPlaceStockWorkOrigin(t *testing.T) {
+	setup := testSimSetup(80, 60, 20)
+	opts := CutSimOptions{
+		ResolutionMM: 0.5,
+		Material:     "delrin",
+		DefaultTool:  CutTool{Number: 1, Kind: "endmill", DiameterMM: 4.0, Flutes: 2},
+	}
+	progG54 := []byte("G21 G90 G17 G54\nT1 M6\nS10000 M3\nG0 X-10 Y0 Z5\nG1 Z-2.0 F100\nG1 X10 Y0 F300\nG0 Z5\nM5\nM30\n")
+	progG55 := []byte("G21 G90 G17 G55\nT1 M6\nS10000 M3\nG0 X-10 Y0 Z5\nG1 Z-2.0 F100\nG1 X10 Y0 F300\nG0 Z5\nM5\nM30\n")
+
+	res54, err := SimulateCut(setup, progG54, opts)
+	if err != nil {
+		t.Fatalf("SimulateCut(G54): %v", err)
+	}
+	res55, err := SimulateCut(setup, progG55, opts)
+	if err != nil {
+		t.Fatalf("SimulateCut(G55): %v", err)
+	}
+	if res55.RemovedVolumeMM3 <= 0 || math.Abs(res55.RemovedVolumeMM3-res54.RemovedVolumeMM3) > 1e-6 {
+		t.Fatalf("G55 removed volume %.3f != G54 %.3f", res55.RemovedVolumeMM3, res54.RemovedVolumeMM3)
+	}
+
+	// PlaceStock aligns default WorkOrigin to the newly placed stock front-left-top corner.
+	s := Default()
+	s.Stock.Size = Vec3{100, 60, 12}
+	prevFixed, err := PreviewJaws(JawRequest{Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X073-Y171"})
+	if err != nil {
+		t.Fatalf("PreviewJaws(mount): %v", err)
+	}
+	prevStock, err := PreviewJaws(JawRequest{Setup: prevFixed.Setup, ViseID: "vise-1", Action: "place-stock"})
+	if err != nil {
+		t.Fatalf("PreviewJaws(place-stock): %v", err)
+	}
+	lo, hi := StockBox(prevStock.Setup.Stock).Bounds()
+	wantOrigin := Vec3{lo[0], lo[1], hi[2]}
+	for i := 0; i < 3; i++ {
+		if math.Abs(prevStock.Setup.WorkOrigin.Position[i]-wantOrigin[i]) > 1e-6 {
+			t.Fatalf("PlaceStock WorkOrigin[%d] = %.4f, want %.4f", i, prevStock.Setup.WorkOrigin.Position[i], wantOrigin[i])
+		}
+	}
+
+	// Custom WorkOrigin (e.g. stock top center) is preserved across PlaceStock.
+	custom := prevFixed.Setup
+	custom.WorkOrigin = Pose{Position: Vec3{150, 110, 55.2}}
+	prevCustom, err := PreviewJaws(JawRequest{Setup: custom, ViseID: "vise-1", Action: "place-stock"})
+	if err != nil {
+		t.Fatalf("PreviewJaws(place-stock custom): %v", err)
+	}
+	if prevCustom.Setup.WorkOrigin != custom.WorkOrigin {
+		t.Fatalf("custom WorkOrigin was overwritten: got %+v, want %+v", prevCustom.Setup.WorkOrigin, custom.WorkOrigin)
+	}
+}
+
+

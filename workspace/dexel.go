@@ -567,11 +567,19 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 
 	zero := 0.0
 	report, err := gcode.Inspect(program, gcode.Setup{
-		IncludeMoves:   true,
-		AllowMultiTool: true,
-		TLO:            &zero,
-		G92:            []float64{0, 0, 0},
-		WorkOffsets:    map[string][]float64{"G54": {0, 0, 0}},
+		CoordinateSystem: "G54",
+		IncludeMoves:     true,
+		AllowMultiTool:   true,
+		TLO:              &zero,
+		G92:              []float64{0, 0, 0},
+		WorkOffsets: map[string][]float64{
+			"G54": {0, 0, 0},
+			"G55": {0, 0, 0},
+			"G56": {0, 0, 0},
+			"G57": {0, 0, 0},
+			"G58": {0, 0, 0},
+			"G59": {0, 0, 0},
+		},
 	})
 	if err != nil {
 		return CutSimResult{}, err
@@ -1222,7 +1230,12 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 }
 
 func isSimulatableMove(m gcode.Move) bool {
-	if m.MachineCoordinates || m.CoordinateSystem != "G54" {
+	if m.MachineCoordinates {
+		return false
+	}
+	switch m.CoordinateSystem {
+	case "G54", "G55", "G56", "G57", "G58", "G59":
+	default:
 		return false
 	}
 	if m.Motion != "G0" && m.Motion != "G1" && m.Motion != "G2" && m.Motion != "G3" {

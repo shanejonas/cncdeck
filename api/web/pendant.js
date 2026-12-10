@@ -1,4 +1,5 @@
-import { toolName } from './machining.js';
+import { isProbeTool, toolName, toolProgress } from './machining.js';
+import { jobName, resolveWaitingTool } from './jobs.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -40,40 +41,57 @@ function pendingApprovalsBanner(approvals) {
   if (!pending.length) return '';
   const first = pending[0];
   const extra = pending.length > 1 ? ` (+${pending.length - 1} more)` : '';
+  const actionMeta = [first.actor || 'agent', first.action || first.kind || ''].filter(Boolean).join(' · ');
   return `<section class="panel pendant-approval-banner" role="region" aria-label="Pending agent approval">
     <div class="pendant-approval-head">
       <span class="badge warn">Agent approval needed${esc(extra)}</span>
-      <span class="mono fine">${esc(first.actor || 'agent')} · ${esc(first.action_class || '')}</span>
+      <span class="mono fine">${esc(actionMeta)}</span>
     </div>
-    <h3>${esc(first.title || 'Proposed machine action')}</h3>
+    <h3>${esc(first.title || first.action || 'Proposed machine action')}</h3>
     ${first.summary ? `<p>${esc(first.summary)}</p>` : ''}
     <div class="pendant-approval-actions">
       <button type="button" data-action="approve-proposal" data-id="${esc(first.id)}">Approve &amp; execute</button>
       <button type="button" class="danger" data-action="reject-proposal" data-id="${esc(first.id)}">Reject</button>
-      <a class="button secondary" href="#agent">View all (${pending.length})</a>
+      <button type="button" class="secondary" data-action="open-approval-drawer">Inspect (${pending.length})</button>
     </div>
   </section>`;
 }
 
-export function pendantView(state, { fmt }) {
+function checkPill(label, value, yes = 'OK', no = 'Attention', goodValue = true) {
+  const cls = value == null ? 'neutral' : value === goodValue ? '' : 'warn';
+  const txt = value == null ? 'Unknown' : value ? yes : no;
+  return `<span class="badge ${cls}">${esc(label)}: ${esc(txt)}</span>`;
+}
+
+export function pendantView(state, { fmt, date }) {
   const s = state.status;
   const r = s?.report;
   const ready = state.readiness;
+  const diag = ready?.diagnostic;
   const connected = !!s?.connected && !s?.stale;
   const isIdle = connected && r?.state === 'Idle' && (r?.spindle?.[0] ?? 0) === 0 && !state.manual;
   const isAlarm = connected && r?.state === 'Alarm' && !state.manual;
+  const isHeld = connected && ['Hold', 'Pause'].includes(r?.state);
   const jogEnabled = isIdle && (s?.capability === 'simulator' || ready?.homed !== false);
-  const extOn = state.vacuum?.ext_on ?? ready?.diagnostic?.ext_on ?? null;
-  const activeJob = (state.jobs || []).find(j => ['running', 'paused', 'tool_change_wait'].includes(j.state));
+  const extOn = state.vacuum?.ext_on ?? diag?.ext_on ?? null;
+  const activeJob = (state.jobs || []).find(j => ['starting', 'running', 'paused', 'tool_change_wait'].includes(j.state));
+  const cutterWait = state.machining?.cutter?.state === 'tool_change_wait';
+  const toolWaitActive = activeJob?.state === 'tool_change_wait' || cutterWait;
+  const waitingTool = toolWaitActive ? resolveWaitingTool(activeJob, state.machining, s) : null;
+  const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'Tool';
+  const activeToolNum = r?.tool?.[0];
+  const validTool = isProbeTool(activeToolNum) || (activeToolNum >= 1 && activeToolNum <= 99);
   const feedNow = Number.isFinite(r?.feed?.[2]) ? Math.round(r.feed[2]) : null;
   const spindleNow = Number.isFinite(r?.spindle?.[2]) ? Math.round(r.spindle[2]) : null;
   const overrideAvail = connected && ['Idle', 'Run', 'Pause', 'Hold'].includes(r?.state);
+  const hasControls = ['machining', 'simulator'].includes(s?.capability);
+  const wcs = state.machining?.active_wcs || r?.fields?.WCS || 'G54';
 
   const droCards = ['X', 'Y', 'Z'].map((axis, idx) => `
     <div class="pendant-axis-card">
       <div class="pendant-axis-head">
         <span class="pendant-axis-badge">${axis}</span>
-        <span class="pendant-axis-sub">WORK · mm</span>
+        <span class="pendant-axis-sub">WORK · ${esc(wcs)}</span>
       </div>
       <div class="pendant-axis-work mono" data-axis="${idx}" data-coordinate="work">${fmt(r?.work_position?.[idx])}</div>
       <div class="pendant-axis-mach mono"><span>MCS</span><span data-axis="${idx}">${fmt(r?.machine_position?.[idx])}</span></div>
@@ -94,16 +112,39 @@ export function pendantView(state, { fmt }) {
     </button>
   `;
 
-  const holdButton = activeJob?.state === 'paused'
-    ? `<button type="button" class="pendant-hold-btn" data-action="resume-job" data-id="${esc(activeJob.id)}">RESUME JOB</button>`
-    : activeJob?.state === 'running'
-      ? `<button type="button" class="pendant-hold-btn is-hold" data-action="pause-job" data-id="${esc(activeJob.id)}">HOLD / PAUSE</button>`
-      : `<button type="button" class="pendant-hold-btn is-hold" data-action="pendant-hold" ${connected ? '' : 'disabled'}>HOLD (FEED 10%)</button>`;
+  const holdButton = toolWaitActive
+    ? `<button type="button" class="pendant-hold-btn" data-action="finish-cutter">CONFIRM ${esc(waitingLabel)} INSTALLED</button>`
+    : activeJob?.state === 'paused'
+      ? `<button type="button" class="pendant-hold-btn" data-action="resume-job" data-id="${esc(activeJob.id)}">RESUME JOB</button>`
+      : activeJob?.state === 'running'
+        ? `<button type="button" class="pendant-hold-btn is-hold" data-action="pause-job" data-id="${esc(activeJob.id)}">HOLD / PAUSE</button>`
+        : isHeld
+          ? `<button type="button" class="pendant-hold-btn" data-action="pendant-resume" ${connected ? '' : 'disabled'}>RESUME MOTION</button>`
+          : `<button type="button" class="pendant-hold-btn is-hold" data-action="pendant-hold" ${connected ? '' : 'disabled'}>FEED HOLD</button>`;
+
+  const cutterProgress = toolProgress(state.machining?.cutter, true, state.toolLibrary);
+  const mdiResult = state.mdiResult
+    ? `<div class="result ${state.mdiResult.error ? 'failed' : ''}"><strong>${esc(state.mdiResult.command || 'MDI')}</strong> · ${esc(state.mdiResult.state || 'done')}${state.mdiResult.error ? ' — ' + esc(state.mdiResult.error) : ''}</div>`
+    : '';
+
+  const activeJobBanner = activeJob
+    ? `<section class="panel pendant-job-strip" data-current-job="${esc(activeJob.state)}" aria-label="Active job">
+        <div class="pendant-job-strip-head">
+          <div>
+            <strong>${esc(jobName(activeJob))}</strong>
+            <span class="badge ${activeJob.state === 'tool_change_wait' || activeJob.state === 'paused' ? 'warn' : ''}">${esc(activeJob.state.replaceAll('_', ' '))}</span>
+          </div>
+          <a class="button secondary" href="#run">Open Run &amp; monitor →</a>
+        </div>
+        <div class="job-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
+      </section>`
+    : '';
 
   return `<div class="pendant-cockpit" id="pendant-cockpit">
     ${pendingApprovalsBanner(state.approvals)}
+    ${activeJobBanner}
 
-    <section class="pendant-emergency-strip" aria-label="Emergency controls">
+    <section class="pendant-emergency-strip${isAlarm ? ' has-alarm' : ''}" aria-label="Emergency controls">
       <button type="button" class="danger pendant-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>
         <span>⯃</span> HALT
       </button>
@@ -112,14 +153,31 @@ export function pendantView(state, { fmt }) {
       ${isAlarm ? '<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm">Clear Alarm</button>' : ''}
     </section>
 
-    <section class="panel pendant-dro-panel" aria-label="Digital readout">
+    <section class="panel pendant-dro-panel" aria-label="Digital readout and machine status">
       <div class="pendant-dro-grid">${droCards}</div>
       <div class="pendant-telemetry-strip">
-        <div><small>TOOL</small><strong id="active-tool" class="mono">${esc(toolName(r?.tool?.[0]))}</strong></div>
+        <div>
+          <small>ACTIVE TOOL</small>
+          <strong id="active-tool" class="mono">${esc(toolName(activeToolNum, state.toolLibrary))}</strong>
+          <span class="fine mono">TLO <span id="active-tlo">${fmt(r?.tool?.[1])}</span> mm</span>
+        </div>
         <div><small>SPINDLE</small><strong class="mono"><span id="rpm">${fmt(r?.spindle?.[0], 0)}</span> RPM</strong></div>
         <div><small>FEED OVR</small><strong id="override-feed-live" class="mono">${feedNow != null ? feedNow + '%' : '—'}</strong></div>
         <div><small>SPINDLE OVR</small><strong id="override-spindle-live" class="mono">${spindleNow != null ? spindleNow + '%' : '—'}</strong></div>
       </div>
+      <div class="pendant-status-bar">
+        <div class="pendant-interlocks">
+          ${checkPill('XYZ', ready?.homed, 'Homed', 'Needs homing')}
+          ${checkPill('E-Stop', diag?.emergency_stop, 'Active', 'Clear', false)}
+          ${checkPill('Probe', diag?.probe_triggered, 'Contact', 'Clear', false)}
+          ${checkPill('Cover', ready?.lid_closed, 'Closed', 'Open')}
+        </div>
+        ${hasControls ? `<div class="actions">
+          <button type="button" class="secondary" data-action="select-machine-tool" ${isIdle ? '' : 'disabled'}>Change tool</button>
+          ${validTool ? `<button type="button" class="quiet" data-action="calibrate-machine-tool" ${isIdle ? '' : 'disabled'}>${isProbeTool(activeToolNum) ? 'Calibrate probe' : 'Calibrate TLO'}</button>` : ''}
+        </div>` : ''}
+      </div>
+      ${cutterProgress ? `<div class="section-space">${cutterProgress}</div>` : ''}
     </section>
 
     <div class="pendant-controls-grid">
@@ -144,6 +202,7 @@ export function pendantView(state, { fmt }) {
             ${jogBtn('Z', -1, '↓', 'pendant-z-down')}
           </div>
         </div>
+        ${state.manual ? `<p class="machine-action-status" role="status">Running ${esc(state.manual.requested_action || 'manual move')}…</p>` : ''}
       </section>
 
       <div class="pendant-side-stack">
@@ -191,10 +250,35 @@ export function pendantView(state, { fmt }) {
         </section>
       </div>
     </div>
+
+    ${hasControls ? `<section class="panel pendant-mdi-panel">
+      <details id="pendant-mdi-details">
+        <summary>Quick MDI &amp; machine info</summary>
+        <div class="pendant-mdi-body section-space">
+          <form id="mdi-form" class="mdi-form">
+            <div class="mdi-input-row">
+              <input id="mdi-command" name="command" type="text" placeholder="e.g. G54, G0 Z10, M3 S10000" autocomplete="off" ${isIdle ? '' : 'disabled'}>
+              <button type="submit" class="secondary" ${isIdle ? '' : 'disabled'}>Send MDI</button>
+            </div>
+            <label class="inline-check">
+              <input id="mdi-allow-spindle" name="allow_spindle" type="checkbox">
+              <span>Allow spindle commands (M3/M4/M5)</span>
+            </label>
+          </form>
+          ${mdiResult}
+          <dl class="kv section-space">
+            <dt>Model</dt><dd>${esc(ready?.identity?.model || (s?.capability === 'simulator' ? 'Software Simulator' : 'Unknown'))}</dd>
+            <dt>Firmware</dt><dd>${esc(ready?.identity?.version || 'Unknown')}</dd>
+            <dt>Target</dt><dd>${esc(s?.target || 'Unknown')}</dd>
+            <dt>Observed</dt><dd>${esc(date ? date(s?.last_observed_at) : (s?.last_observed_at || '—'))}</dd>
+          </dl>
+        </div>
+      </details>
+    </section>` : ''}
   </div>`;
 }
 
-// WebGamepad polling loop active only while on #pendant.
+// WebGamepad polling loop active while on #pendant (or #setup quick-jog).
 export function createGamepadController({ onJog, onContinuousJog, onContinuousStop, onHalt, onCycleStep }) {
   let rafId = null;
   let running = false;
@@ -305,8 +389,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
     const zMag = Math.abs(ry);
 
     if (xyMag < GAMEPAD_TUNING.deadzone && zMag < GAMEPAD_TUNING.deadzone) {
-      // Quick light flick-tap inside the step zone that returned to center before
-      // stepSettleMs fires one crisp step on release.
       if (pendingStickStep && !stepFiredInHold && !requireCenterForStep) {
         const tap = pendingStickStep;
         lastStepAt = now;
@@ -319,7 +401,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       requireCenterForStep = false;
     }
 
-    // D-pad and Y/A face buttons always perform crisp discrete step jogs.
     let btnAxis = null;
     let btnDir = 0;
     if (btn(12)) { btnAxis = 'Y'; btnDir = 1; }
@@ -347,7 +428,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       return;
     }
 
-    // Decide whether the active analog stick is in the continuous zone (with hysteresis).
     let nextGroup = null;
     if (contActive && contGroup === 'xy') {
       if (xyMag >= GAMEPAD_TUNING.continuousExit) nextGroup = 'xy';
@@ -359,7 +439,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
     }
 
     if (nextGroup) {
-      // Cancel any pending step-zone tap as soon as the stick sweeps into continuous.
       pendingStickStep = null;
       stepZoneEnteredAt = 0;
       stepFiredInHold = false;
@@ -407,8 +486,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       return;
     }
 
-    // Exiting continuous zone when easing stick back toward center: stop cleanly
-    // and suppress steps until the stick returns inside the deadzone.
     if (contActive) {
       pendingStickStep = null;
       stepZoneEnteredAt = 0;
@@ -420,9 +497,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       return;
     }
 
-    // Precision step zone: stick deflected between deadzone and continuous threshold.
-    // Wait stepSettleMs before firing so a fast sweep from 0 -> full stick enters
-    // continuous mode cleanly without firing a blocking step move first.
     if (!requireCenterForStep && (xyMag >= GAMEPAD_TUNING.deadzone || zMag >= GAMEPAD_TUNING.deadzone)) {
       let axis = null;
       let dir = 0;
@@ -457,7 +531,6 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       return;
     }
 
-    // Deadman engaged, sticks centered.
     lastStepAt = 0;
     setModeUI(modeEl, barEl, speedEl, 'Mode: Ready', 'badge warn', 0, 0);
     rafId = requestAnimationFrame(tick);

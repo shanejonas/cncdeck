@@ -1,0 +1,244 @@
+package carvera
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+
+	"cncdeck/workspace"
+)
+
+type modeledStockBounds struct {
+	Lo          workspace.Vec3
+	Hi          workspace.Vec3
+	NominalTopZ float64
+	TransitZ    float64
+	JawTopZ     float64
+	HasJawCal   bool
+}
+
+func (c *Controller) modeledStockMachineBounds(start workspace.Vec3, tlo, radius float64, profile *MachineProfile) (modeledStockBounds, error) {
+	var out modeledStockBounds
+	s, err := c.Workspace()
+	if err != nil {
+		return out, err
+	}
+	if s.Stock.Removed {
+		return out, errors.New("stock is marked removed in Setup; unmark removed or disable Auto-stage")
+	}
+	viseID := s.Stock.Holding.ViseID
+	if viseID == "" {
+		for _, v := range s.Vises {
+			if v.Jaws.Fixed.Mounted {
+				viseID = v.ID
+				break
+			}
+		}
+	}
+	if viseID == "" {
+		return out, errors.New("mount and indicate a fixed jaw in Setup before using Auto-stage")
+	}
+	v, err := jawVise(s, viseID)
+	if err != nil {
+		return out, err
+	}
+
+	var plate workspace.Pose
+	transitZ := start[2]
+	if profile != nil {
+		pos, pl, err := c.jawPosition(s, v, *profile, start)
+		if err != nil {
+			return out, err
+		}
+		plate = pl
+		transitZ = pos.Overhead[2]
+	} else if s.MachineFromPlate != nil {
+		plate = *s.MachineFromPlate
+		if transitZ < -3 {
+			transitZ = -3
+		}
+	} else {
+		return out, errors.New("save a machine profile before using Auto-stage")
+	}
+
+	yaw := plate.Yaw + s.Stock.Pose.Yaw
+	if math.Abs(yaw-math.Round(yaw/90)*90) > 0.01 {
+		return out, errors.New("auto-stage requires modeled stock aligned with machine X and Y")
+	}
+
+	latest, err := c.LatestJawReading(v.ID)
+	if err != nil {
+		return out, err
+	}
+	record, _ := latest["record"].(*Record)
+	if record != nil && latest["matches_fixed_setup"] == true {
+		var jaw JawReading
+		if err := json.Unmarshal(record.Result, &jaw); err == nil && jaw.TopContact != nil && jaw.Fit != nil {
+			face := plate.Apply(v.Jaws.Fixed.Pose.Apply(workspace.Vec3{0, workspace.SmoothInsert().Inset, 0}))
+			faceYaw := (plate.Yaw + v.Jaws.Fixed.Pose.Yaw) * math.Pi / 180
+			nx, ny := -math.Sin(faceYaw), math.Cos(faceYaw)
+			shift := (jaw.Fit.FaceMidXY[0]-face[0])*nx + (jaw.Fit.FaceMidXY[1]-face[1])*ny
+			if math.Abs(shift) > 4 {
+				return out, errors.New("indicated fixed jaw face is more than 4 mm from saved mount; re-indicate before using Auto-stage")
+			}
+			plate.Position[0] += shift * nx
+			plate.Position[1] += shift * ny
+			jawTopPlateZ := v.Jaws.Fixed.Pose.Position[2] + workspace.SmoothInsert().TopHeight
+			jawTopMachZ := (*jaw.TopContact)[2] + (tlo - jaw.Plan.TLO)
+			plate.Position[2] = jawTopMachZ - jawTopPlateZ
+			out.JawTopZ = jawTopMachZ
+			out.HasJawCal = true
+		}
+	}
+	if !out.HasJawCal {
+		if c.cfg.Capability != Simulation {
+			return out, errors.New("indicate the fixed jaw before using Auto-stage on hardware (or uncheck Auto-stage to probe from current position)")
+		}
+		// In simulation without a recorded jaw sweep, place plate top so stock top is reachable.
+		plate.Position[2] = -87.35
+		out.JawTopZ = plate.Position[2] + v.Jaws.Fixed.Pose.Position[2] + workspace.SmoothInsert().TopHeight
+	}
+
+	box := workspace.StockBox(s.Stock)
+	box.Pose = workspace.Pose{Position: plate.Apply(box.Pose.Position), Yaw: yaw}
+	lo, hi := box.Bounds()
+	out.Lo = lo
+	out.Hi = hi
+	out.NominalTopZ = hi[2]
+	out.TransitZ = transitZ
+	if radius <= 0 {
+		radius = 1.0
+	}
+	return out, nil
+}
+
+func (c *Controller) planGeneralProbeAutoStage(spec *GeneralProbeSpec, start workspace.Vec3, tlo float64, profile *MachineProfile) (workspace.Vec3, float64, string, error) {
+	radius := spec.BallDiameterMM / 2
+	bounds, err := c.modeledStockMachineBounds(start, tlo, radius, profile)
+	if err != nil {
+		return workspace.Vec3{}, 0, "", err
+	}
+	const approachAboveTop = 8.0
+	stageZ := math.Min(bounds.TransitZ, bounds.NominalTopZ+approachAboveTop)
+	if stageZ < bounds.NominalTopZ+2.0 {
+		return workspace.Vec3{}, 0, "", fmt.Errorf("modeled stock top (Z %.2f mm) leaves less than 2 mm Z clearance below transit Z (%.2f mm)", bounds.NominalTopZ, bounds.TransitZ)
+	}
+	if spec.SearchDistanceMM < (stageZ-bounds.NominalTopZ)+6.0 {
+		spec.SearchDistanceMM = math.Min(50.0, math.Ceil((stageZ-bounds.NominalTopZ)+8.0))
+	}
+
+	cx := (bounds.Lo[0] + bounds.Hi[0]) / 2
+	cy := (bounds.Lo[1] + bounds.Hi[1]) / 2
+
+	switch spec.Routine {
+	case "z_surface":
+		stage := workspace.Vec3{cx, cy, stageZ}
+		note := fmt.Sprintf("Auto-staged over stock center (X %.2f, Y %.2f, Z %.2f mm; nominal top Z %.2f mm)", stage[0], stage[1], stage[2], bounds.NominalTopZ)
+		return stage, bounds.TransitZ, note, nil
+
+	case "xy_corner":
+		dirX, dirY, ok := cornerDirections(spec.Corner)
+		if !ok {
+			return workspace.Vec3{}, 0, "", errors.New("corner must be front_left, front_right, back_left, or back_right")
+		}
+		inboard := math.Min(5.0, spec.SearchDistanceMM*0.35)
+		edgeX := bounds.Lo[0]
+		if dirX < 0 {
+			edgeX = bounds.Hi[0]
+		}
+		edgeY := bounds.Lo[1]
+		if dirY < 0 {
+			edgeY = bounds.Hi[1]
+		}
+		sx := edgeX + dirX*inboard
+		sy := edgeY + dirY*inboard
+		if bounds.Hi[0]-bounds.Lo[0] < 2*inboard+2 || bounds.Hi[1]-bounds.Lo[1] < 2*inboard+2 {
+			sx, sy = cx, cy
+		}
+		stage := workspace.Vec3{sx, sy, stageZ}
+		note := fmt.Sprintf("Auto-staged over %s corner (X %.2f, Y %.2f, Z %.2f mm; nominal top Z %.2f mm)", spec.Corner, stage[0], stage[1], stage[2], bounds.NominalTopZ)
+		return stage, bounds.TransitZ, note, nil
+
+	case "boss_center":
+		if spec.ExpectedWidthMM <= 0 {
+			spec.ExpectedWidthMM = bounds.Hi[0] - bounds.Lo[0]
+		}
+		if spec.ExpectedLengthMM <= 0 {
+			spec.ExpectedLengthMM = bounds.Hi[1] - bounds.Lo[1]
+		}
+		stage := workspace.Vec3{cx, cy, stageZ}
+		note := fmt.Sprintf("Auto-staged over stock center for boss probe (X %.2f, Y %.2f, Z %.2f mm)", stage[0], stage[1], stage[2])
+		return stage, bounds.TransitZ, note, nil
+
+	default:
+		return workspace.Vec3{}, 0, "", fmt.Errorf("auto-stage from modeled stock supports z_surface, xy_corner, and boss_center (uncheck Auto-stage for %s)", spec.Routine)
+	}
+}
+
+func (c *Controller) planStockAngleAutoStage(spec StockAngleSpec, edgeCfg stockEdgeConfig, start workspace.Vec3, tlo, radius float64, profile *MachineProfile) (stagePos workspace.Vec3, transitZ float64, retractZ float64, err error) {
+	bounds, err := c.modeledStockMachineBounds(start, tlo, radius, profile)
+	if err != nil {
+		return workspace.Vec3{}, 0, 0, err
+	}
+	edgeLen := bounds.Hi[edgeCfg.traverseAxis] - bounds.Lo[edgeCfg.traverseAxis]
+	if spec.SpanMM > edgeLen-4.0 {
+		return workspace.Vec3{}, 0, 0, fmt.Errorf("span_mm (%.1f mm) must leave at least 2 mm margin at each end of the %.1f mm stock edge", spec.SpanMM, edgeLen)
+	}
+
+	standoff := radius + 5.0
+	if spec.SearchMM < standoff+4.0 {
+		return workspace.Vec3{}, 0, 0, fmt.Errorf("search_mm (%.1f mm) must be at least %.1f mm for auto-stage standoff", spec.SearchMM, standoff+4.0)
+	}
+
+	stageZ := bounds.NominalTopZ - 4.0
+	if bounds.HasJawCal && stageZ < bounds.JawTopZ+3.0 {
+		return workspace.Vec3{}, 0, 0, fmt.Errorf("auto-stage probe depth (Z %.2f mm) is too close to the fixed jaw top (Z %.2f mm); uncheck Auto-stage or use taller stock/parallels", stageZ, bounds.JawTopZ)
+	}
+	if stageZ > bounds.TransitZ-1.0 {
+		return workspace.Vec3{}, 0, 0, fmt.Errorf("auto-stage probe depth (Z %.2f mm) exceeds transit clearance Z (%.2f mm)", stageZ, bounds.TransitZ)
+	}
+
+	stagePos[2] = stageZ
+	traverseMid := (bounds.Lo[edgeCfg.traverseAxis] + bounds.Hi[edgeCfg.traverseAxis]) / 2
+	stagePos[edgeCfg.traverseAxis] = traverseMid - edgeCfg.traverseDir*(spec.SpanMM/2)
+	if edgeCfg.searchDir > 0 {
+		stagePos[edgeCfg.searchAxis] = bounds.Lo[edgeCfg.searchAxis] - standoff
+	} else {
+		stagePos[edgeCfg.searchAxis] = bounds.Hi[edgeCfg.searchAxis] + standoff
+	}
+
+	retractZ = math.Min(bounds.TransitZ, bounds.NominalTopZ+8.0)
+	return stagePos, bounds.TransitZ, retractZ, nil
+}
+
+// execAutoStageTransit safely retracts to transitZ, transits XY to stagePos at
+// clearance height, and performs a protected G38.3 descent down to stagePos[2]
+// so any unexpected contact immediately halts the descent.
+func (c *Controller) execAutoStageTransit(t *transaction, activeTool int, tlo float64, curPos, stagePos workspace.Vec3, transitZ float64) error {
+	if curPos[2] < transitZ-jawPositionTolerance {
+		up := workspace.Vec3{curPos[0], curPos[1], transitZ}
+		if err := c.probeMove(t, activeTool, tlo, up, "z-fast"); err != nil {
+			return fmt.Errorf("auto-stage Z retract: %w", err)
+		}
+		curPos = up
+	}
+	if math.Abs(curPos[0]-stagePos[0]) > jawPositionTolerance || math.Abs(curPos[1]-stagePos[1]) > jawPositionTolerance {
+		over := workspace.Vec3{stagePos[0], stagePos[1], curPos[2]}
+		if err := c.probeMove(t, activeTool, tlo, over, "xy-fast"); err != nil {
+			return fmt.Errorf("auto-stage XY transit: %w", err)
+		}
+		curPos = over
+	}
+	dz := stagePos[2] - curPos[2]
+	if dz < -jawPositionTolerance {
+		if _, err := c.probeSeek(t, activeTool, tlo, 240, curPos, 2, dz, false); err != nil {
+			return fmt.Errorf("auto-stage protected descent: %w", err)
+		}
+	} else if dz > jawPositionTolerance {
+		if err := c.probeMove(t, activeTool, tlo, stagePos, "z-fast"); err != nil {
+			return fmt.Errorf("auto-stage Z move: %w", err)
+		}
+	}
+	return nil
+}

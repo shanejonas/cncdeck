@@ -474,6 +474,15 @@ func TestPillarsMetrologyEndpoints(t *testing.T) {
 	})
 	h2 := (Server{Machine: c2}).Handler()
 
+	// GET /metrology/stock-angle before any measurement must return 200 with null (never 404).
+	w = doJSON(t, h2, http.MethodGet, "/metrology/stock-angle", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /metrology/stock-angle before measurement: got %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+	if strings.TrimSpace(w.Body.String()) != "null" {
+		t.Fatalf("GET /metrology/stock-angle before measurement: got %q, want null", strings.TrimSpace(w.Body.String()))
+	}
+
 	// POST /metrology/stock-angle
 	w = doJSON(t, h2, http.MethodPost, "/metrology/stock-angle", map[string]any{
 		"spec": carvera.StockAngleSpec{
@@ -493,6 +502,19 @@ func TestPillarsMetrologyEndpoints(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &angleRes)
 	if math.Abs(angleRes.AngleDegrees) > 0.05 || angleRes.RotationCommand == "" {
 		t.Fatalf("unexpected stock angle result: %+v", angleRes)
+	}
+
+	// GET /metrology/stock-angle now returns 200 with the saved StockAngleResult.
+	w = doJSON(t, h2, http.MethodGet, "/metrology/stock-angle", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /metrology/stock-angle after measurement: got %d (%s)", w.Code, w.Body.String())
+	}
+	var loadedAngle carvera.StockAngleResult
+	if err := json.Unmarshal(w.Body.Bytes(), &loadedAngle); err != nil {
+		t.Fatalf("decode GET /metrology/stock-angle: %v", err)
+	}
+	if loadedAngle.WCS != "G54" || loadedAngle.Edge != "front_y" || math.Abs(loadedAngle.AngleDegrees-angleRes.AngleDegrees) > 1e-6 {
+		t.Fatalf("GET /metrology/stock-angle mismatch: got %+v, want %+v", loadedAngle, angleRes)
 	}
 
 	// Surface map review -> run -> list -> get -> warp.

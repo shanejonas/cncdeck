@@ -2,24 +2,27 @@ package carvera
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"regexp"
 	"slices"
+	"sort"
 	"time"
 
 	"cncdeck/protocol"
 	"cncdeck/workspace"
 )
 
-var generalProbeSyntax = regexp.MustCompile(`^(?:G38\.2 [XYZ]-?[0-9]{1,2}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G38\.3 Z-[0-9]{1,2}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G53 G1 (?:[XYZ]-?[0-9]{1,3}\.[0-9]{3}|X-?[0-9]{1,3}\.[0-9]{3} Y-?[0-9]{1,3}\.[0-9]{3}) F(?:120|300)|G10 L2 P[1-6] X-?[0-9]{1,3}\.[0-9]{4} Y-?[0-9]{1,3}\.[0-9]{4} Z-?[0-9]{1,3}\.[0-9]{4} R-?[0-9]{1,3}(?:\.[0-9]{1,4})?|G5[4-9])$`)
+var generalProbeSyntax = regexp.MustCompile(`^(?:G38\.2 [XYZ]-?[0-9]{1,2}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G38\.3 Z-[0-9]{1,3}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G53 G1 (?:[XYZ]-?[0-9]{1,3}\.[0-9]{3}|X-?[0-9]{1,3}\.[0-9]{3} Y-?[0-9]{1,3}\.[0-9]{3}) F(?:120|300|600|900|1200)|G10 L2 P[1-6] X-?[0-9]{1,3}\.[0-9]{4} Y-?[0-9]{1,3}\.[0-9]{4} Z-?[0-9]{1,3}\.[0-9]{4} R-?[0-9]{1,3}(?:\.[0-9]{1,4})?|G5[4-9])$`)
 
 // GeneralProbeSpec configures a composable general probing routine.
 type GeneralProbeSpec struct {
 	Routine            string  `json:"routine"`
 	WCS                string  `json:"wcs,omitempty"`
 	SetOrigin          bool    `json:"set_origin"`
+	AutoStage          bool    `json:"auto_stage,omitempty"`
 	Corner             string  `json:"corner,omitempty"`
 	Axis               string  `json:"axis,omitempty"`
 	Feature            string  `json:"feature,omitempty"`
@@ -43,16 +46,35 @@ type ProbeWaypoint struct {
 
 // GeneralProbeReview is the validated, expiring plan returned by ReviewGeneralProbe.
 type GeneralProbeReview struct {
-	ID             string           `json:"id,omitempty"`
-	Expires        time.Time        `json:"expires_at"`
-	Generation     uint64           `json:"generation"`
-	Epoch          uint64           `json:"-"`
-	Spec           GeneralProbeSpec `json:"spec"`
-	ActiveTool     int              `json:"active_tool"`
-	TLO            float64          `json:"tlo_mm"`
-	Start          workspace.Vec3   `json:"start_machine_mm"`
-	Waypoints      []ProbeWaypoint  `json:"waypoints"`
-	existingOrigin workspace.Vec3
+	ID               string           `json:"id,omitempty"`
+	Expires          time.Time        `json:"expires_at"`
+	Generation       uint64           `json:"generation"`
+	Session          string           `json:"session,omitempty"`
+	Epoch            uint64           `json:"-"`
+	Spec             GeneralProbeSpec `json:"spec"`
+	ActiveTool       int              `json:"active_tool"`
+	TLO              float64          `json:"tlo_mm"`
+	Start            workspace.Vec3   `json:"start_machine_mm"`
+	AutoStaged       bool             `json:"auto_staged,omitempty"`
+	TransitZ         *float64         `json:"transit_z_machine_mm,omitempty"`
+	StagePosition    *workspace.Vec3  `json:"stage_position_machine_mm,omitempty"`
+	StageNote        string           `json:"stage_note,omitempty"`
+	Waypoints        []ProbeWaypoint  `json:"waypoints"`
+	existingOrigin   workspace.Vec3
+	existingRotation float64
+}
+
+// ProbedWCSOrigin summarizes the latest completed general probe origin(s) for one WCS.
+type ProbedWCSOrigin struct {
+	WCS            string         `json:"wcs"`
+	Origin         workspace.Vec3 `json:"origin_machine_mm"`
+	ProbedAxes     [3]bool        `json:"probed_axes"`
+	ProbeTLO       float64        `json:"probe_tlo_mm"`
+	Routines       []string       `json:"routines,omitempty"`
+	LastRecordID   string         `json:"last_record_id"`
+	Generation     uint64         `json:"generation"`
+	UpdatedAt      time.Time      `json:"updated_at"`
+	CurrentSession bool           `json:"current_session"`
 }
 
 // GeneralProbeResult stores the completed measurement and any applied WCS offset.
@@ -166,10 +188,12 @@ func normalizeGeneralProbeSpec(spec GeneralProbeSpec) (GeneralProbeSpec, error) 
 			spec.ExpectedWidthMM = spec.ExpectedDiameterMM
 			spec.ExpectedLengthMM = spec.ExpectedDiameterMM
 		}
-		if !finite(spec.ExpectedWidthMM) || !finite(spec.ExpectedLengthMM) ||
-			spec.ExpectedWidthMM < 1 || spec.ExpectedWidthMM > 200 ||
-			spec.ExpectedLengthMM < 1 || spec.ExpectedLengthMM > 200 {
-			return spec, errors.New("boss_center requires expected width and length (or expected_diameter_mm) of 1–200 mm")
+		if !(spec.AutoStage && spec.ExpectedWidthMM == 0 && spec.ExpectedLengthMM == 0) {
+			if !finite(spec.ExpectedWidthMM) || !finite(spec.ExpectedLengthMM) ||
+				spec.ExpectedWidthMM < 1 || spec.ExpectedWidthMM > 200 ||
+				spec.ExpectedLengthMM < 1 || spec.ExpectedLengthMM > 200 {
+				return spec, errors.New("boss_center requires expected width and length (or expected_diameter_mm) of 1–200 mm")
+			}
 		}
 		if spec.SearchDistanceMM <= spec.ClearanceMM {
 			return spec, errors.New("search_distance_mm must exceed clearance_mm to reach outside boss faces")
@@ -388,17 +412,47 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 	} else if spec.SetOrigin {
 		return review, fmt.Errorf("%s offset is unavailable in $# report", spec.WCS)
 	}
+	review.existingRotation = t.Rotations[spec.WCS]
 
 	review.Generation = t.Status.Generation
+	review.Session = c.machiningSession
 	review.ActiveTool = activeTool
 	review.TLO = *t.CoordinateTLO
 	review.Start = workspace.Vec3(r.Machine[:3])
-	review.Waypoints = planGeneralProbeWaypoints(spec, review.Start)
 
+	var profilePtr *MachineProfile
 	if profile, err := c.profileFor(t.Identity); err == nil {
+		pCopy := profile
+		profilePtr = &pCopy
+	}
+
+	probeOrigin := review.Start
+	var stageWaypoints []ProbeWaypoint
+	if spec.AutoStage {
+		stagePos, transitZ, note, err := c.planGeneralProbeAutoStage(&spec, review.Start, review.TLO, profilePtr)
+		if err != nil {
+			return review, err
+		}
+		review.Spec = spec
+		review.AutoStaged = true
+		tz := transitZ
+		sp := stagePos
+		review.TransitZ = &tz
+		review.StagePosition = &sp
+		review.StageNote = note
+		stageWaypoints = append(stageWaypoints,
+			ProbeWaypoint{Label: "retract clearance Z", Kind: "move", Position: workspace.Vec3{review.Start[0], review.Start[1], transitZ}},
+			ProbeWaypoint{Label: "transit XY over stock", Kind: "move", Position: workspace.Vec3{stagePos[0], stagePos[1], transitZ}},
+			ProbeWaypoint{Label: "protected Z descent to stage", Kind: "probe", Position: stagePos},
+		)
+		probeOrigin = stagePos
+	}
+	review.Waypoints = append(stageWaypoints, planGeneralProbeWaypoints(spec, probeOrigin)...)
+
+	if profilePtr != nil {
 		for _, wp := range review.Waypoints {
 			for axis, name := range []string{"X", "Y", "Z"} {
-				lim := profile.Axes[name]
+				lim := profilePtr.Axes[name]
 				if lim.Minimum != nil && wp.Position[axis] < *lim.Minimum {
 					return review, fmt.Errorf("probe waypoint %q exceeds %s minimum travel limit (%.3f < %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Minimum)
 				}
@@ -474,19 +528,30 @@ func (c *Controller) RunGeneralProbe(ctx context.Context, reviewID string, confi
 		if err := c.generalProbeAt(t, *p, p.Start, false); err != nil {
 			return err
 		}
+		execPlan := *p
+		if p.AutoStaged && p.StagePosition != nil {
+			transitZ := p.Start[2]
+			if p.TransitZ != nil {
+				transitZ = *p.TransitZ
+			}
+			if err := c.execAutoStageTransit(t, p.ActiveTool, p.TLO, p.Start, *p.StagePosition, transitZ); err != nil {
+				return err
+			}
+			execPlan.Start = *p.StagePosition
+		}
 		var origin *workspace.Vec3
 		var runErr error
-		switch p.Spec.Routine {
+		switch execPlan.Spec.Routine {
 		case "z_surface":
-			origin, runErr = c.execZSurface(t, *p, &res)
+			origin, runErr = c.execZSurface(t, execPlan, &res)
 		case "xy_corner":
-			origin, runErr = c.execXYCorner(t, *p, &res)
+			origin, runErr = c.execXYCorner(t, execPlan, &res)
 		case "bore_center":
-			origin, runErr = c.execBoreCenter(t, *p, &res)
+			origin, runErr = c.execBoreCenter(t, execPlan, &res)
 		case "boss_center":
-			origin, runErr = c.execBossCenter(t, *p, &res)
+			origin, runErr = c.execBossCenter(t, execPlan, &res)
 		case "web_pocket":
-			origin, runErr = c.execWebPocket(t, *p, &res)
+			origin, runErr = c.execWebPocket(t, execPlan, &res)
 		default:
 			return errors.New("unknown probe routine")
 		}
@@ -498,7 +563,12 @@ func (c *Controller) RunGeneralProbe(ctx context.Context, reviewID string, confi
 			if !ok {
 				return errors.New("invalid WCS")
 			}
-			cmd := fmt.Sprintf("G10 L2 P%d X%.4f Y%.4f Z%.4f R0", wcsNum, origin[0], origin[1], origin[2])
+			var cmd string
+			if math.Abs(p.existingRotation) < 0.0005 {
+				cmd = fmt.Sprintf("G10 L2 P%d X%.4f Y%.4f Z%.4f R0", wcsNum, origin[0], origin[1], origin[2])
+			} else {
+				cmd = fmt.Sprintf("G10 L2 P%d X%.4f Y%.4f Z%.4f R%.4f", wcsNum, origin[0], origin[1], origin[2], p.existingRotation)
+			}
 			if err := c.ack(t, generalProbe, cmd); err != nil {
 				return err
 			}
@@ -520,11 +590,12 @@ func (c *Controller) RunGeneralProbe(ctx context.Context, reviewID string, confi
 		case check.CoordinateSystem != p.Spec.WCS:
 			err = fmt.Errorf("machine did not select %s", p.Spec.WCS)
 		default:
-			err = verifyWCS(check, p.Spec.WCS, *plannedOrigin)
+			err = verifyWCS(check, p.Spec.WCS, *plannedOrigin, p.existingRotation)
 		}
 		if err == nil {
 			res.WCS = p.Spec.WCS
 			res.AppliedOrigin = plannedOrigin
+			c.setActiveWCS(p.Spec.WCS)
 		}
 	}
 
@@ -540,10 +611,10 @@ func nearVec3(a, b workspace.Vec3, tol float64) bool {
 	return true
 }
 
-func verifyWCS(t ToolInspection, wcs string, want workspace.Vec3) error {
+func verifyWCS(t ToolInspection, wcs string, want workspace.Vec3, wantRotation float64) error {
 	got := t.Offsets[wcs]
 	rotation, hasRotation := t.Rotations[wcs]
-	if len(got) < 3 || !hasRotation || rotation != 0 {
+	if len(got) < 3 || !hasRotation || math.Abs(rotation-wantRotation) > 0.001 {
 		return fmt.Errorf("%s offset or rotation is unavailable", wcs)
 	}
 	for i, x := range want {
@@ -552,6 +623,150 @@ func verifyWCS(t ToolInspection, wcs string, want workspace.Vec3) error {
 		}
 	}
 	return nil
+}
+
+func generalProbeAxes(spec GeneralProbeSpec) [3]bool {
+	switch spec.Routine {
+	case "z_surface":
+		return [3]bool{false, false, true}
+	case "xy_corner":
+		return [3]bool{true, true, true}
+	case "bore_center", "boss_center":
+		return [3]bool{true, true, false}
+	case "web_pocket":
+		if spec.Axis == "Y" {
+			return [3]bool{false, true, false}
+		}
+		return [3]bool{true, false, false}
+	default:
+		return [3]bool{true, true, true}
+	}
+}
+
+func (c *Controller) generalProbeSessionMatches(res GeneralProbeResult, generation uint64) bool {
+	if generation == 0 || res.Plan.Generation != generation {
+		return false
+	}
+	return res.Plan.Session == "" || res.Plan.Session == c.machiningSession
+}
+
+type parsedGeneralProbe struct {
+	rec Record
+	res GeneralProbeResult
+}
+
+func (c *Controller) loadCompletedGeneralProbes() ([]parsedGeneralProbe, error) {
+	c.mu.Lock()
+	rows, err := c.store.list("general-probe")
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	var out []parsedGeneralProbe
+	for _, row := range rows {
+		if row.State != "completed" {
+			continue
+		}
+		var res GeneralProbeResult
+		if json.Unmarshal(row.Result, &res) != nil || res.WCS == "" || res.AppliedOrigin == nil {
+			continue
+		}
+		if _, ok := wcsNumber(res.WCS); !ok {
+			continue
+		}
+		out = append(out, parsedGeneralProbe{rec: row, res: res})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].rec.CreatedAt.Equal(out[j].rec.CreatedAt) {
+			return out[i].rec.CreatedAt.Before(out[j].rec.CreatedAt)
+		}
+		if !out[i].rec.UpdatedAt.Equal(out[j].rec.UpdatedAt) {
+			return out[i].rec.UpdatedAt.Before(out[j].rec.UpdatedAt)
+		}
+		return out[i].rec.ID < out[j].rec.ID
+	})
+	return out, nil
+}
+
+func mergeProbedOrigin(dst *ProbedWCSOrigin, item parsedGeneralProbe, currentSession bool) {
+	axes := generalProbeAxes(item.res.Plan.Spec)
+	if dst.LastRecordID == "" {
+		*dst = ProbedWCSOrigin{
+			WCS:            item.res.WCS,
+			Origin:         *item.res.AppliedOrigin,
+			ProbedAxes:     axes,
+			ProbeTLO:       item.res.Plan.TLO,
+			Routines:       []string{item.res.Plan.Spec.Routine},
+			LastRecordID:   item.rec.ID,
+			Generation:     item.res.Plan.Generation,
+			UpdatedAt:      item.rec.UpdatedAt,
+			CurrentSession: currentSession,
+		}
+		return
+	}
+	for i := 0; i < 3; i++ {
+		if axes[i] {
+			dst.Origin[i] = item.res.AppliedOrigin[i]
+			dst.ProbedAxes[i] = true
+		} else if !dst.ProbedAxes[i] {
+			dst.Origin[i] = item.res.AppliedOrigin[i]
+		}
+	}
+	if axes[2] {
+		dst.ProbeTLO = item.res.Plan.TLO
+	}
+	if item.res.Plan.Spec.Routine != "" && !slices.Contains(dst.Routines, item.res.Plan.Spec.Routine) {
+		dst.Routines = append(dst.Routines, item.res.Plan.Spec.Routine)
+	}
+	dst.LastRecordID = item.rec.ID
+	dst.Generation = item.res.Plan.Generation
+	dst.UpdatedAt = item.rec.UpdatedAt
+	dst.CurrentSession = currentSession
+}
+
+// probedOriginsForGeneration returns completed general-probe WCS origins from
+// the current controller session and specified connection generation.
+func (c *Controller) probedOriginsForGeneration(generation uint64) (map[string]ProbedWCSOrigin, error) {
+	items, err := c.loadCompletedGeneralProbes()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]ProbedWCSOrigin{}
+	for _, item := range items {
+		if !c.generalProbeSessionMatches(item.res, generation) {
+			continue
+		}
+		cur := out[item.res.WCS]
+		mergeProbedOrigin(&cur, item, true)
+		out[item.res.WCS] = cur
+	}
+	return out, nil
+}
+
+// ProbedOrigins returns a map of WCS (G54–G59) to its latest completed
+// general-probe origin summary for display in setup and run views.
+func (c *Controller) ProbedOrigins() (map[string]ProbedWCSOrigin, error) {
+	items, err := c.loadCompletedGeneralProbes()
+	if err != nil {
+		return nil, err
+	}
+	status := c.session.snapshot()
+	liveGen := uint64(0)
+	if status.Connected && !status.Stale {
+		liveGen = status.Generation
+	}
+	out := map[string]ProbedWCSOrigin{}
+	for _, item := range items {
+		isCurrent := liveGen != 0 && c.generalProbeSessionMatches(item.res, liveGen)
+		cur, exists := out[item.res.WCS]
+		if exists && cur.Generation != item.res.Plan.Generation {
+			// A newer connection generation supersedes older probe results for this WCS.
+			cur = ProbedWCSOrigin{}
+		}
+		mergeProbedOrigin(&cur, item, isCurrent)
+		out[item.res.WCS] = cur
+	}
+	return out, nil
 }
 
 func (c *Controller) generalProbeAt(t *transaction, review GeneralProbeReview, want workspace.Vec3, permitContact bool) error {

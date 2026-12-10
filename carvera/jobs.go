@@ -75,7 +75,7 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 		return Record{}, err
 	}
 	var requiredTools []int
-	if c.cfg.Capability == Machining {
+	if c.cfg.Capability == Machining || c.cfg.Capability == Simulation {
 		_, initialPlan, err := gcode.PrepareMultiToolProgram(data, 0)
 		if err != nil {
 			return Record{}, err
@@ -145,17 +145,17 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 	return op, nil
 }
 func (c *Controller) StartJob(ctx context.Context, id, key string) (Record, error) {
-	return c.startJob(id, key, "", false)
+	return c.startJob(id, key, "", false, c.cfg.Capability == Machining)
 }
 
 func (c *Controller) StartReviewedJob(id, key, review string, confirmed bool) (Record, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
-	return c.startJob(id, key, review, confirmed)
+	return c.startJob(id, key, review, confirmed, true)
 }
 
-func (c *Controller) startJob(id, key, review string, confirmed bool) (Record, error) {
+func (c *Controller) startJob(id, key, review string, confirmed, requireReview bool) (Record, error) {
 	if err := c.authorize(playJob); err != nil {
 		return Record{}, err
 	}
@@ -165,7 +165,7 @@ func (c *Controller) startJob(id, key, review string, confirmed bool) (Record, e
 		return r, err
 	}
 	var planned *JobReview
-	if c.cfg.Capability == Machining {
+	if requireReview {
 		p := c.jobPreview
 		if !confirmed || p == nil || p.ID != review || p.Job != id || time.Now().After(p.Expires) {
 			return Record{}, errors.New("review the job and confirm the start first")
@@ -420,7 +420,7 @@ func readTextWithAlarm(t *transaction, match func(string) bool, allowAlarm bool)
 	}
 	var awaitingStatus time.Time
 	matched := false
-	for !matched || !awaitingStatus.IsZero() {
+	for !matched {
 		var f protocol.Frame
 		select {
 		case <-t.stop:
@@ -428,13 +428,19 @@ func readTextWithAlarm(t *transaction, match func(string) bool, allowAlarm bool)
 		case <-t.ctx.Done():
 			return all, t.ctx.Err()
 		case now := <-ticks:
+			// Carvera firmware blocks '?' status replies while G38.2/G38.3
+			// is actively probing, so keep polling as a Wi-Fi keepalive but
+			// allow up to 45s for slow probe moves before treating the link
+			// as silently stalled.
 			if awaitingStatus.IsZero() {
 				if err := t.pollWhileWaiting(); err != nil {
 					return all, err
 				}
 				awaitingStatus = now
-			} else if now.Sub(awaitingStatus) >= 6*time.Second {
-				return all, fmt.Errorf("no realtime status during jaw move: %w", ErrDisconnected)
+			} else if now.Sub(awaitingStatus) >= 45*time.Second {
+				return all, fmt.Errorf("no realtime status during probe/motion wait: %w", ErrDisconnected)
+			} else if err := t.pollWhileWaiting(); err != nil {
+				return all, err
 			}
 			continue
 		case reply := <-t.replies:

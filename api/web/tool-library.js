@@ -1,3 +1,5 @@
+import { probeCalibrationCard } from './metrology.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -11,8 +13,19 @@ const TOOL_KINDS = [
   ['vbit', 'V-bit'],
   ['engraver', 'Engraver'],
   ['threadmill', 'Threadmill'],
-  ['probe_3d', '3D Probe'],
-  ['probe_z', 'Wired Z probe'],
+  ['probe_3d', '3D Touch Probe'],
+  ['probe_z', 'Wired Z Probe'],
+];
+
+const TOOL_FILTERS = [
+  ['all', 'All'],
+  ['endmill', 'Endmills'],
+  ['ballnose', 'Ballnose'],
+  ['chamfer_v', 'Chamfer / V'],
+  ['drill', 'Drills'],
+  ['threadmill', 'Threadmills'],
+  ['pcb', 'PCB (T60–89)'],
+  ['probe', 'Probes'],
 ];
 
 const TOOL_MATERIALS = [
@@ -56,13 +69,35 @@ function formatCutTime(seconds) {
 }
 
 function toolLabel(number) {
-  if (number === 0) return 'T0 (Probe)';
-  if (number === 999990) return 'T999990 (3D)';
+  if (number === 0) return 'T0 · Wired Z Probe';
+  if (number === 999990) return 'T999990 · 3D Touch Probe';
   return `T${number}`;
 }
 
 function kindLabel(kind) {
   return TOOL_KINDS.find(([id]) => id === kind)?.[1] || kind || '—';
+}
+
+function matchesFilter(tool, filter, query) {
+  if (filter && filter !== 'all') {
+    const n = Number(tool.number);
+    const k = String(tool.kind || '');
+    if (filter === 'endmill' && !['endmill', 'facemill'].includes(k)) return false;
+    if (filter === 'ballnose' && k !== 'ballnose') return false;
+    if (filter === 'chamfer_v' && !['chamfer', 'vbit', 'engraver'].includes(k)) return false;
+    if (filter === 'drill' && k !== 'drill') return false;
+    if (filter === 'threadmill' && k !== 'threadmill') return false;
+    if (filter === 'pcb' && !(n >= 60 && n <= 89)) return false;
+    if (filter === 'probe' && !(n === 0 || n === 999990 || k === 'probe_3d' || k === 'probe_z')) return false;
+  }
+  if (query) {
+    const q = query.trim().toLowerCase();
+    if (q) {
+      const hay = `t${tool.number} ${tool.name || ''} ${tool.kind || ''} ${tool.material || ''} ${tool.notes || ''} ${tool.diameter_mm || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+  }
+  return true;
 }
 
 function toolEditorForm(draft) {
@@ -172,7 +207,7 @@ const IMPORT_FORMAT_LABELS = {
   csv: 'CSV',
 };
 
-function toolImportResultBox(result) {
+function toolImportResultBox(result, isPreview = false) {
   if (!result) return '';
   const formatLabel = IMPORT_FORMAT_LABELS[result.format] || result.format || 'file';
   const imported = Number(result.imported || 0);
@@ -180,26 +215,53 @@ function toolImportResultBox(result) {
   const updated = Number(result.updated || 0);
   const skipped = Number(result.skipped || 0);
   const deleted = Number(result.deleted || 0);
-  const counts = [`${created} created`, `${updated} updated`, `${skipped} skipped`];
-  if (deleted > 0) counts.push(`${deleted} deleted`);
+  const counts = [`${created} create`, `${updated} update`, `${skipped} skip`];
+  if (deleted > 0) counts.push(`${deleted} delete`);
   const warnings = Array.isArray(result.warnings) ? result.warnings : [];
   const warningHtml = warnings.length
     ? `<ul class="bullet-list">${warnings.map(w => `<li>${esc(w)}</li>`).join('')}</ul>`
     : '';
+  const previewRows = isPreview && Array.isArray(result.tools) && result.tools.length
+    ? `<div class="table-wrap section-space"><table>
+        <thead><tr><th>Tool #</th><th>Name</th><th>Kind</th><th>Diameter</th><th>Stickout</th></tr></thead>
+        <tbody>${result.tools.slice(0, 40).map(t => `<tr>
+          <td class="mono"><strong>T${esc(t.number)}</strong></td>
+          <td>${esc(t.name)}</td>
+          <td>${esc(kindLabel(t.kind))}</td>
+          <td class="mono">Ø${Number(t.diameter_mm || 0).toFixed(2)} mm</td>
+          <td class="mono">${Number(t.stickout_mm || 0).toFixed(1)} mm</td>
+        </tr>`).join('')}</tbody>
+      </table>${result.tools.length > 40 ? `<p class="fine">Showing first 40 of ${result.tools.length} parsed tools.</p>` : ''}</div>`
+    : '';
+  const confirmBtn = isPreview
+    ? `<div class="actions section-space"><button type="button" data-action="import-tool-library">Confirm &amp; import ${esc(imported)} tool${imported === 1 ? '' : 's'}</button></div>`
+    : '';
   return `<div id="tl-import-result" class="result tl-import-result${warnings.length ? ' has-warnings' : ''}">
     <div class="tl-import-result-head">
-      <strong>Imported ${esc(imported)} tool${imported === 1 ? '' : 's'}</strong>
+      <strong>${isPreview ? `Dry-run preview: ${esc(imported)} tool${imported === 1 ? '' : 's'} parsed` : `Imported ${esc(imported)} tool${imported === 1 ? '' : 's'}`}</strong>
       <span class="badge neutral">${esc(formatLabel)}</span>
     </div>
     <p class="fine tl-import-counts">${esc(counts.join(' · '))}</p>
     ${warningHtml}
+    ${previewRows}
+    ${confirmBtn}
   </div>`;
 }
 
-export function toolLibraryPanel(state, {fmt, date}) {
-  const tools = state.toolLibrary || [];
-  const rows = tools.map(t => {
+export function toolLibraryPanel(state, { fmt, date }) {
+  const allTools = state.toolLibrary || [];
+  const filter = state.toolFilter || 'all';
+  const query = state.toolSearch || '';
+  const filtered = allTools.filter(t => matchesFilter(t, filter, query));
+  const s = state.status;
+  const idleConnected = !!s?.connected && !s?.stale && s?.report?.state === 'Idle' && ['machining', 'simulator'].includes(s?.capability);
+  const activeToolNum = s?.report?.tool?.[0];
+
+  const rows = filtered.map(t => {
     const canDelete = t.number >= 1 && t.number <= 99;
+    const is3DProbe = t.number === 999990;
+    const isInstalled = idleConnected && activeToolNum === t.number;
+    const calDia = is3DProbe ? state.probeCalibration?.calibrated_ball_diameter_mm : null;
     const tlo = t.last_measured_tlo_mm != null
       ? `<span class="mono">${fmt(t.last_measured_tlo_mm, 3)} mm</span>${t.last_calibrated_at ? `<span class="job-subline">${esc(date(t.last_calibrated_at))}</span>` : ''}`
       : '<span class="fine">Uncalibrated</span>';
@@ -208,11 +270,12 @@ export function toolLibraryPanel(state, {fmt, date}) {
       (t.corner_radius_mm > 0 ? ` · R${fmt(t.corner_radius_mm, 2)}` : '') +
       (t.pitch_mm > 0 ? ` · P${t.pitch_min_mm > 0 ? fmt(t.pitch_min_mm, 2) + '–' : ''}${fmt(t.pitch_mm, 2)}` : '') +
       (t.tip_angle_deg > 0 ? ` · ${fmt(t.tip_angle_deg, 0)}°` : '') +
-      (t.single_form ? ' · 1-form' : '');
+      (t.single_form ? ' · 1-form' : '') +
+      (Number.isFinite(calDia) ? ` · Cal Ø${fmt(calDia, 3)}` : '');
     const holder = `Ø${fmt(t.holder_diameter_mm, 1)} × ${fmt(t.holder_length_mm, 1)} mm`;
     const usage = `${formatCutTime(t.usage_seconds)} · ${t.job_count || 0} jobs`;
     return `<tr>
-      <td class="mono"><strong>${esc(toolLabel(t.number))}</strong></td>
+      <td class="mono"><strong>${esc(toolLabel(t.number))}</strong>${isInstalled ? ' <span class="badge">Loaded</span>' : ''}</td>
       <td>
         <strong>${esc(t.name)}</strong>
         <span class="job-subline">${esc(kindLabel(t.kind))}${t.material ? ' · ' + esc(t.material) : ''}</span>
@@ -224,6 +287,8 @@ export function toolLibraryPanel(state, {fmt, date}) {
       <td class="mono">${esc(usage)}</td>
       <td>
         <div class="actions">
+          ${idleConnected && !isInstalled ? `<button type="button" class="secondary" data-action="select-machine-tool" data-tool-number="${esc(t.number)}">Load</button>` : ''}
+          ${is3DProbe ? `<button type="button" class="secondary" data-action="toggle-probe-cal">${state.probeCalOpen ? 'Hide calibration' : 'Calibrate'}</button>` : ''}
           <button type="button" class="secondary" data-action="edit-tool-def" data-tool-number="${esc(t.number)}">Edit</button>
           ${canDelete ? `<button type="button" class="danger" data-action="delete-tool-def" data-tool-number="${esc(t.number)}">Delete</button>` : ''}
         </div>
@@ -231,7 +296,7 @@ export function toolLibraryPanel(state, {fmt, date}) {
     </tr>`;
   }).join('');
 
-  const importOpen = !!state.toolImportOpen || !!state.toolImportResult;
+  const importOpen = !!state.toolImportOpen || !!state.toolImportResult || !!state.toolImportPreview;
   const autoAssign = state.toolImportAutoAssign !== false;
   const importPanel = `<details id="tool-import-panel" class="tl-import-panel"${importOpen ? ' open' : ''}>
     <summary>Import &amp; export tools (JSON, .camtools, Fusion 360 .tools, CSV)</summary>
@@ -263,30 +328,44 @@ export function toolLibraryPanel(state, {fmt, date}) {
         <span>Auto-assign missing or duplicate numbers</span>
       </label>
       <div class="actions tl-import-actions">
+        <button type="button" class="secondary" data-action="preview-import-tool-library">Preview import (dry run)</button>
         <button type="button" data-action="import-tool-library">Import file</button>
         <button type="button" class="secondary" data-action="export-tool-library" data-format="json">Export JSON</button>
         <button type="button" class="secondary" data-action="export-tool-library" data-format="camtools">Export .camtools</button>
         <button type="button" class="secondary" data-action="export-tool-library" data-format="csv">Export CSV</button>
       </div>
-      ${toolImportResultBox(state.toolImportResult)}
+      ${state.toolImportPreview ? toolImportResultBox(state.toolImportPreview, true) : toolImportResultBox(state.toolImportResult, false)}
     </div>
   </details>`;
 
-  const tableHtml = tools.length
+  const filterBar = `<div class="tl-filter-bar">
+    <input id="tl-search" type="search" value="${esc(query)}" placeholder="Search T#, name, diameter, coating…" aria-label="Filter tool library">
+    <div class="tl-filter-pills" role="group" aria-label="Filter tools by category">
+      ${TOOL_FILTERS.map(([id, label]) => `<button type="button" class="${filter === id ? '' : 'secondary'}" data-action="set-tool-filter" data-filter="${esc(id)}">${esc(label)}</button>`).join('')}
+    </div>
+  </div>`;
+
+  const tableHtml = filtered.length
     ? `<div class="table-wrap"><table>
         <thead><tr><th>Tool</th><th>Name &amp; kind</th><th>Cutter</th><th>Holder</th><th>Last TLO</th><th>Usage</th><th>Actions</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
-    : `<div class="empty"><strong>No tools in library</strong>Add cutters to populate clearance envelopes and track measured TLO and cut time.</div>`;
+    : allTools.length
+      ? `<div class="empty"><strong>No matching tools</strong>Adjust your search or category filter (${allTools.length} total tools in library).</div>`
+      : `<div class="empty"><strong>No tools in library</strong>Add cutters or import a tool library to populate clearance envelopes, tool-change prompts, and simulation geometry.</div>`;
 
-  return `<section class="panel tool-library-panel section-space">
+  return `<section class="panel tool-library-panel">
     <div class="panel-head">
-      <h2>Tool library (Crib)</h2>
+      <div>
+        <h2>Tool library (Crib)</h2>
+        <span class="fine">${allTools.length} stored tools · hydrates tool changes, cut simulation, setup sheets, and chatter FFT</span>
+      </div>
       <button type="button" data-action="new-tool-def">Add tool</button>
     </div>
-    <p>Stored cutter and probe geometry feeds automatic job review clearance envelopes and records TLO history.</p>
     ${importPanel}
     ${toolEditorForm(state.toolDraft)}
+    ${state.probeCalOpen ? probeCalibrationCard(state, { fmt, date }, { closable: true }) : ''}
+    ${filterBar}
     ${tableHtml}
   </section>`;
 }

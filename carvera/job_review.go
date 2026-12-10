@@ -7,8 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"reflect"
 	"slices"
+	"sort"
+	"strings"
 	"time"
 
 	"cncdeck/gcode"
@@ -20,6 +24,8 @@ type JobReview struct {
 	Job               string                     `json:"job_id"`
 	Revision          int                        `json:"revision"`
 	Expires           time.Time                  `json:"expires_at"`
+	WCS               string                     `json:"wcs,omitempty"`
+	OriginSource      string                     `json:"origin_source,omitempty"`
 	Origin            workspace.Vec3             `json:"g54"`
 	Tool              int                        `json:"tool"`
 	Tools             []int                      `json:"tools,omitempty"`
@@ -40,7 +46,7 @@ type JobReview struct {
 }
 
 func (c *Controller) ReviewJob(ctx context.Context, jobID string) (JobReview, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return JobReview{}, ErrForbidden
 	}
 	if err := c.acquire(); err != nil {
@@ -101,21 +107,33 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		return p, err
 	}
 	p.Revision = s.Revision
-	if s.Stock.Removed || s.Stock.Holding.SeatState != "planned" || !workspace.CheckContact(s).Valid {
-		return p, errors.New("place stock and fit the adjustable jaw before running a job")
-	}
+	smwContactValid := !s.Stock.Removed && s.Stock.Holding.SeatState == "planned" && workspace.CheckContact(s).Valid
 	records, err := c.StockRecords()
 	if err != nil {
 		return p, err
 	}
 	var applied AppliedOrigin
 	var measured StockReading
-	origin, measurement := records["origin"], records["measurement"]
-	if origin == nil || origin.State != "completed" || json.Unmarshal(origin.Result, &applied) != nil || applied.Revision != s.Revision ||
-		measurement == nil || measurement.State != "completed" || measurement.ID != applied.MeasurementID ||
-		json.Unmarshal(measurement.Result, &measured) != nil || measured.G54 == nil {
+	originRec, measurementRec := records["origin"], records["measurement"]
+	hasMeasuredStock := measurementRec != nil && measurementRec.State == "completed" &&
+		json.Unmarshal(measurementRec.Result, &measured) == nil && measured.G54 != nil
+	smwOriginValid := smwContactValid &&
+		originRec != nil && originRec.State == "completed" &&
+		json.Unmarshal(originRec.Result, &applied) == nil && applied.Revision == s.Revision &&
+		hasMeasuredStock && measurementRec.ID == applied.MeasurementID
+
+	snap := c.session.snapshot()
+	sessionProbes, err := c.probedOriginsForGeneration(snap.Generation)
+	if err != nil {
+		return p, err
+	}
+	if !smwOriginValid && len(sessionProbes) == 0 {
+		if !smwContactValid {
+			return p, errors.New("place stock and fit the adjustable jaw before running a job")
+		}
 		return p, errors.New("locate stock and set G54 for the current setup")
 	}
+
 	t, profile, err := c.machiningState(ctx)
 	if err != nil {
 		return p, err
@@ -129,13 +147,57 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	p.generation, p.epoch = t.Status.Generation, c.haltEpoch.Load()
 	p.position = workspace.Vec3(t.Status.Report.Machine[:3])
 	p.cover, p.profile = *t.Diagnostic.CoverInput, profile.Fingerprint
-	p.Origin = applied.G54
-	if err = verifyG54(t, p.Origin); err != nil {
+
+	probedByWCS, err := c.probedOriginsForGeneration(t.Status.Generation)
+	if err != nil {
 		return p, err
 	}
-	if t.CoordinateSystem != "G54" {
-		return p, errors.New("select G54 before reviewing the job")
+	activeWCS := t.CoordinateSystem
+	probed, hasProbed := probedByWCS[activeWCS]
+	useSMW := smwOriginValid && (!hasProbed || (activeWCS == "G54" && originRec.UpdatedAt.After(probed.UpdatedAt)))
+
+	var wcsRotation float64
+	if useSMW {
+		activeWCS = "G54"
+		p.WCS = "G54"
+		p.OriginSource = "smw_stock"
+		p.Origin = applied.G54
+		if err = verifyG54(t, p.Origin); err != nil {
+			return p, err
+		}
+		if t.CoordinateSystem != "G54" {
+			return p, errors.New("select G54 before reviewing the job")
+		}
+	} else if hasProbed {
+		if _, ok := wcsNumber(activeWCS); !ok {
+			return p, fmt.Errorf("select a valid coordinate system (G54–G59) before reviewing the job")
+		}
+		got := t.Offsets[activeWCS]
+		if len(got) < 3 {
+			return p, fmt.Errorf("%s offset is unavailable", activeWCS)
+		}
+		for i := 0; i < 3; i++ {
+			if probed.ProbedAxes[i] && math.Abs(got[i]-probed.Origin[i]) > 0.002 {
+				return p, fmt.Errorf("machine %s offset differs from the probed origin", activeWCS)
+			}
+		}
+		p.WCS = activeWCS
+		p.OriginSource = "probe_routine"
+		p.Origin = workspace.Vec3{got[0], got[1], got[2]}
+		wcsRotation = t.Rotations[activeWCS]
+	} else if len(probedByWCS) > 0 {
+		keys := make([]string, 0, len(probedByWCS))
+		for k := range probedByWCS {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		return p, fmt.Errorf("select a probed coordinate system (%s) or probe %s before reviewing the job", strings.Join(keys, ", "), activeWCS)
+	} else if !smwContactValid {
+		return p, errors.New("place stock and fit the adjustable jaw before running a job")
+	} else {
+		return p, errors.New("locate stock and set G54 for the current setup")
 	}
+
 	if t.ActiveTool == nil || *t.ActiveTool < 1 || *t.ActiveTool > 99 ||
 		t.TargetTool == nil || (*t.TargetTool != -1 && *t.TargetTool != *t.ActiveTool) ||
 		t.CurrentMeasurement == nil || t.ReferenceMeasurement == nil ||
@@ -150,9 +212,25 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			plane = word
 		}
 	}
+
+	inspectRotations := maps.Clone(t.Rotations)
+	inspectMachinePos := slices.Clone(t.Status.Report.Machine[:3])
+	if wcsRotation != 0 {
+		if inspectRotations == nil {
+			inspectRotations = map[string]float64{}
+		}
+		inspectRotations[activeWCS] = 0
+		rad := wcsRotation * math.Pi / 180
+		cosR, sinR := math.Cos(rad), math.Sin(rad)
+		dx := inspectMachinePos[0] - p.Origin[0]
+		dy := inspectMachinePos[1] - p.Origin[1]
+		inspectMachinePos[0] = p.Origin[0] + dx*cosR + dy*sinR
+		inspectMachinePos[1] = p.Origin[1] - dx*sinR + dy*cosR
+	}
+
 	opts := gcode.Setup{
-		Units: "mm", DistanceMode: "G90", Plane: plane, CoordinateSystem: "G54", WorkOffsets: t.Offsets, G92: t.Offsets["G92"],
-		TLO: t.CoordinateTLO, Rotations: t.Rotations, MachinePosition: slices.Clone(t.Status.Report.Machine[:3]),
+		Units: "mm", DistanceMode: "G90", Plane: plane, CoordinateSystem: activeWCS, WorkOffsets: t.Offsets, G92: t.Offsets["G92"],
+		TLO: t.CoordinateTLO, Rotations: inspectRotations, MachinePosition: inspectMachinePos,
 		Limits: map[string]gcode.Limit{}, IncludeMoves: true, AllowMultiTool: p.MultiTool,
 	}
 	for _, axis := range []string{"X", "Y", "Z"} {
@@ -165,20 +243,35 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		if l.Maximum != nil {
 			upper = *l.Maximum
 		}
-		opts.Limits[axis] = gcode.Limit{Minimum: l.Minimum, Maximum: &upper, MaxFeed: l.MaxFeed}
+		if wcsRotation != 0 && (axis == "X" || axis == "Y") {
+			// Travel limits for rotated XY are checked below after applying wcsRotation.
+			wideMin, wideMax := -1e6, 1e6
+			opts.Limits[axis] = gcode.Limit{Minimum: &wideMin, Maximum: &wideMax, MaxFeed: l.MaxFeed}
+		} else {
+			opts.Limits[axis] = gcode.Limit{Minimum: l.Minimum, Maximum: &upper, MaxFeed: l.MaxFeed}
+		}
 	}
 	p.Program, err = gcode.Inspect(data, opts)
 	if err != nil {
 		return p, err
+	}
+	if wcsRotation != 0 {
+		checkRotatedXYTravel(&p.Program, p.Origin, wcsRotation, profile)
+		p.Diagnostics = append(p.Diagnostics, NewInfo(
+			"wcs_rotation_active",
+			fmt.Sprintf("%s has an active WCS rotation of %.4f°; machine XY travel limits were verified with rotation applied.", activeWCS, wcsRotation),
+			"",
+		))
 	}
 	p.EstimatedSeconds = p.Program.EstimatedSeconds
 	if !p.Program.GeometryComplete || p.Program.MotionBlocks == 0 || p.Program.DetailsTruncated || p.Program.MovesTruncated {
 		p.Problems = append(p.Problems, "the program needs a complete supported XYZ path")
 		p.Diagnostics = append(p.Diagnostics, NewBlocker("program_incomplete", "the program needs a complete supported XYZ path", "Check the G-code issues list and verify all moves use supported XYZ syntax."))
 	}
-	if !slices.Equal(p.Program.CoordinateSystems, []string{"G54"}) || !slices.Equal(p.Program.Units, []string{"mm"}) {
-		p.Problems = append(p.Problems, "the job must use millimeters and G54")
-		p.Diagnostics = append(p.Diagnostics, NewBlocker("unsupported_units_or_wcs", "the job must use millimeters and G54", "Post-process the program in millimeters (G21) using G54."))
+	if !slices.Equal(p.Program.CoordinateSystems, []string{activeWCS}) || !slices.Equal(p.Program.Units, []string{"mm"}) {
+		msg := fmt.Sprintf("the job must use millimeters and %s", activeWCS)
+		p.Problems = append(p.Problems, msg)
+		p.Diagnostics = append(p.Diagnostics, NewBlocker("unsupported_units_or_wcs", msg, fmt.Sprintf("Post-process the program in millimeters (G21) using %s.", activeWCS)))
 	}
 	if len(p.Program.Tools) > 0 {
 		initialTool := toolPlan.InitialTool
@@ -283,58 +376,227 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			p.Problems = append(p.Problems, "first Z move must end at least 3 mm above the measured stock")
 		}
 	}
-	// Program coordinates locate the cutter tip. The plate's Z estimate
-	// was obtained with the calibrated probe and is in its carriage frame.
-	zero := p.Origin
-	zero[2] += measured.Plan.ProbeTLO
-	s.WorkOrigin = workspace.Pose{Position: measured.Plan.Plate.Inverse(zero), Yaw: -measured.Plan.Plate.Yaw}
-	path := p.Program
-	path.Moves = slices.Clone(path.Moves)
-	for i, move := range path.Moves {
-		if !move.MachineCoordinates {
-			continue
-		}
-		move.MachineCoordinates = false
-		move.CoordinateSystem = "G54"
-		for axis := range p.Origin {
-			offset := p.Origin[axis]
-			if axis == 2 {
-				offset += p.TLO
-			}
-			if move.Start[axis] != nil {
-				value := *move.Start[axis] - offset
-				move.Start[axis] = &value
-			}
-			if move.End[axis] != nil {
-				value := *move.End[axis] - offset
-				move.End[axis] = &value
-			}
-		}
-		path.Moves[i] = move
-	}
 	clearanceOpts := workspace.ClearanceOptions{
 		Tool:          c.ToolEnvelopeFor(p.Tool),
 		ToolEnvelopes: c.AllToolEnvelopes(),
 	}
 	p.ToolLibraryUsed = clearanceOpts.Tool != nil || len(clearanceOpts.ToolEnvelopes) > 0
-	clearance := workspace.CheckProgramMoves(s, path, clearanceOpts)
-	p.Clearance = &clearance
-	p.ClearanceIssues = clearance.Issues
-	p.UncheckedMoves = len(clearance.Skipped) + clearance.UnrecordedBlocks
-	for _, issue := range clearance.Issues {
-		if len(p.Problems) < 12 {
-			p.Problems = append(p.Problems, fmt.Sprintf("Line %d: possible overlap with %s (%s)", issue.Line, issue.Obstacle, issue.Part))
+
+	hasPlatePose := false
+	if useSMW {
+		// Program coordinates locate the cutter tip. The plate's Z estimate
+		// was obtained with the calibrated probe and is in its carriage frame.
+		zero := p.Origin
+		zero[2] += measured.Plan.ProbeTLO
+		s.WorkOrigin = workspace.Pose{Position: measured.Plan.Plate.Inverse(zero), Yaw: -measured.Plan.Plate.Yaw}
+		hasPlatePose = true
+	} else if smwContactValid && hasMeasuredStock && measured.Plan.Revision == s.Revision {
+		zero := p.Origin
+		zero[2] += measured.Plan.ProbeTLO
+		s.WorkOrigin = workspace.Pose{Position: measured.Plan.Plate.Inverse(zero), Yaw: -measured.Plan.Plate.Yaw + wcsRotation}
+		hasPlatePose = true
+	} else if s.MachineFromPlate != nil && !s.Stock.Removed {
+		zero := p.Origin
+		zero[2] += probed.ProbeTLO
+		s.WorkOrigin = workspace.Pose{Position: s.MachineFromPlate.Inverse(zero), Yaw: -s.MachineFromPlate.Yaw + wcsRotation}
+		hasPlatePose = true
+	}
+
+	if hasPlatePose {
+		path := p.Program
+		path.Moves = slices.Clone(path.Moves)
+		rad := wcsRotation * math.Pi / 180
+		cosR, sinR := math.Cos(rad), math.Sin(rad)
+		for i, move := range path.Moves {
+			if move.MachineCoordinates {
+				move.MachineCoordinates = false
+				move.CoordinateSystem = "G54"
+				convertPt := func(pt [3]*float64) [3]*float64 {
+					var out [3]*float64
+					if pt[0] != nil && pt[1] != nil {
+						dx := *pt[0] - p.Origin[0]
+						dy := *pt[1] - p.Origin[1]
+						wx := dx*cosR + dy*sinR
+						wy := -dx*sinR + dy*cosR
+						out[0], out[1] = &wx, &wy
+					} else {
+						if pt[0] != nil {
+							v := *pt[0] - p.Origin[0]
+							out[0] = &v
+						}
+						if pt[1] != nil {
+							v := *pt[1] - p.Origin[1]
+							out[1] = &v
+						}
+					}
+					if pt[2] != nil {
+						v := *pt[2] - (p.Origin[2] + p.TLO)
+						out[2] = &v
+					}
+					return out
+				}
+				move.Start = convertPt(move.Start)
+				move.End = convertPt(move.End)
+				path.Moves[i] = move
+			} else if move.CoordinateSystem == activeWCS {
+				move.CoordinateSystem = "G54"
+				path.Moves[i] = move
+			}
 		}
-		p.Diagnostics = append(p.Diagnostics, DiagnosticItem{
-			Code:            issue.Code,
-			Severity:        SeverityBlocker,
-			Message:         issue.Message,
-			Line:            issue.Line,
-			Coordinates:     []float64{issue.StartPlate[0], issue.StartPlate[1], issue.StartPlate[2]},
-			SuggestedAction: SuggestedActionFor(issue.Code),
-		})
+		clearance := workspace.CheckProgramMoves(s, path, clearanceOpts)
+		p.Clearance = &clearance
+		p.ClearanceIssues = clearance.Issues
+		p.UncheckedMoves = len(clearance.Skipped) + clearance.UnrecordedBlocks
+		for _, issue := range clearance.Issues {
+			if len(p.Problems) < 12 {
+				p.Problems = append(p.Problems, fmt.Sprintf("Line %d: possible overlap with %s (%s)", issue.Line, issue.Obstacle, issue.Part))
+			}
+			p.Diagnostics = append(p.Diagnostics, DiagnosticItem{
+				Code:            issue.Code,
+				Severity:        SeverityBlocker,
+				Message:         issue.Message,
+				Line:            issue.Line,
+				Coordinates:     []float64{issue.StartPlate[0], issue.StartPlate[1], issue.StartPlate[2]},
+				SuggestedAction: SuggestedActionFor(issue.Code),
+			})
+		}
+	} else {
+		p.Diagnostics = append(p.Diagnostics, NewInfo(
+			"fixture_clearance_unchecked",
+			fmt.Sprintf("Fixture clearance was not checked against SMW jaws because %s was set by 3D probing without an indicated plate registration.", activeWCS),
+			"Verify clamp, vise, and spoilboard clearance visually before starting the job.",
+		))
 	}
 	return p, nil
+}
+
+func checkRotatedXYTravel(program *gcode.Report, origin workspace.Vec3, angleDeg float64, profile MachineProfile) {
+	rad := angleDeg * math.Pi / 180
+	cosR, sinR := math.Cos(rad), math.Sin(rad)
+
+	xLim := profile.Axes["X"]
+	yLim := profile.Axes["Y"]
+	xMaxLim, yMaxLim := 0.0, 0.0
+	if xLim.Maximum != nil {
+		xMaxLim = *xLim.Maximum
+	}
+	if yLim.Maximum != nil {
+		yMaxLim = *yLim.Maximum
+	}
+
+	var hasX, hasY bool
+	var xExt, yExt gcode.Extent
+	recordXY := func(line int, mx, my float64, reportedX, reportedY *bool) {
+		if !hasX {
+			xExt = gcode.Extent{Min: mx, Max: mx}
+			hasX = true
+		} else {
+			xExt.Min = math.Min(xExt.Min, mx)
+			xExt.Max = math.Max(xExt.Max, mx)
+		}
+		if !hasY {
+			yExt = gcode.Extent{Min: my, Max: my}
+			hasY = true
+		} else {
+			yExt.Min = math.Min(yExt.Min, my)
+			yExt.Max = math.Max(yExt.Max, my)
+		}
+		if !*reportedX {
+			if xLim.Minimum != nil && mx < *xLim.Minimum {
+				program.Issues = append(program.Issues, gcode.Issue{Line: line, Code: "travel_limit", Message: fmt.Sprintf("X %.4f mm is below minimum %.4f", mx, *xLim.Minimum)})
+				*reportedX = true
+			} else if mx > xMaxLim {
+				program.Issues = append(program.Issues, gcode.Issue{Line: line, Code: "travel_limit", Message: fmt.Sprintf("X %.4f mm is above maximum %.4f", mx, xMaxLim)})
+				*reportedX = true
+			}
+		}
+		if !*reportedY {
+			if yLim.Minimum != nil && my < *yLim.Minimum {
+				program.Issues = append(program.Issues, gcode.Issue{Line: line, Code: "travel_limit", Message: fmt.Sprintf("Y %.4f mm is below minimum %.4f", my, *yLim.Minimum)})
+				*reportedY = true
+			} else if my > yMaxLim {
+				program.Issues = append(program.Issues, gcode.Issue{Line: line, Code: "travel_limit", Message: fmt.Sprintf("Y %.4f mm is above maximum %.4f", my, yMaxLim)})
+				*reportedY = true
+			}
+		}
+	}
+
+	for _, mv := range program.Moves {
+		pts := sampleMoveXYPoints(mv)
+		var reportedX, reportedY bool
+		for _, pt := range pts {
+			var mx, my float64
+			if mv.MachineCoordinates {
+				mx, my = pt[0], pt[1]
+			} else {
+				mx = origin[0] + pt[0]*cosR - pt[1]*sinR
+				my = origin[1] + pt[0]*sinR + pt[1]*cosR
+			}
+			recordXY(mv.Line, mx, my, &reportedX, &reportedY)
+		}
+	}
+
+	if program.MachineBounds == nil {
+		program.MachineBounds = map[string]gcode.Extent{}
+	}
+	if hasX {
+		program.MachineBounds["X"] = xExt
+	}
+	if hasY {
+		program.MachineBounds["Y"] = yExt
+	}
+}
+
+func sampleMoveXYPoints(mv gcode.Move) [][2]float64 {
+	if mv.Arc != nil && mv.Start[0] != nil && mv.Start[1] != nil && mv.End[0] != nil && mv.End[1] != nil {
+		uAxis, vAxis := 0, 1
+		switch mv.Arc.Plane {
+		case "G18":
+			uAxis, vAxis = 2, 0
+		case "G19":
+			uAxis, vAxis = 1, 2
+		}
+		steps := int(math.Ceil(mv.Arc.Sweep / (math.Pi / 18)))
+		if steps < 16 {
+			steps = 16
+		}
+		if steps > 512 {
+			steps = 512
+		}
+		start := [3]float64{*mv.Start[0], *mv.Start[1], 0}
+		end := [3]float64{*mv.End[0], *mv.End[1], 0}
+		if mv.Start[2] != nil {
+			start[2] = *mv.Start[2]
+		}
+		if mv.End[2] != nil {
+			end[2] = *mv.End[2]
+		}
+		pts := make([][2]float64, 0, steps+1)
+		for k := 0; k <= steps; k++ {
+			frac := float64(k) / float64(steps)
+			theta := mv.Arc.StartAngle + frac*mv.Arc.Sweep
+			if mv.Arc.Clockwise {
+				theta = mv.Arc.StartAngle - frac*mv.Arc.Sweep
+			}
+			pt := [3]float64{
+				start[0] + (end[0]-start[0])*frac,
+				start[1] + (end[1]-start[1])*frac,
+				start[2] + (end[2]-start[2])*frac,
+			}
+			pt[uAxis] = mv.Arc.Center[0] + mv.Arc.Radius*math.Cos(theta)
+			pt[vAxis] = mv.Arc.Center[1] + mv.Arc.Radius*math.Sin(theta)
+			pts = append(pts, [2]float64{pt[0], pt[1]})
+		}
+		return pts
+	}
+	var pts [][2]float64
+	if mv.Start[0] != nil && mv.Start[1] != nil {
+		pts = append(pts, [2]float64{*mv.Start[0], *mv.Start[1]})
+	}
+	if mv.End[0] != nil && mv.End[1] != nil {
+		pts = append(pts, [2]float64{*mv.End[0], *mv.End[1]})
+	}
+	return pts
 }
 
 func nearFloat(a, b, tol float64) bool { return a-b <= tol && b-a <= tol }

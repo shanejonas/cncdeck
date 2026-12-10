@@ -11,15 +11,15 @@ export function stockControls(records, revision, status) {
   const probeActive=status?.report?.tool?.[0]===999990 && Number.isFinite(status.report.tool[1]) && status.report.tool[1]!==0;
   if (current && origin?.state === 'completed' && origin.result.measurement_id === measurement.id) {
     return `<p>G54 · ${xyz(origin.result.g54)}</p>${spans}
-      <div class="actions"><a class="button" href="#files">Continue to job</a>${probeActive?'<button class="quiet" id="ws-review-stock">Probe stock</button>':''}</div>`;
+      <div class="actions"><a class="button" href="#run">Continue to run</a>${probeActive?'<button class="quiet" id="ws-review-stock">Probe stock</button>':''}</div>`;
   }
   if(status?.report?.state==='Alarm')return '<p class="ws-problem">The mill is in Alarm. Recover it before probing.</p>';
   const change=records?.cutter;
   if(change?.result?.tool===999990 && change.state==='tool_change_wait'){
-    return '<p>Install the XYZ probe.</p><div class="actions"><button id="ws-confirm-probe">Probe installed</button><button class="danger" id="ws-halt-probe-tool">Halt</button></div>';
+    return '<p>Install the 3D Touch Probe (T999990), then confirm below or press the button on the mill.</p><div class="actions"><button id="ws-confirm-probe">Probe installed</button><button class="danger" id="ws-halt-probe-tool">Halt</button></div>';
   }
-  if(change?.result?.tool===999990 && change.state==='running')return '<p>Preparing probe…</p><button class="danger" id="ws-halt-probe-tool">Halt</button>';
-  const probeButton=probeActive?'<button id="ws-review-stock">Probe stock</button><button class="quiet" id="ws-prepare-probe">Calibrate probe</button>':'<button id="ws-prepare-probe">Prepare XYZ probe</button>';
+  if(change?.result?.tool===999990 && change.state==='running')return '<p>Preparing 3D Touch Probe…</p><button class="danger" id="ws-halt-probe-tool">Halt</button>';
+  const probeButton=probeActive?'<button id="ws-review-stock">Probe stock</button><button class="quiet" id="ws-prepare-probe">Calibrate probe</button>':'<button id="ws-prepare-probe">Load 3D Touch Probe</button>';
   if (current && records.can_apply_origin && measurement.result.plan.generation === status?.generation) {
     return `<p>Stock corner and top · ${xyz(measurement.result.g54)}</p>${spans}
       <div class="actions"><button id="ws-set-g54">Set G54</button>${probeActive?'<button class="secondary" id="ws-review-stock">Probe stock</button>':probeButton}</div>`;
@@ -39,27 +39,50 @@ export function isProbeTool(tool) {
   return tool === 0 || tool === 999990;
 }
 
-export function toolName(tool) {
-  if (tool === 0) return 'Probe';
-  if (tool === 999990) return '3D Probe';
-  if (tool === -1) return 'No tool';
-  return tool == null ? '—' : 'T'+tool;
+export function findLibraryTool(tool, toolLibrary) {
+  if (!Array.isArray(toolLibrary) || tool == null) return null;
+  const num = Number(tool);
+  if (!Number.isFinite(num)) return null;
+  return toolLibrary.find(t => Number(t.number) === num) || null;
 }
 
-export function toolProgress(cutter, allowHalt = true) {
+export function toolName(tool, toolLibrary = null) {
+  if (tool === 0) return 'Wired Z Probe (T0)';
+  if (tool === 999990) return '3D Touch Probe (T999990)';
+  if (tool === -1) return 'No tool';
+  if (tool == null) return '—';
+  const def = findLibraryTool(tool, toolLibrary);
+  if (def?.name) return `T${tool} · ${def.name}`;
+  return 'T' + tool;
+}
+
+export function toolShortLabel(tool, toolLibrary = null) {
+  if (tool === 0) return 'T0 · Wired Z Probe';
+  if (tool === 999990) return 'T999990 · 3D Probe';
+  if (tool === -1) return 'No tool';
+  if (tool == null) return '—';
+  const def = findLibraryTool(tool, toolLibrary);
+  if (def?.name) {
+    const dia = Number.isFinite(def.diameter_mm) ? ` (Ø${def.diameter_mm.toFixed(2)})` : '';
+    return `T${tool} · ${def.name}${dia}`;
+  }
+  return 'T' + tool;
+}
+
+export function toolProgress(cutter, allowHalt = true, toolLibrary = null) {
   const halt = allowHalt ? '<button class="danger" data-action="halt-machining">Halt</button>' : '';
   if (cutter?.state === 'tool_change_wait') {
-    const target = cutter.result.tool;
+    const target = cutter.result?.tool;
     const probe = isProbeTool(target);
-    const name = target===0?'the wired probe':target===999990?'the 3D probe':'T'+target;
-    return `<p role="status">Install ${name}, then confirm below or press the button on the mill.</p><div class="actions"><button data-action="finish-cutter">${probe?'Probe installed':'Cutter installed'}</button>${halt}</div>`;
+    const label = target != null ? toolName(target, toolLibrary) : 'the requested tool';
+    return `<p role="status">Install <strong>${esc(label)}</strong>, then confirm below or press the button on the mill.</p><div class="actions"><button data-action="finish-cutter">${probe?'Probe installed':'Cutter installed'}</button>${halt}</div>`;
   }
   if (cutter?.state === 'running') return `<p role="status">Preparing tool…</p>${halt}`;
   return '';
 }
 
-function toolControls(cutter, status, disabled) {
-  const progress = toolProgress(cutter, false);
+function toolControls(cutter, status, disabled, toolLibrary) {
+  const progress = toolProgress(cutter, false, toolLibrary);
   if (progress) return progress;
   const tool = status?.report?.tool?.[0];
   const problem = cutter?.error?'<p role="alert">'+esc(cutter.error)+'</p>':'';
@@ -70,11 +93,10 @@ function toolControls(cutter, status, disabled) {
 
 export function machineControls(status, ready, pending, step) {
   const report = status?.report;
-  const ext = ready?.diagnostic?.ext_on;
   const available = status?.connected && !status.stale;
   const idle = available && report?.state === 'Idle' && report.spindle?.[0] === 0 && !pending;
   const alarm = available && report?.state === 'Alarm' && !pending;
-  const jogEnabled = idle && ready?.homed;
+  const jogEnabled = idle && (status?.capability === 'simulator' || ready?.homed !== false);
   const direction = (axis, sign, arrow) => {
     const suffix = sign < 0 ? '−' : '+';
     return `<button class="secondary jog-${axis.toLowerCase()}-${sign<0?'minus':'plus'}" data-action="manual-jog" data-jog-axis="${axis}" data-direction="${sign}" ${jogEnabled?'':'disabled'} aria-label="Jog ${axis} ${sign<0?'negative':'positive'}"><span aria-hidden="true">${arrow}</span>${axis}${suffix}</button>`;
@@ -94,12 +116,11 @@ export function machineControls(status, ready, pending, step) {
         </div>
       </div>
     </div>`,
-    ext: `<div class="machine-ext"><div><h3>EXT</h3><span>${ext==null?'Unknown':ext?'On':'Off'}</span></div><button class="secondary" data-action="manual-ext" data-enabled="${!ext}" ${idle&&ext!=null?'':'disabled'}>${ext?'Turn off':'Turn on'} EXT</button></div>`,
     pending: pending ? `<p class="machine-action-status" role="status">${actionLabels[pending.requested_action]??'Working…'}</p>` : '',
   };
 }
 
-export function machineToolControls(setup, status, pending) {
+export function machineToolControls(setup, status, pending, toolLibrary = null) {
   const busy = !status?.connected || status.stale || status.report?.state!=='Idle' || !!pending;
-  return toolControls(setup?.cutter,status,busy);
+  return toolControls(setup?.cutter, status, busy, toolLibrary);
 }

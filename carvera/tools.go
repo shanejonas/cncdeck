@@ -98,6 +98,7 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 	if r.Units == "" || r.CoordinateSystem == "" {
 		return r, errors.New("modal report lacks units or coordinate system")
 	}
+	c.setActiveWCS(r.CoordinateSystem)
 	offsets, err := c.inspectionText(ctx, queryOffsets)
 	if err != nil {
 		return r, err
@@ -340,4 +341,21 @@ func (c *Controller) CheckTools(ctx context.Context, q ToolCheckSpec) (ToolCheck
 	}
 	r.Passed = len(r.Problems) == 0
 	return r, nil
+}
+
+func (c *Controller) setActiveWCS(wcs string) {
+	if !isWCS(wcs) {
+		return
+	}
+	c.mu.Lock()
+	c.lastWCS = wcs
+	c.mu.Unlock()
+}
+
+// ActiveWCS returns the most recently observed modal work coordinate system
+// (G54–G59) without querying the machine. Empty string if not yet observed.
+func (c *Controller) ActiveWCS() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastWCS
 }

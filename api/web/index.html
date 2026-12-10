@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>CNCdeck · Machine</title>
+  <title>CNCdeck · Control &amp; Pendant</title>
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/assets/style.css">
   <link rel="stylesheet" href="/assets/workspace.css">
@@ -14,29 +14,38 @@
 <body>
   <a class="skip" href="#main">Skip to content</a>
   <aside class="sidebar">
-    <a class="brand" href="#machine" aria-label="CNCdeck home"><span class="brand-mark">C</span><span>CNCdeck</span></a>
+    <a class="brand" href="#pendant" aria-label="CNCdeck home"><span class="brand-mark">C</span><span>CNCdeck</span></a>
     <nav aria-label="Primary navigation">
-      <div class="nav-group-label">Operate</div>
-      <a href="#machine" data-page="machine"><span aria-hidden="true">⌖</span>Machine</a>
-      <a href="#pendant" data-page="pendant"><span aria-hidden="true">⊞</span>Pendant</a>
-      <a href="#files" data-page="files"><span aria-hidden="true">▤</span>Files &amp; jobs</a>
-      <div class="nav-group-label">Prepare &amp; verify</div>
-      <a href="#simulate" data-page="simulate"><span aria-hidden="true">◈</span>Simulate &amp; verify</a>
-      <a href="#workspace" data-page="workspace"><span aria-hidden="true">◇</span>Workspace</a>
-      <a href="#program" data-page="program"><span aria-hidden="true">⌁</span>Program inspection</a>
-      <a href="#tools" data-page="tools"><span aria-hidden="true">↧</span>Tools &amp; inputs</a>
-      <a href="#metrology" data-page="metrology"><span aria-hidden="true">◎</span>Metrology</a>
-      <a href="#setup-sheets" data-page="setup-sheets"><span aria-hidden="true">❖</span>Setup sheets</a>
-      <div class="nav-group-label">Autonomy &amp; system</div>
+      <div class="nav-group-label">Control</div>
+      <a href="#pendant" data-page="pendant"><span aria-hidden="true">⊞</span>Control &amp; pendant</a>
+      <div class="nav-group-label">Job workflow</div>
+      <a href="#setup" data-page="setup"><span aria-hidden="true">◇</span>Setup &amp; stock</a>
+      <a href="#prepare" data-page="prepare"><span aria-hidden="true">◈</span>Prepare &amp; simulate</a>
+      <a href="#run" data-page="run"><span aria-hidden="true">▶</span>Run &amp; monitor</a>
+      <a href="#inspect" data-page="inspect"><span aria-hidden="true">◎</span>Inspect &amp; ops</a>
+      <div class="nav-group-label">Library &amp; system</div>
+      <a href="#tools" data-page="tools"><span aria-hidden="true">↧</span>Tool library</a>
       <a href="#agent" data-page="agent"><span aria-hidden="true">✦</span>Agent &amp; approvals <span id="approval-badge" class="nav-badge" hidden>0</span></a>
-      <a href="#configuration" data-page="configuration"><span aria-hidden="true">≡</span>Configuration</a>
-      <a href="#firmware" data-page="firmware"><span aria-hidden="true">↓</span>Firmware</a>
+      <a href="#system" data-page="system"><span aria-hidden="true">≡</span>System</a>
     </nav>
     <div class="sidebar-bottom"><span id="connection-dot" class="dot"></span><div><strong id="connection-label">Connecting</strong><small id="connection-target">Waiting for the daemon</small></div></div>
     <button id="lock" class="quiet" hidden>Forget API token</button>
   </aside>
   <main id="main" tabindex="-1">
-    <header class="topbar"><div><div class="eyebrow">CARVERA AIR / <span id="access-label">CONNECTING</span></div><h1 id="page-title">Machine</h1><p id="page-description">A live view of your machine and setup.</p></div><div class="top-actions"><a id="autonomy-pill" class="badge neutral autonomy-pill" href="#agent" hidden></a><span id="state-badge" class="badge">Unknown</span><button id="refresh" class="secondary">Refresh</button></div></header>
+    <header class="topbar">
+      <div>
+        <div class="eyebrow"><span id="machine-eyebrow">CNCDECK</span> / <span id="access-label">CONNECTING</span></div>
+        <h1 id="page-title">Control &amp; pendant</h1>
+        <p id="page-description">Live machine status, jogging, overrides, and quick controls.</p>
+      </div>
+      <div class="top-actions">
+        <button id="topbar-approvals-btn" type="button" class="secondary topbar-approval-btn" data-action="open-approval-drawer" hidden>Approvals (<span id="topbar-approvals-count">0</span>)</button>
+        <a id="autonomy-pill" class="badge neutral autonomy-pill" href="#agent" hidden></a>
+        <span id="state-badge" class="badge">Unknown</span>
+        <button id="refresh" class="secondary">Refresh</button>
+      </div>
+    </header>
+    <section id="global-run-bar" class="global-run-bar" hidden aria-live="polite" aria-label="Active job status"></section>
     <div id="error" role="alert" class="notice error" hidden></div>
     <div id="notice" role="status" class="notice" hidden></div>
     <section id="login" class="panel login" hidden><div class="eyebrow">CONNECT TO YOUR DAEMON</div><h2>API token required</h2><p>Enter the token configured on this CNCdeck daemon. It stays in memory until you close or reload this page.</p><form id="login-form"><label for="token">API token</label><input id="token" type="password" autocomplete="off" required><button type="submit">Connect</button></form></section>
@@ -44,6 +53,16 @@
     <footer><span id="observed">No observation yet</span><span>CNCdeck · <span id="footer-mode">stationary workflows</span></span></footer>
   </main>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-detail"><form method="dialog"><h2 id="confirm-title">Confirm</h2><p id="confirm-detail"></p><div class="actions"><button value="cancel" class="secondary">Cancel</button><button id="confirm-yes" value="confirm">Confirm</button></div></form></dialog>
+  <dialog id="approval-drawer" class="approval-drawer" aria-labelledby="approval-drawer-title">
+    <div class="panel-head">
+      <h2 id="approval-drawer-title" tabindex="-1">Pending agent approvals</h2>
+      <button type="button" class="secondary" id="approval-drawer-close">Close</button>
+    </div>
+    <div id="approval-drawer-body"></div>
+    <div class="actions">
+      <a class="button secondary" href="#agent" id="approval-drawer-all">Open Agent &amp; approvals</a>
+    </div>
+  </dialog>
   <dialog id="job-review-dialog" aria-labelledby="job-review-title">
     <h2 id="job-review-title" tabindex="-1">Review start</h2>
     <div id="job-review-body"></div>
@@ -59,14 +78,8 @@
       <label for="machine-tool-choice">Tool</label>
       <select id="machine-tool-choice" autofocus required>
         <option value="">Select a tool</option>
-        <option value="0">Probe</option>
-        <option value="999990">3D Probe</option>
-        <option value="1">1</option>
-        <option value="2">2</option>
-        <option value="3">3</option>
-        <option value="4">4</option>
-        <option value="5">5</option>
-        <option value="6">6</option>
+        <option value="0">Wired Z Probe (T0)</option>
+        <option value="999990">3D Touch Probe (T999990)</option>
         <option value="custom">Enter tool #</option>
       </select>
       <div id="machine-tool-custom" class="field" hidden>

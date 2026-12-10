@@ -105,7 +105,7 @@ func (c *Controller) ReviewStockWithBuffer(ctx context.Context, revision int, yB
 	if !finite(yBuffer) || yBuffer < 0 || yBuffer > 47 {
 		return StockReview{}, errors.New("Y search buffer must be 0–47 mm")
 	}
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return StockReview{}, ErrForbidden
 	}
 	if err := c.acquire(); err != nil {
@@ -330,7 +330,7 @@ func (p StockReview) checkStation(i int, top float64) error {
 }
 
 func (c *Controller) MeasureStock(ctx context.Context, id string, confirmed bool) (Record, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
 	if !confirmed {
@@ -467,7 +467,7 @@ func (c *Controller) stockSideContact(t *transaction, p StockReview, start works
 }
 
 func (c *Controller) ApplyStockOrigin(ctx context.Context, id string, confirmed bool) (Record, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
 	if !confirmed {
@@ -541,6 +541,9 @@ func (c *Controller) ApplyStockOrigin(ctx context.Context, id string, confirmed 
 		default:
 			err = verifyG54(check, origin.G54)
 		}
+		if err == nil {
+			c.setActiveWCS("G54")
+		}
 	}
 	return c.finishMachiningRecord(rec, err, origin)
 }
@@ -578,7 +581,7 @@ func verifyG54(t ToolInspection, want workspace.Vec3) error {
 // ReplaceStock retires measurements even when the new blank has the
 // same dimensions and the saved fixture revision does not change.
 func (c *Controller) ReplaceStock(revision int) (Record, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
 	if err := c.acquire(); err != nil {
@@ -616,6 +619,53 @@ func (c *Controller) StockRecords() (map[string]*Record, error) {
 		}
 	}
 	return out, nil
+}
+
+// WorkspaceForSimulation returns the saved workspace with WorkOrigin resolved
+// from the latest completed stock-origin (or stock-reading) for the current
+// setup revision so 3D cut simulation, feed optimization, and mesh clearance
+// stay aligned with the probed origin without bumping the setup revision.
+func (c *Controller) WorkspaceForSimulation() (workspace.Setup, error) {
+	setup, err := c.Workspace()
+	if err != nil {
+		return workspace.Setup{}, err
+	}
+	records, err := c.StockRecords()
+	if err != nil {
+		return setup, err
+	}
+	if origRec, measRec := records["origin"], records["measurement"]; origRec != nil && origRec.State == "completed" && measRec != nil && measRec.State == "completed" {
+		var applied AppliedOrigin
+		var reading StockReading
+		if json.Unmarshal(origRec.Result, &applied) == nil && applied.Revision == setup.Revision &&
+			measRec.ID == applied.MeasurementID && json.Unmarshal(measRec.Result, &reading) == nil && reading.G54 != nil {
+			zero := applied.G54
+			zero[2] += reading.Plan.ProbeTLO
+			setup.WorkOrigin = workspace.Pose{
+				Position: reading.Plan.Plate.Inverse(zero),
+				Yaw:      -reading.Plan.Plate.Yaw,
+			}
+			return setup, nil
+		}
+	}
+	if measRec := records["measurement"]; measRec != nil && measRec.State == "completed" {
+		var reading StockReading
+		if json.Unmarshal(measRec.Result, &reading) == nil && reading.Plan.Revision == setup.Revision && reading.G54 != nil {
+			zero := *reading.G54
+			zero[2] += reading.Plan.ProbeTLO
+			setup.WorkOrigin = workspace.Pose{
+				Position: reading.Plan.Plate.Inverse(zero),
+				Yaw:      -reading.Plan.Plate.Yaw,
+			}
+			return setup, nil
+		}
+	}
+	if setup.WorkOrigin == (workspace.Pose{}) {
+		if origin, e := workspace.DefaultWorkOriginInPlate(setup); e == nil {
+			setup.WorkOrigin = origin
+		}
+	}
+	return setup, nil
 }
 
 func (c *Controller) beginMachiningRecord(id, kind, action string, data any) (Record, error) {

@@ -72,11 +72,24 @@ function prettyJson(value) {
 }
 
 export function updateApprovalBadge(approvals) {
-  const badge = document.getElementById('approval-badge');
-  if (!badge) return;
   const count = (approvals || []).filter(p => p.state === 'pending').length;
-  badge.textContent = String(count);
-  badge.hidden = count === 0;
+  const badge = document.getElementById('approval-badge');
+  if (badge) {
+    badge.textContent = String(count);
+    badge.hidden = count === 0;
+  }
+  const topBtn = document.getElementById('topbar-approvals-btn');
+  const topCount = document.getElementById('topbar-approvals-count');
+  if (topCount) topCount.textContent = String(count);
+  if (topBtn) topBtn.hidden = count === 0;
+}
+
+export function approvalDrawerBody(approvals, date) {
+  const pending = (approvals || []).filter(p => p.state === 'pending');
+  if (!pending.length) {
+    return '<div class="empty"><strong>No pending approvals</strong>Agent proposals requiring operator sign-off appear here.</div>';
+  }
+  return `<div class="approval-list">${pending.map(p => pendingCard(p, date)).join('')}</div>`;
 }
 
 export function updateAutonomyPill(policy) {

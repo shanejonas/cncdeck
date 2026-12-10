@@ -44,12 +44,39 @@ func (s Server) machiningRoutes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
+		probedOrigins, err := s.Machine.ProbedOrigins()
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		stockAngle, err := s.Machine.LatestStockAngle()
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		activeWCS := s.Machine.ActiveWCS()
+		if activeWCS == "" {
+			var latestOrigin carvera.ProbedWCSOrigin
+			for _, po := range probedOrigins {
+				if po.CurrentSession && (latestOrigin.LastRecordID == "" || po.UpdatedAt.After(latestOrigin.UpdatedAt)) {
+					latestOrigin = po
+				}
+			}
+			if latestOrigin.WCS != "" {
+				activeWCS = latestOrigin.WCS
+			} else if records["origin"] != nil && records["origin"].State == "completed" {
+				activeWCS = "G54"
+			}
+		}
 		respond(w, map[string]any{
 			"workspace_revision": setup.Revision,
 			"measurement":        records["measurement"],
 			"origin":             records["origin"],
 			"cutter":             records["cutter"],
 			"can_apply_origin":   s.Machine.CanApplyStockOrigin(records["measurement"]),
+			"active_wcs":         activeWCS,
+			"probed_origins":     probedOrigins,
+			"stock_angle":        stockAngle,
 		}, nil)
 	})
 	mux.HandleFunc("POST /machining/stock/replace", func(w http.ResponseWriter, r *http.Request) {

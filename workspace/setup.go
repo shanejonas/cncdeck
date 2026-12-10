@@ -90,7 +90,6 @@ type ProbeProfile struct {
 	StemLength    float64 `json:"stem_length_mm"`
 	BodyDiameter  float64 `json:"body_diameter_mm"`
 	BodyLength    float64 `json:"body_length_mm"`
-	Polarity      string  `json:"polarity"`
 	CalibrationID string  `json:"calibration_id"`
 }
 type CatalogItem struct {
@@ -109,7 +108,7 @@ func Catalog() []CatalogItem {
 	}
 }
 func Default() Setup {
-	s := Migrate(Setup{Schema: 2, Name: "SMW · Carvera Air", Units: "mm", Plate: Plate{HoleMapID: Fixtures().ID, CatalogID: "smw-air-m6", Size: Vec3{306, 222, 17.8}, Pitch: 20}, Vises: []Vise{{ID: "vise-1", CatalogID: "smw-hobby-gen3-m6", Pose: Pose{Position: Vec3{153, 111, 17.8}}, Opening: 80, Width: 128, SupportHeight: 25.4, JawHeight: 4.57, BaseDepth: 50}}, Stock: Stock{Size: Vec3{120, 80, 20}, Pose: Pose{Position: Vec3{153, 111, 43.2}}, Material: "Aluminum · example", Uncertainty: 2, SupportZ: 43.2, Example: true}, WorkOrigin: Pose{Position: Vec3{93, 71, 63.2}}, Probe: ProbeProfile{Kind: "unknown", Label: "Probe hardware not verified", Polarity: "unknown", TipDiameter: 2, StemDiameter: 2, StemLength: 22, BodyDiameter: 30, BodyLength: 35}})
+	s := Migrate(Setup{Schema: 2, Name: "SMW · Carvera Air", Units: "mm", Plate: Plate{HoleMapID: Fixtures().ID, CatalogID: "smw-air-m6", Size: Vec3{306, 222, 17.8}, Pitch: 20}, Vises: []Vise{{ID: "vise-1", CatalogID: "smw-hobby-gen3-m6", Pose: Pose{Position: Vec3{153, 111, 17.8}}, Opening: 80, Width: 128, SupportHeight: 25.4, JawHeight: 4.57, BaseDepth: 50}}, Stock: Stock{Size: Vec3{120, 80, 20}, Pose: Pose{Position: Vec3{153, 111, 43.2}}, Material: "Aluminum · example", Uncertainty: 2, SupportZ: 43.2, Example: true}, WorkOrigin: Pose{Position: Vec3{93, 71, 63.2}}, Probe: ProbeProfile{Kind: "xyz", Label: "3D Touch Probe (T999990)", TipDiameter: 2, StemDiameter: 2, StemLength: 22, BodyDiameter: 30, BodyLength: 35}})
 	useSmoothInserts(&s.Vises[0])
 	return s
 }
@@ -171,9 +170,6 @@ func (s Setup) validate(checkMounts bool) error {
 	}
 	if s.Probe.Verified {
 		return errors.New("physical probe verification is unavailable in this software-only workspace")
-	}
-	if s.Probe.Polarity != "unknown" && s.Probe.Polarity != "NO" && s.Probe.Polarity != "NC" {
-		return errors.New("probe polarity must be unknown, NO or NC")
 	}
 	for _, x := range []float64{s.Probe.TipDiameter, s.Probe.StemDiameter, s.Probe.StemLength, s.Probe.BodyDiameter, s.Probe.BodyLength} {
 		if !finite(x) || x <= 0 || x > 500 {

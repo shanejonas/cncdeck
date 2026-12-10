@@ -83,7 +83,7 @@ func (s Server) moonshotRoutes(mux *http.ServeMux) {
 			return
 		}
 
-		setup, err := s.Machine.Workspace()
+		setup, err := s.Machine.WorkspaceForSimulation()
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -160,7 +160,7 @@ func (s Server) moonshotRoutes(mux *http.ServeMux) {
 			flipAxis = "X"
 		}
 
-		setup, err := s.Machine.Workspace()
+		setup, err := s.Machine.WorkspaceForSimulation()
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -314,7 +314,7 @@ func (s Server) moonshotRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("GET /workspace/fixtures/export.stl", func(w http.ResponseWriter, r *http.Request) {
-		setup, err := s.Machine.Workspace()
+		setup, err := s.Machine.WorkspaceForSimulation()
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -343,7 +343,7 @@ func (s Server) moonshotRoutes(mux *http.ServeMux) {
 			return
 		}
 
-		setup, err := s.Machine.Workspace()
+		setup, err := s.Machine.WorkspaceForSimulation()
 		if err != nil {
 			respond(w, nil, err)
 			return

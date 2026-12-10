@@ -4,7 +4,7 @@ import {OrbitControls} from './vendor/OrbitControls.js';
 export function createScene(host, fixtures) {
   let renderer;
   try { renderer=new THREE.WebGLRenderer({antialias:true,alpha:false,preserveDrawingBuffer:true}); }
-  catch { host.insertAdjacentHTML('afterbegin','<p class="ws-canvas-fallback">WebGL 2 is unavailable. Setup fields and dimension tables remain available.</p>'); return {update(){},view(){},dispose(){},plan(){},measurement(){},preflight(){},drawToolpath(){},setSpindlePosition(){},renderDexelStock(){},clearDexelStock(){},renderForceToolpath(){},clearForceToolpath(){},highlightForceMove(){},onMovePick(){},animateStockFlip(_,cb){cb?.()},showModel(){throw new Error('CAD viewing requires WebGL 2. Original model remains cached.')}}; }
+  catch { host.insertAdjacentHTML('afterbegin','<p class="ws-canvas-fallback">WebGL 2 is unavailable. Setup fields and dimension tables remain available.</p>'); return {update(){},view(){},dispose(){},plan(){},measurement(){},preflight(){},drawToolpath(){},setSpindlePosition(){},renderDexelStock(){},clearDexelStock(){},renderForceToolpath(){},clearForceToolpath(){},highlightForceMove(){},renderSurfaceMapOverlay(){},clearSurfaceMapOverlay(){},renderSurfaceGridPreview(){},clearSurfaceGridPreview(){},onMovePick(){},animateStockFlip(_,cb){cb?.()},showModel(){throw new Error('CAD viewing requires WebGL 2. Original model remains cached.')}}; }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));renderer.setClearColor(0x101012);
   renderer.outputColorSpace=THREE.SRGBColorSpace;host.prepend(renderer.domElement);
   const scene=new THREE.Scene();
@@ -12,10 +12,10 @@ export function createScene(host, fixtures) {
   const light=new THREE.DirectionalLight(0xffffff,3.1);light.position.set(100,-140,400);scene.add(light);
   const fill=new THREE.DirectionalLight(0x8baec6,1.4);fill.position.set(400,350,240);scene.add(fill);
   const world=new THREE.Group();scene.add(world);
-  let camera,controls,setup,currentView='perspective',planGroup=new THREE.Group(),modelGroup=null,fitGroup=new THREE.Group(),programGroup=new THREE.Group(),forceGroup=new THREE.Group(),highlightGroup=new THREE.Group(),spindleGroup=new THREE.Group(),dexelGroup=new THREE.Group(),stockGroup=null,plateModel=null,viseModel=null,insertModel=null,holeCallback=null,movePickCallback=null,mountStatuses=[],pointerStart=null;
+  let camera,controls,setup,currentView='perspective',planGroup=new THREE.Group(),modelGroup=null,fitGroup=new THREE.Group(),programGroup=new THREE.Group(),forceGroup=new THREE.Group(),highlightGroup=new THREE.Group(),spindleGroup=new THREE.Group(),dexelGroup=new THREE.Group(),surfaceMapGroup=new THREE.Group(),surfaceGridPreviewGroup=new THREE.Group(),stockGroup=null,plateModel=null,viseModel=null,insertModel=null,holeCallback=null,movePickCallback=null,mountStatuses=[],pointerStart=null;
   let spindleRig=null,lastSpindlePos=null,lastSpindleState=null,dexelState=null,forceMoveStats=[],highlightedMoveIndex=-1,flipAnimFrame=null;
   scene.add(planGroup);
-  scene.add(fitGroup,programGroup,forceGroup,highlightGroup,spindleGroup,dexelGroup);
+  scene.add(fitGroup,programGroup,forceGroup,highlightGroup,spindleGroup,dexelGroup,surfaceMapGroup,surfaceGridPreviewGroup);
   const holeGroup=new THREE.Group();scene.add(holeGroup);
   const target=new THREE.Vector3(153,111,20);
   const labelLayer=document.createElement('div');labelLayer.className='ws-jaw-labels';host.append(labelLayer);
@@ -167,6 +167,30 @@ export function createScene(host, fixtures) {
     spindleRig={root,tipMat,colletMat,ringMat,laser,laserMat,reticle,crossMat,reticleRingMat};
     return spindleRig;
   }
+  function stockPlateAABB(){
+    if(!setup?.stock||setup.stock.removed_for_setup)return null;
+    const pos=setup.stock.pose?.position;
+    const sz=setup.stock.size;
+    if(!pos||!sz||sz[0]<=0||sz[1]<=0||sz[2]<=0)return null;
+    const yaw=(setup.stock.pose?.yaw_degrees||0)*Math.PI/180;
+    const c=Math.abs(Math.cos(yaw)),s=Math.abs(Math.sin(yaw));
+    const hx=(sz[0]*c+sz[1]*s)*0.5;
+    const hy=(sz[0]*s+sz[1]*c)*0.5;
+    return {
+      minX:pos[0]-hx,maxX:pos[0]+hx,
+      minY:pos[1]-hy,maxY:pos[1]+hy,
+      bottomZ:pos[2],topZ:pos[2]+sz[2],
+      centerX:pos[0],centerY:pos[1],
+      sizeX:hx*2,sizeY:hy*2,yawRad:yaw,rawSize:sz,
+    };
+  }
+  function pointInsideStockXY(px,py,aabb){
+    if(!aabb)return false;
+    const dx=px-aabb.centerX,dy=py-aabb.centerY;
+    const c=Math.cos(-aabb.yawRad),s=Math.sin(-aabb.yawRad);
+    const lx=dx*c-dy*s,ly=dx*s+dy*c;
+    return Math.abs(lx)<=aabb.rawSize[0]*0.5+0.05 && Math.abs(ly)<=aabb.rawSize[1]*0.5+0.05;
+  }
   function setSpindlePosition(plateVec3,machineState='Idle',shouldRender=true){
     if(!Array.isArray(plateVec3)||plateVec3.length<3||!plateVec3.every(Number.isFinite)){
       lastSpindlePos=null;lastSpindleState=null;
@@ -187,7 +211,12 @@ export function createScene(host, fixtures) {
     rig.crossMat.color.setHex(hex);
     rig.reticleRingMat.color.setHex(hex);
     const plateTop=setup?.plate?.size?.[2]??17.8;
-    const dropZ=plateTop-plateVec3[2];
+    const stockBox=stockPlateAABB();
+    let hitZ=plateTop;
+    if(stockBox && pointInsideStockXY(plateVec3[0],plateVec3[1],stockBox) && plateVec3[2]>=stockBox.bottomZ-0.5){
+      hitZ=Math.min(plateVec3[2],stockBox.topZ);
+    }
+    const dropZ=hitZ-plateVec3[2];
     const pos=rig.laser.geometry.attributes.position;
     pos.setXYZ(0,0,0,0);
     pos.setXYZ(1,0,0,dropZ);
@@ -598,8 +627,216 @@ export function createScene(host, fixtures) {
     }
     if(camera)render();
   }
-  function showModel(meshes){if(modelGroup){disposeObject(modelGroup);scene.remove(modelGroup);modelGroup=null}if(!meshes){world.visible=true;holeGroup.visible=true;planGroup.visible=true;fitGroup.visible=true;programGroup.visible=true;forceGroup.visible=true;highlightGroup.visible=true;spindleGroup.visible=true;dexelGroup.visible=true;if(setup)target.set(setup.plate.size[0]/2,setup.plate.size[1]/2,20);view(currentView);return}
-    world.visible=false;holeGroup.visible=false;planGroup.visible=false;fitGroup.visible=false;programGroup.visible=false;forceGroup.visible=false;highlightGroup.visible=false;spindleGroup.visible=false;dexelGroup.visible=false;modelGroup=new THREE.Group();scene.add(modelGroup);
+  function surfaceElevationColor(t,outColor){
+    const stops=[
+      [0.00,[30,58,138]],
+      [0.33,[13,148,136]],
+      [0.67,[245,158,11]],
+      [1.00,[239,68,68]],
+    ];
+    const clamped=Number.isFinite(t)?Math.max(0,Math.min(1,t)):0.5;
+    let r=239,g=68,b=68;
+    for(let i=0;i<stops.length-1;i++){
+      const [t0,c0]=stops[i],[t1,c1]=stops[i+1];
+      if(clamped>=t0&&clamped<=t1){
+        const f=(clamped-t0)/(t1-t0);
+        r=c0[0]+(c1[0]-c0[0])*f;
+        g=c0[1]+(c1[1]-c0[1])*f;
+        b=c0[2]+(c1[2]-c0[2])*f;
+        break;
+      }
+    }
+    outColor.setRGB(r/255,g/255,b/255,THREE.SRGBColorSpace);
+    return outColor;
+  }
+  function clearSurfaceMapOverlay(shouldRender=true){
+    clear(surfaceMapGroup);
+    if(shouldRender&&camera)render();
+  }
+  function renderSurfaceMapOverlay(grid,opts={}){
+    clear(surfaceMapGroup);
+    if(!grid||!Array.isArray(grid.z_mm)||opts.visible===false||!setup?.stock){
+      if(camera)render();
+      return;
+    }
+    const ny=grid.ny||grid.z_mm.length;
+    const nx=grid.nx||(grid.z_mm[0]?.length||0);
+    const stockPos=setup.stock.pose?.position;
+    const stockSize=setup.stock.size;
+    if(ny<2||nx<2||!Array.isArray(stockPos)||stockPos.length<3||!Array.isArray(stockSize)||stockSize.length<3){
+      if(camera)render();
+      return;
+    }
+
+    let minZ=Infinity,maxZ=-Infinity,sumZ=0,countZ=0;
+    for(let row=0;row<ny;row++){
+      const zRow=grid.z_mm[row]||[];
+      for(let col=0;col<nx;col++){
+        const z=Number(zRow[col]);
+        if(!Number.isFinite(z))continue;
+        if(z<minZ)minZ=z;
+        if(z>maxZ)maxZ=z;
+        sumZ+=z;
+        countZ++;
+      }
+    }
+    if(!countZ){if(camera)render();return;}
+    const fallbackZ=sumZ/countZ;
+    if(Number.isFinite(grid.min_z_mm)&&grid.min_z_mm<minZ)minZ=grid.min_z_mm;
+    if(Number.isFinite(grid.max_z_mm)&&grid.max_z_mm>maxZ)maxZ=grid.max_z_mm;
+    const span=Math.max(maxZ-minZ,1e-6);
+
+    const exaggeration=Number(opts.exaggeration)>0?Number(opts.exaggeration):5;
+    const aabb=stockPlateAABB();
+    const originX=Number.isFinite(grid.origin_x_mm)?grid.origin_x_mm:0;
+    const originY=Number.isFinite(grid.origin_y_mm)?grid.origin_y_mm:0;
+    const spanX=aabb?aabb.sizeX:stockSize[0];
+    const spanY=aabb?aabb.sizeY:stockSize[1];
+    const widthX=Number.isFinite(grid.width_x_mm)&&grid.width_x_mm>0?grid.width_x_mm:spanX;
+    const heightY=Number.isFinite(grid.height_y_mm)&&grid.height_y_mm>0?grid.height_y_mm:spanY;
+    const dx=widthX/(nx-1);
+    const dy=heightY/(ny-1);
+    const baseX=aabb?aabb.minX:(stockPos[0]-spanX*0.5);
+    const baseY=aabb?aabb.minY:(stockPos[1]-spanY*0.5);
+    const topZ=aabb?aabb.topZ:(stockPos[2]+stockSize[2]);
+
+    const vertCount=nx*ny;
+    const positions=new Float32Array(vertCount*3);
+    const colors=new Float32Array(vertCount*3);
+    const tmpColor=new THREE.Color();
+
+    for(let row=0;row<ny;row++){
+      const zRow=grid.z_mm[row]||[];
+      const py=baseY+originY+row*dy;
+      const rowOff=row*nx;
+      for(let col=0;col<nx;col++){
+        const idx=rowOff+col;
+        const px=baseX+originX+col*dx;
+        const rawZ=Number(zRow[col]);
+        const z=Number.isFinite(rawZ)?rawZ:fallbackZ;
+        const pz=topZ+0.4+(z-minZ)*exaggeration;
+        positions[idx*3]=px;
+        positions[idx*3+1]=py;
+        positions[idx*3+2]=pz;
+        const t=(z-minZ)/span;
+        surfaceElevationColor(t,tmpColor);
+        colors[idx*3]=tmpColor.r;
+        colors[idx*3+1]=tmpColor.g;
+        colors[idx*3+2]=tmpColor.b;
+      }
+    }
+
+    const triCount=(nx-1)*(ny-1)*2;
+    const indices=new Uint32Array(triCount*3);
+    let p=0;
+    for(let row=0;row<ny-1;row++){
+      const r0=row*nx,r1=(row+1)*nx;
+      for(let col=0;col<nx-1;col++){
+        const a=r0+col,b=a+1,c=r1+col,d=c+1;
+        indices[p++]=a;indices[p++]=b;indices[p++]=d;
+        indices[p++]=a;indices[p++]=d;indices[p++]=c;
+      }
+    }
+
+    const geo=new THREE.BufferGeometry();
+    geo.setAttribute('position',new THREE.BufferAttribute(positions,3));
+    geo.setAttribute('color',new THREE.BufferAttribute(colors,3));
+    geo.setIndex(new THREE.BufferAttribute(indices,1));
+    geo.computeVertexNormals();
+    geo.computeBoundingSphere();
+
+    const meshMat=new THREE.MeshStandardMaterial({
+      vertexColors:true,
+      roughness:0.45,
+      metalness:0.1,
+      side:THREE.DoubleSide,
+      transparent:true,
+      opacity:0.92,
+    });
+    const mesh=new THREE.Mesh(geo,meshMat);
+
+    // Crisp grid wireframe over displaced vertices at z + 0.08 so surface slope reads clearly.
+    const lineSegCount=ny*(nx-1)+nx*(ny-1);
+    const wirePos=new Float32Array(lineSegCount*6);
+    let wOff=0;
+    const pushSeg=(i0,i1)=>{
+      wirePos[wOff++]=positions[i0*3];
+      wirePos[wOff++]=positions[i0*3+1];
+      wirePos[wOff++]=positions[i0*3+2]+0.08;
+      wirePos[wOff++]=positions[i1*3];
+      wirePos[wOff++]=positions[i1*3+1];
+      wirePos[wOff++]=positions[i1*3+2]+0.08;
+    };
+    for(let row=0;row<ny;row++){
+      const r0=row*nx;
+      for(let col=0;col<nx-1;col++)pushSeg(r0+col,r0+col+1);
+    }
+    for(let col=0;col<nx;col++){
+      for(let row=0;row<ny-1;row++)pushSeg(row*nx+col,(row+1)*nx+col);
+    }
+    const wireGeo=new THREE.BufferGeometry();
+    wireGeo.setAttribute('position',new THREE.BufferAttribute(wirePos,3));
+    const wireMat=new THREE.LineBasicMaterial({color:0xf8fafc,transparent:true,opacity:0.42});
+    const wire=new THREE.LineSegments(wireGeo,wireMat);
+
+    const overlay=new THREE.Group();
+    overlay.add(mesh,wire);
+    surfaceMapGroup.add(overlay);
+    if(camera)render();
+  }
+  function clearSurfaceGridPreview(){
+    clear(surfaceGridPreviewGroup);
+    if(camera)render();
+  }
+  function renderSurfaceGridPreview(spec,visible=true){
+    clear(surfaceGridPreviewGroup);
+    if(!visible||!spec||!setup){if(camera)render();return;}
+    const nx=Math.max(2,Math.min(25,Math.round(Number(spec.nx)||0)));
+    const ny=Math.max(2,Math.min(25,Math.round(Number(spec.ny)||0)));
+    const ox=Number(spec.origin_x_mm);
+    const oy=Number(spec.origin_y_mm);
+    const wx=Number(spec.width_x_mm);
+    const hy=Number(spec.height_y_mm);
+    if(!Number.isFinite(ox)||!Number.isFinite(oy)||!(wx>0)||!(hy>0)){if(camera)render();return;}
+    const aabb=stockPlateAABB();
+    const wOrigin=setup.work_origin?.position;
+    const baseX=aabb?aabb.minX:(Array.isArray(wOrigin)?wOrigin[0]:0);
+    const baseY=aabb?aabb.minY:(Array.isArray(wOrigin)?wOrigin[1]:0);
+    const zPlane=(aabb?aabb.topZ:(setup.plate?.size?.[2]??17.8))+0.85;
+    const dx=wx/(nx-1),dy=hy/(ny-1);
+    const pathPts=[];
+    const insideMat=new THREE.MeshBasicMaterial({color:0x38bdf8,side:THREE.DoubleSide,depthTest:false});
+    const outsideMat=new THREE.MeshBasicMaterial({color:0xff4d4d,side:THREE.DoubleSide,depthTest:false});
+    const startMat=new THREE.MeshBasicMaterial({color:0xff8a36,side:THREE.DoubleSide,depthTest:false});
+    const dotGeo=new THREE.CircleGeometry(1.5,14);
+    const ringGeo=new THREE.RingGeometry(2.2,3.1,20);
+    for(let row=0;row<ny;row++){
+      const py=baseY+oy+row*dy;
+      const forward=row%2===0;
+      for(let step=0;step<nx;step++){
+        const col=forward?step:(nx-1-step);
+        const px=baseX+ox+col*dx;
+        pathPts.push(new THREE.Vector3(px,py,zPlane));
+        const inStock=!aabb||pointInsideStockXY(px,py,aabb);
+        const dot=new THREE.Mesh(dotGeo,inStock?insideMat:outsideMat);
+        dot.position.set(px,py,zPlane+0.1);
+        surfaceGridPreviewGroup.add(dot);
+        if(row===0&&col===0){
+          const ring=new THREE.Mesh(ringGeo,startMat);
+          ring.position.set(px,py,zPlane+0.15);
+          surfaceGridPreviewGroup.add(ring);
+        }
+      }
+    }
+    if(pathPts.length>=2){
+      const pGeo=new THREE.BufferGeometry().setFromPoints(pathPts);
+      const pMat=new THREE.LineBasicMaterial({color:0x38bdf8,transparent:true,opacity:0.75,depthTest:false});
+      surfaceGridPreviewGroup.add(new THREE.Line(pGeo,pMat));
+    }
+    if(camera)render();
+  }
+  function showModel(meshes){if(modelGroup){disposeObject(modelGroup);scene.remove(modelGroup);modelGroup=null}if(!meshes){world.visible=true;holeGroup.visible=true;planGroup.visible=true;fitGroup.visible=true;programGroup.visible=true;forceGroup.visible=true;highlightGroup.visible=true;spindleGroup.visible=true;dexelGroup.visible=true;surfaceMapGroup.visible=true;surfaceGridPreviewGroup.visible=true;if(setup)target.set(setup.plate.size[0]/2,setup.plate.size[1]/2,20);view(currentView);return}
+    world.visible=false;holeGroup.visible=false;planGroup.visible=false;fitGroup.visible=false;programGroup.visible=false;forceGroup.visible=false;highlightGroup.visible=false;spindleGroup.visible=false;dexelGroup.visible=false;surfaceMapGroup.visible=false;surfaceGridPreviewGroup.visible=false;modelGroup=new THREE.Group();scene.add(modelGroup);
     for(const m of meshes){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(m.positions,3));g.setIndex(m.indices);g.computeVertexNormals();const mesh=new THREE.Mesh(g,mat(m.color?new THREE.Color(...m.color):0x9baea3));modelGroup.add(mesh)}
     const bounds=new THREE.Box3().setFromObject(modelGroup);bounds.getCenter(target);view('perspective');const span=bounds.getSize(new THREE.Vector3()).length();camera.position.copy(target).add(new THREE.Vector3(.7,-.9,.8).multiplyScalar(span));controls.update();render();
   }
@@ -737,5 +974,5 @@ export function createScene(host, fixtures) {
     cameraAnimFrame=requestAnimationFrame(tick);
   }
   view('perspective');const observer=new ResizeObserver(resize);observer.observe(host);
-  return {update,view,plan,measurement,preflight,drawToolpath,setSpindlePosition,renderDexelStock,clearDexelStock,renderForceToolpath,clearForceToolpath,highlightForceMove,animateStockFlip,focusStock,startOrbit,stopCameraMotion,onMovePick(cb){movePickCallback=cb},showModel,setMounts(data){mountStatuses=data;drawHoles();render()},pickHoles(callback){holeCallback=callback;host.dataset.picking=String(!!callback);if(!callback){renderer.domElement.style.cursor='auto';renderer.domElement.title='';pointerStart=null}drawHoles();render()},setInsertModel(data){insertModel=data;if(setup)update(setup)},setViseModel(data){viseModel=data;if(setup)update(setup)},setPlateModel(data){plateModel=data;if(setup)update(setup)},dispose(){stopCameraMotion();if(flipAnimFrame){cancelAnimationFrame(flipAnimFrame);flipAnimFrame=null;}observer.disconnect();controls.dispose();clear(world);clear(planGroup);clear(fitGroup);clear(programGroup);clear(forceGroup);clear(highlightGroup);clear(spindleGroup);clear(dexelGroup);clear(holeGroup);spindleRig=null;dexelState=null;forceMoveStats=[];if(modelGroup)disposeObject(modelGroup);renderer.dispose();renderer.domElement.remove();labelLayer.remove()}};
+  return {update,view,plan,measurement,preflight,drawToolpath,setSpindlePosition,renderDexelStock,clearDexelStock,renderForceToolpath,clearForceToolpath,highlightForceMove,renderSurfaceMapOverlay,clearSurfaceMapOverlay,renderSurfaceGridPreview,clearSurfaceGridPreview,animateStockFlip,focusStock,startOrbit,stopCameraMotion,onMovePick(cb){movePickCallback=cb},showModel,setMounts(data){mountStatuses=data;drawHoles();render()},pickHoles(callback){holeCallback=callback;host.dataset.picking=String(!!callback);if(!callback){renderer.domElement.style.cursor='auto';renderer.domElement.title='';pointerStart=null}drawHoles();render()},setInsertModel(data){insertModel=data;if(setup)update(setup)},setViseModel(data){viseModel=data;if(setup)update(setup)},setPlateModel(data){plateModel=data;if(setup)update(setup)},dispose(){stopCameraMotion();if(flipAnimFrame){cancelAnimationFrame(flipAnimFrame);flipAnimFrame=null;}observer.disconnect();controls.dispose();clear(world);clear(planGroup);clear(fitGroup);clear(programGroup);clear(forceGroup);clear(highlightGroup);clear(spindleGroup);clear(dexelGroup);clear(surfaceMapGroup);clear(surfaceGridPreviewGroup);clear(holeGroup);spindleRig=null;dexelState=null;forceMoveStats=[];if(modelGroup)disposeObject(modelGroup);renderer.dispose();renderer.domElement.remove();labelLayer.remove()}};
 }

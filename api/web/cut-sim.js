@@ -331,7 +331,7 @@ export function mountWorkholdingInspector(root, ctx) {
     if (!holeSel) return;
     const holes = ctx.fixtureCatalog?.holes || [];
     const options = ['<option value="">Custom plate XY</option>'];
-    for (let i = 0; i < holes.length; i += 2) {
+    for (let i = 0; i < holes.length; i++) {
       const h = holes[i];
       options.push(`<option value="${esc(h.id)}">${esc(h.id)} (${h.position[0]}, ${h.position[1]} mm)</option>`);
     }
@@ -449,8 +449,13 @@ export function mountCutSimInspector(root, ctx) {
   let optiPhase = 'after'; // 'before' | 'after'
   let op2Result = null;
   let op2Stage = 'op2'; // 'op2' | 'flipped' | 'op1'
-  let activeTab = 'cut'; // 'cut' | 'optipath' | 'op2'
+  let activeTab = 'cut'; // 'cut' | 'transform' | 'optipath' | 'op2'
   let activeProgramText = '';
+  let originalProgramText = '';
+  let activeProgramName = '';
+  let appliedTransforms = [];
+  let surfaceMaps = [];
+  let queuedJobs = [];
   let viewMode = 'material'; // 'material' | 'heatmap' | 'force' | 'uncut'
   let playing = false;
   let playTimer = null;
@@ -463,8 +468,26 @@ export function mountCutSimInspector(root, ctx) {
 
   root.innerHTML = `
     <section class="ws-sim-panel" id="ws-cutsim-panel" aria-labelledby="ws-cutsim-title">
+      <div class="ws-prog-bar" id="ws-cutsim-prog-bar" aria-label="Active G-code program">
+        <div class="ws-prog-bar-row">
+          <label class="button secondary ws-prog-file-btn" for="ws-cutsim-file">Load .nc file<input id="ws-cutsim-file" type="file" accept=".nc,.gcode,.tap,.cnc,.txt" hidden></label>
+          <select id="ws-cutsim-queued-job" aria-label="Load queued job from mill">
+            <option value="">Pick queued job…</option>
+          </select>
+        </div>
+        <div class="ws-prog-meta" id="ws-cutsim-prog-meta">
+          <span class="fine">No program loaded yet — upload, pick a queued job, paste below, or click Load showcase.</span>
+        </div>
+        <div class="ws-prog-tools" id="ws-cutsim-tools-resolved"></div>
+        <div class="actions ws-prog-handoff">
+          <button type="button" id="ws-cutsim-queue-job" disabled>Queue Job on Mill →</button>
+          <button type="button" class="secondary" id="ws-cutsim-download-nc" disabled>Download .nc</button>
+        </div>
+      </div>
+
       <div class="ws-sim-tabs" role="tablist" aria-label="Simulation workflow tabs">
-        <button type="button" class="quiet" role="tab" data-sim-tab="cut" aria-selected="true">Cut &amp; Physics</button>
+        <button type="button" class="quiet" role="tab" data-sim-tab="cut" aria-selected="true">Cut Sim</button>
+        <button type="button" class="quiet" role="tab" data-sim-tab="transform" aria-selected="false">Transform</button>
         <button type="button" class="quiet" role="tab" data-sim-tab="optipath" aria-selected="false">OptiPath</button>
         <button type="button" class="quiet" role="tab" data-sim-tab="op2" aria-selected="false">Op 2 Flip</button>
       </div>
@@ -508,14 +531,18 @@ export function mountCutSimInspector(root, ctx) {
           <div>
             <label for="ws-cutsim-target">CAD target diff</label>
             <select id="ws-cutsim-target">
+              <option value="none" selected>None (stock cut only)</option>
               <option value="demo">Demo showcase CAD target</option>
-              <option value="none">None (stock cut only)</option>
             </select>
           </div>
           <div>
             <label for="ws-cutsim-tol">Tolerance (± mm)</label>
             <input id="ws-cutsim-tol" type="number" min="0.01" max="5" step="0.01" value="0.05">
           </div>
+        </div>
+        <div class="ws-inline-cad-row">
+          <label class="button quiet ws-inline-cad-btn" for="ws-cutsim-cad-file">Import &amp; convert STEP/STL target…<input id="ws-cutsim-cad-file" type="file" accept=".step,.stp,.stl" hidden></label>
+          <span id="ws-cutsim-cad-status" class="fine"></span>
         </div>
 
         <details class="ws-cutsim-code-details" id="ws-cutsim-code-details">
@@ -543,6 +570,60 @@ export function mountCutSimInspector(root, ctx) {
 
           <div id="ws-cutsim-warnings"></div>
         </div>
+      </div>
+
+      <div class="ws-sim-pane" data-sim-pane="transform" hidden>
+        <div class="ws-sim-pane-head">
+          <h2>Non-Destructive Transform Chain</h2>
+          <p>Stack XY stock rotation and Z surface auto-level warping on your active program, then immediately re-simulate or queue on the mill.</p>
+        </div>
+
+        <div class="ws-xfm-step">
+          <label class="inline-check">
+            <input id="ws-xfm-rotate-on" type="checkbox">
+            <strong>1. Rotate XY (Stock Skew)</strong>
+          </label>
+          <div class="ws-cutsim-controls ws-cutsim-controls-sidebar">
+            <div>
+              <label for="ws-xfm-rotate-angle">Angle (° CCW)</label>
+              <input id="ws-xfm-rotate-angle" type="number" step="0.001" min="-180" max="180" value="0">
+            </div>
+            <div>
+              <label for="ws-xfm-rotate-ox">Origin X (mm)</label>
+              <input id="ws-xfm-rotate-ox" type="number" step="0.1" value="0">
+            </div>
+            <div>
+              <label for="ws-xfm-rotate-oy">Origin Y (mm)</label>
+              <input id="ws-xfm-rotate-oy" type="number" step="0.1" value="0">
+            </div>
+          </div>
+        </div>
+
+        <div class="ws-xfm-step">
+          <label class="inline-check">
+            <input id="ws-xfm-warp-on" type="checkbox">
+            <strong>2. Z Surface Auto-Level Warp</strong>
+          </label>
+          <div class="ws-cutsim-controls ws-cutsim-controls-sidebar">
+            <div>
+              <label for="ws-xfm-warp-map">Z Surface Map</label>
+              <select id="ws-xfm-warp-map">
+                <option value="">No Z surface maps probed yet</option>
+              </select>
+            </div>
+            <div>
+              <label for="ws-xfm-warp-seg">Max segment (mm)</label>
+              <input id="ws-xfm-warp-seg" type="number" min="0.2" max="20" step="0.2" value="2.0">
+            </div>
+          </div>
+        </div>
+
+        <div class="actions">
+          <button type="button" id="ws-xfm-apply">Apply Transforms &amp; Simulate</button>
+          <button type="button" class="secondary" id="ws-xfm-revert" disabled>Revert to Original</button>
+        </div>
+
+        <div id="ws-xfm-summary"></div>
       </div>
 
       <div class="ws-sim-pane" data-sim-pane="optipath" hidden>
@@ -1004,8 +1085,9 @@ export function mountCutSimInspector(root, ctx) {
       ctx.scene.renderDexelStock?.(st, { mode: 'material', heights: st.top_z, bottomHeights: st.bottom_z });
       updateFrameLabels(`Flipped 180° around ${st.flipped_axis || 'X'} (Pre-Op 2)`);
     } else if (stage === 'op1' && op2Result.op1?.grid) {
-      simResult = op2Result.op1;
-      renderFrame((simResult.snapshots || []).length);
+      const st = op2Result.op1.grid;
+      ctx.scene.renderDexelStock?.(st, { mode: 'material', heights: st.top_z, bottomHeights: st.bottom_z });
+      updateFrameLabels('Op 1 Top (Pre-Flip)');
     }
   }
 
@@ -1266,8 +1348,6 @@ export function mountCutSimInspector(root, ctx) {
       updateModeButtons();
     }
     playing = true;
-    const playBtn = $('#ws-cutsim-play');
-    if (playBtn) playBtn.textContent = '⏸ Pause';
     const hudPlay = ctx.hudEl?.querySelector('#ws-hud-play');
     if (hudPlay) hudPlay.textContent = '⏸ Pause';
     if (frameIndex >= snaps.length) frameIndex = 0;
@@ -1336,11 +1416,12 @@ export function mountCutSimInspector(root, ctx) {
     const currentVal = sel.value;
     const cached = (models || []).filter(m => m.mesh_available);
     sel.innerHTML = `
-      <option value="demo">Demo showcase CAD target</option>
       <option value="none">None (stock cut only)</option>
+      <option value="demo">Demo showcase CAD target</option>
       ${cached.map(m => `<option value="${esc(m.id)}">CAD: ${esc(m.name)}</option>`).join('')}
     `;
     if (Array.from(sel.options).some(o => o.value === currentVal)) sel.value = currentVal;
+    else sel.value = 'none';
   }
 
   // Register 3D click-on-toolpath move picking.
@@ -1383,7 +1464,276 @@ export function mountCutSimInspector(root, ctx) {
   ctx.hudEl?.addEventListener('input', onHudInput);
   ctx.inspectorEl?.addEventListener('click', onInspectorClick);
 
+  function extractProgramTools(gcodeText) {
+    const found = new Set();
+    for (const line of String(gcodeText || '').split(/\r?\n/)) {
+      const clean = line.replace(/\([^)]*\)/g, '').replace(/;.*$/, '');
+      const matches = clean.matchAll(/\bT0*([0-9]+)\b/gi);
+      for (const m of matches) {
+        const n = Number(m[1]);
+        if (Number.isInteger(n) && n >= 0) found.add(n);
+      }
+    }
+    return Array.from(found).sort((a, b) => a - b);
+  }
+
+  function renderProgramBar() {
+    const metaEl = $('#ws-cutsim-prog-meta');
+    const toolsEl = $('#ws-cutsim-tools-resolved');
+    const queueBtn = $('#ws-cutsim-queue-job');
+    const dlBtn = $('#ws-cutsim-download-nc');
+    const revBtn = $('#ws-xfm-revert');
+    const text = activeProgramText || $('#ws-cutsim-program')?.value || '';
+    const hasCode = !!text.trim();
+    if (queueBtn) queueBtn.disabled = !hasCode;
+    if (dlBtn) dlBtn.disabled = !hasCode;
+    if (revBtn) revBtn.disabled = !appliedTransforms.length || !originalProgramText.trim();
+    if (!hasCode) {
+      if (metaEl) metaEl.innerHTML = '<span class="fine">No program loaded yet — upload, pick a queued job, paste below, or click Load showcase.</span>';
+      if (toolsEl) toolsEl.innerHTML = '';
+      return;
+    }
+    const lineCount = text.split(/\r?\n/).length;
+    const xfmBadges = appliedTransforms.length
+      ? appliedTransforms.map(x => `<span class="badge">${esc(x)}</span>`).join(' ')
+      : '<span class="badge neutral">Original</span>';
+    if (metaEl) {
+      metaEl.innerHTML = `<div class="ws-prog-meta-row"><strong>${esc(activeProgramName || 'Active program.nc')}</strong><span class="mono fine">${lineCount} lines</span>${xfmBadges}</div>`;
+    }
+    if (toolsEl) {
+      const nums = extractProgramTools(text);
+      const lib = ctx.getToolLibrary?.() || [];
+      if (!nums.length) {
+        toolsEl.innerHTML = '<span class="fine">No T# tool calls detected — using default cutter settings.</span>';
+      } else {
+        toolsEl.innerHTML = nums.map(n => {
+          const def = lib.find(t => Number(t.number) === n);
+          if (def) {
+            return `<span class="badge">T${n} · ${esc(def.name)} (Ø${Number(def.diameter_mm || 0).toFixed(2)})</span>`;
+          }
+          return `<a class="badge warn" href="#tools">T${n} · Not in Tool Library</a>`;
+        }).join('');
+      }
+    }
+  }
+
+  function setProgramSource(text, name, { isOriginal = true, transforms = [] } = {}) {
+    activeProgramText = String(text || '');
+    if (isOriginal) {
+      originalProgramText = activeProgramText;
+      appliedTransforms = [];
+    } else {
+      appliedTransforms = transforms;
+    }
+    if (name) activeProgramName = name;
+    const ta = $('#ws-cutsim-program');
+    if (ta) ta.value = activeProgramText;
+    renderProgramBar();
+    ctx.onProgramChanged?.(activeProgramName, activeProgramText);
+  }
+
+  async function loadPrepareDependencies() {
+    const [jobs, maps, angle] = await Promise.all([
+      ctx.api('/jobs').catch(() => []),
+      ctx.api('/metrology/surface-maps').catch(() => []),
+      ctx.api('/metrology/stock-angle').catch(() => null),
+    ]);
+    if (disposed) return;
+    queuedJobs = Array.isArray(jobs) ? jobs.filter(j => j.file && ['ready', 'completed', 'halted', 'canceled'].includes(j.state)).toReversed() : [];
+    const jobSel = $('#ws-cutsim-queued-job');
+    if (jobSel) {
+      jobSel.innerHTML = `<option value="">Pick queued job (${queuedJobs.length})…</option>` +
+        queuedJobs.slice(0, 25).map(j => `<option value="${esc(j.file)}" data-name="${esc(j.name || j.file.split('/').at(-1))}">${esc(j.name || j.file.split('/').at(-1))} (${esc(j.state)})</option>`).join('');
+    }
+    surfaceMaps = Array.isArray(maps) ? maps : [];
+    const mapSel = $('#ws-xfm-warp-map');
+    if (mapSel) {
+      if (surfaceMaps.length) {
+        mapSel.innerHTML = surfaceMaps.map(m => {
+          const span = Number.isFinite(m.max_z_mm) && Number.isFinite(m.min_z_mm) ? (m.max_z_mm - m.min_z_mm).toFixed(3) : '0.000';
+          return `<option value="${esc(m.id)}">${esc(m.wcs || 'G54')} · ${m.nx}×${m.ny} (${Number(m.width_x_mm || 0).toFixed(0)}×${Number(m.height_y_mm || 0).toFixed(0)} mm · Δ${span} mm)</option>`;
+        }).join('');
+      } else {
+        mapSel.innerHTML = '<option value="">No Z surface maps probed yet</option>';
+      }
+    }
+    const pending = ctx.consumePendingTransform?.() || null;
+    if (pending?.rotateEnabled && Number.isFinite(pending.rotateAngle)) {
+      const cb = $('#ws-xfm-rotate-on');
+      const ang = $('#ws-xfm-rotate-angle');
+      if (cb) cb.checked = true;
+      if (ang) ang.value = String(pending.rotateAngle);
+      setActiveTab('transform');
+    } else if (angle && Number.isFinite(angle.angle_degrees)) {
+      const ang = $('#ws-xfm-rotate-angle');
+      if (ang && Number(ang.value) === 0) ang.value = String(Number(angle.angle_degrees.toFixed(4)));
+    }
+    if (pending?.warpEnabled && pending.surfaceMapId) {
+      const cb = $('#ws-xfm-warp-on');
+      if (cb) cb.checked = true;
+      if (mapSel && surfaceMaps.some(m => m.id === pending.surfaceMapId)) mapSel.value = pending.surfaceMapId;
+      setActiveTab('transform');
+    }
+  }
+
+  async function applyTransformStack() {
+    const errEl = $('#ws-cutsim-error');
+    const sumEl = $('#ws-xfm-summary');
+    errEl.hidden = true;
+    const baseCode = originalProgramText.trim() ? originalProgramText : ($('#ws-cutsim-program')?.value || '');
+    if (!baseCode.trim()) {
+      errEl.textContent = 'Load or paste a G-code program first before applying transforms.';
+      errEl.hidden = false;
+      return;
+    }
+    if (!originalProgramText.trim()) originalProgramText = baseCode;
+    const doRotate = !!$('#ws-xfm-rotate-on')?.checked;
+    const doWarp = !!$('#ws-xfm-warp-on')?.checked;
+    if (!doRotate && !doWarp) {
+      errEl.textContent = 'Enable XY rotation and/or Z surface warp to run the transform stack.';
+      errEl.hidden = false;
+      return;
+    }
+    const applyBtn = $('#ws-xfm-apply');
+    if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = 'Applying…'; }
+    try {
+      let current = baseCode;
+      const tags = [];
+      const lines = [];
+      if (doRotate) {
+        const angle_degrees = Number($('#ws-xfm-rotate-angle')?.value || 0);
+        const origin_x = Number($('#ws-xfm-rotate-ox')?.value || 0);
+        const origin_y = Number($('#ws-xfm-rotate-oy')?.value || 0);
+        const rot = await ctx.api('/gcode/rotate', 'POST', { gcode: current, origin_x, origin_y, angle_degrees });
+        if (!rot?.program) throw new Error('Rotation returned empty G-code.');
+        current = rot.program;
+        tags.push(`Rotated ${angle_degrees >= 0 ? '+' : ''}${angle_degrees.toFixed(3)}°`);
+        lines.push(`Rotate XY: ${rot.report?.rotated_moves ?? 0} moves, ${rot.report?.rotated_arcs ?? 0} arcs rotated around (${origin_x}, ${origin_y}).`);
+      }
+      if (doWarp) {
+        const mapId = $('#ws-xfm-warp-map')?.value;
+        if (!mapId) throw new Error('Probe or select a Z surface map first.');
+        const max_segment_mm = Number($('#ws-xfm-warp-seg')?.value || 2.0);
+        const warp = await ctx.api(`/metrology/surface-maps/${encodeURIComponent(mapId)}/warp`, 'POST', { program: current, max_segment_mm });
+        if (!warp?.program) throw new Error('Z-warp returned empty G-code.');
+        current = warp.program;
+        tags.push('Z-Warped');
+        const rep = warp.report || {};
+        const outsideNote = Number(rep.clamped_outside_grid) > 0 ? ` (${rep.clamped_outside_grid} clamped outside map)` : ' (100% inside map)';
+        lines.push(`Z-Warp: ${rep.warped_moves ?? 0} moves warped, ${rep.subdivided_moves ?? 0} subdivided${outsideNote}.`);
+      }
+      if (disposed) return;
+      setProgramSource(current, activeProgramName || 'transformed.nc', { isOriginal: false, transforms: tags });
+      if (sumEl) {
+        sumEl.innerHTML = `<div class="result section-space"><strong>Transform chain applied</strong><ul class="bullet-list">${lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul></div>`;
+      }
+      await runSimulation();
+    } catch (e) {
+      if (!disposed) {
+        errEl.textContent = e.message || String(e);
+        errEl.hidden = false;
+      }
+    } finally {
+      if (applyBtn) { applyBtn.disabled = false; applyBtn.textContent = 'Apply Transforms & Simulate'; }
+    }
+  }
+
+  async function queueActiveProgramOnMill() {
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const text = activeProgramText || $('#ws-cutsim-program')?.value || '';
+    if (!text.trim()) {
+      errEl.textContent = 'Load a G-code program first.';
+      errEl.hidden = false;
+      return;
+    }
+    const queueBtn = $('#ws-cutsim-queue-job');
+    if (queueBtn) { queueBtn.disabled = true; queueBtn.textContent = 'Queueing…'; }
+    try {
+      const base = (activeProgramName || 'prepared-program.nc').replace(/\.[^.]+$/, '');
+      const suffix = appliedTransforms.length ? '-prep' : '';
+      const rawName = `${base}${suffix}.nc`;
+      const cleanName = rawName.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(-62).replace(/^[^a-zA-Z0-9]/, 'p');
+      await ctx.api('/jobs?name=' + encodeURIComponent(cleanName), 'POST', new TextEncoder().encode(text), true);
+      ctx.onJobQueued?.(cleanName);
+    } catch (e) {
+      if (!disposed) {
+        errEl.textContent = e.message || String(e);
+        errEl.hidden = false;
+      }
+    } finally {
+      if (queueBtn) { queueBtn.disabled = !text.trim(); queueBtn.textContent = 'Queue Job on Mill →'; }
+    }
+  }
+
   // Wire events inside root.
+  root.addEventListener('change', async event => {
+    const t = event.target;
+    if (t.id === 'ws-cutsim-file' && t.files?.[0]) {
+      const f = t.files[0];
+      if (f.size > 33554432) {
+        $('#ws-cutsim-error').textContent = 'Programs must be no larger than 32 MiB.';
+        $('#ws-cutsim-error').hidden = false;
+        return;
+      }
+      const txt = await f.text();
+      const targetSel = $('#ws-cutsim-target');
+      if (targetSel && targetSel.value === 'demo') targetSel.value = 'none';
+      setProgramSource(txt, f.name, { isOriginal: true });
+      t.value = '';
+      return;
+    }
+    if (t.id === 'ws-cutsim-queued-job' && t.value) {
+      const path = t.value;
+      const opt = t.options[t.selectedIndex];
+      const name = opt?.dataset?.name || path.split('/').at(-1) || 'queued.nc';
+      try {
+        const res = await fetch(`/files/content?path=${encodeURIComponent(path)}`, {
+          headers: ctx.headers(),
+          credentials: 'omit',
+          redirect: 'error',
+          signal: AbortSignal.timeout(120000),
+        });
+        if (!res.ok) throw new Error(`Could not load queued job (${res.status})`);
+        const txt = await res.text();
+        const targetSel = $('#ws-cutsim-target');
+        if (targetSel && targetSel.value === 'demo') targetSel.value = 'none';
+        setProgramSource(txt, name, { isOriginal: true });
+      } catch (e) {
+        $('#ws-cutsim-error').textContent = e.message || String(e);
+        $('#ws-cutsim-error').hidden = false;
+      }
+      return;
+    }
+    if (t.id === 'ws-cutsim-cad-file' && t.files?.[0]) {
+      const f = t.files[0];
+      const statusEl = $('#ws-cutsim-cad-status');
+      if (statusEl) statusEl.textContent = `Importing & converting ${f.name}…`;
+      try {
+        const importedId = await ctx.importCadModel?.(f);
+        if (importedId && !disposed) {
+          const targetSel = $('#ws-cutsim-target');
+          if (targetSel) targetSel.value = importedId;
+          if (statusEl) statusEl.textContent = `Loaded CAD target: ${f.name}`;
+        }
+      } catch (e) {
+        if (statusEl) statusEl.textContent = '';
+        $('#ws-cutsim-error').textContent = e.message || String(e);
+        $('#ws-cutsim-error').hidden = false;
+      }
+      t.value = '';
+    }
+  });
+
+  root.addEventListener('input', event => {
+    if (event.target.id === 'ws-cutsim-program') {
+      activeProgramText = event.target.value;
+      if (!appliedTransforms.length) originalProgramText = activeProgramText;
+      renderProgramBar();
+      ctx.onProgramChanged?.(activeProgramName || 'Pasted program', activeProgramText);
+    }
+  });
+
   root.addEventListener('click', event => {
     const btn = event.target.closest('button');
     if (!btn) return;
@@ -1393,15 +1743,30 @@ export function mountCutSimInspector(root, ctx) {
     }
     if (btn.id === 'ws-cutsim-showcase') {
       const code = buildShowcaseGCode(ctx.getSetup());
-      $('#ws-cutsim-program').value = code;
-      activeProgramText = code;
+      setProgramSource(code, 'showcase-demo.nc', { isOriginal: true });
+      const targetSel = $('#ws-cutsim-target');
+      if (targetSel) targetSel.value = 'demo';
+      return;
+    }
+    if (btn.id === 'ws-cutsim-queue-job') { queueActiveProgramOnMill(); return; }
+    if (btn.id === 'ws-cutsim-download-nc') {
+      const text = activeProgramText || $('#ws-cutsim-program')?.value || '';
+      if (text.trim()) downloadText(activeProgramName || 'prepared.nc', text);
+      return;
+    }
+    if (btn.id === 'ws-xfm-apply') { applyTransformStack(); return; }
+    if (btn.id === 'ws-xfm-revert') {
+      if (originalProgramText.trim()) {
+        setProgramSource(originalProgramText, activeProgramName, { isOriginal: true });
+        const sumEl = $('#ws-xfm-summary');
+        if (sumEl) sumEl.innerHTML = '';
+      }
       return;
     }
     if (btn.id === 'ws-cutsim-run') { runSimulation(); return; }
     if (btn.id === 'ws-cutsim-optimize') { runOptimizeFeeds(); return; }
     if (btn.id === 'ws-cutsim-export-stl') { exportMachinedSTL(); return; }
     if (btn.dataset.cutsimMode) { setMode(btn.dataset.cutsimMode); return; }
-    if (btn.id === 'ws-cutsim-play') { togglePlay(); return; }
     if (btn.dataset.optiPhase && optiResult) {
       optiPhase = btn.dataset.optiPhase;
       simResult = optiPhase === 'before' ? optiResult.before_sim : optiResult.after_sim;
@@ -1417,8 +1782,8 @@ export function mountCutSimInspector(root, ctx) {
     if (btn.id === 'ws-opti-apply' && optiResult) {
       const text = optiResult.optimized_program || optiResult.optimized_gcode || '';
       if (text) {
-        $('#ws-cutsim-program').value = text;
-        activeProgramText = text;
+        const nextTags = [...appliedTransforms.filter(x => x !== 'OptiPath'), 'OptiPath'];
+        setProgramSource(text, activeProgramName || 'optipath-optimized.nc', { isOriginal: false, transforms: nextTags });
         setActiveTab('cut');
         $('#ws-cutsim-code-details').open = true;
       }
@@ -1479,12 +1844,14 @@ export function mountCutSimInspector(root, ctx) {
   };
 
   if (ctx.initialProgram && String(ctx.initialProgram).trim()) {
-    $('#ws-cutsim-program').value = String(ctx.initialProgram);
-    activeProgramText = String(ctx.initialProgram);
+    setProgramSource(String(ctx.initialProgram), ctx.initialProgramName || 'active-program.nc', { isOriginal: true });
     if (ctx.autoSimulate) {
       setTimeout(() => { if (!disposed) runSimulation(); }, 50);
     }
+  } else {
+    renderProgramBar();
   }
+  loadPrepareDependencies();
 
   return {
     syncModels,

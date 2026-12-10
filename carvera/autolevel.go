@@ -403,7 +403,7 @@ func (c *Controller) RunSurfaceMap(ctx context.Context, reviewID string, confirm
 				}
 				grid.Z[row][col] = hit[2] - p.WCSOrigin[2] - p.TLO
 
-				if err := c.probeMove(t, p.ActiveTool, p.TLO, above, "z"); err != nil {
+				if err := c.probeMove(t, p.ActiveTool, p.TLO, above, "z-fast"); err != nil {
 					return fmt.Errorf("retract from grid (%d,%d): %w", col, row, err)
 				}
 				curPos = above
@@ -570,8 +570,12 @@ func (c *Controller) probeMove(t *transaction, activeTool int, tlo float64, dest
 		cmd = fmt.Sprintf("G53 G1 Y%.3f F300", dest[1])
 	case "xy":
 		cmd = fmt.Sprintf("G53 G1 X%.3f Y%.3f F300", dest[0], dest[1])
+	case "xy-fast":
+		cmd = fmt.Sprintf("G53 G1 X%.3f Y%.3f F1200", dest[0], dest[1])
 	case "z":
 		cmd = fmt.Sprintf("G53 G1 Z%.3f F120", dest[2])
+	case "z-fast":
+		cmd = fmt.Sprintf("G53 G1 Z%.3f F600", dest[2])
 	default:
 		return errors.New("unknown probe move mode")
 	}

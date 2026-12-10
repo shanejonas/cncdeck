@@ -27,7 +27,7 @@ func (c *Controller) CalibrateTool(ctx context.Context, tool int, confirmed bool
 }
 
 func (c *Controller) prepareTool(ctx context.Context, tool int, confirmed, calibrateOnly bool) (Record, error) {
-	if c.cfg.Capability != Machining {
+	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
 	if (tool < 0 || tool > 99) && tool != 999990 || !confirmed {

@@ -91,6 +91,7 @@ type Controller struct {
 	toolChangeEpoch      uint64
 	toolChangeTarget     int
 	machiningJob         bool
+	lastWCS              string
 	contJog              *continuousJogSession
 	targetLock           *os.File
 }
@@ -426,7 +427,7 @@ func (c *Controller) authorize(op intent) error {
 	}
 	if c.cfg.Capability == Machining {
 		switch op {
-		case playJob, pauseJob, resumeJob, abortJob, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand, continuousJogCommand, generalProbe, setOverride, mdiCommand:
+		case playJob, pauseJob, resumeJob, abortJob, holdControl, resumeControl, queryProgress, stockSeek, setStockOrigin, loadCutter, manualCommand, continuousJogCommand, generalProbe, setOverride, mdiCommand:
 			return nil
 		}
 	}
