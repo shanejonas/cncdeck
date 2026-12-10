@@ -182,7 +182,7 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 	lineStats := make(map[int]MoveCutStat, len(beforeSim.MoveStats))
 	lineOrder := make([]int, 0, len(beforeSim.MoveStats))
 	for _, st := range beforeSim.MoveStats {
-		if st.Line <= 0 || st.CuttingForceN <= 0 || st.FeedMMMin <= 0 {
+		if st.Line <= 0 || (st.CuttingForceN <= 0 && st.RemovedVolumeMM3 <= 0) || st.FeedMMMin <= 0 {
 			continue
 		}
 		existing, ok := lineStats[st.Line]
@@ -205,6 +205,11 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 		}
 		if st.ChipLoadMM > existing.ChipLoadMM {
 			existing.ChipLoadMM = st.ChipLoadMM
+		}
+		if movePlungeRateMMMin(st) > movePlungeRateMMMin(existing) {
+			existing.StartPlate = st.StartPlate
+			existing.EndPlate = st.EndPlate
+			existing.PathLengthMM = st.PathLengthMM
 		}
 		lineStats[st.Line] = existing
 	}
@@ -237,7 +242,11 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 		if targetFeed > opt.MaxFeedMMMin {
 			targetFeed = opt.MaxFeedMMMin
 		}
-		targetFeed = math.Round(targetFeed/feedRoundingStepMMMin) * feedRoundingStepMMMin
+		if scale < 1.0 {
+			targetFeed = math.Floor(targetFeed/feedRoundingStepMMMin) * feedRoundingStepMMMin
+		} else {
+			targetFeed = math.Round(targetFeed/feedRoundingStepMMMin) * feedRoundingStepMMMin
+		}
 		if targetFeed < opt.MinFeedMMMin {
 			targetFeed = math.Ceil(opt.MinFeedMMMin/feedRoundingStepMMMin) * feedRoundingStepMMMin
 			if targetFeed > opt.MaxFeedMMMin {
@@ -322,6 +331,14 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 	}, nil
 }
 
+func movePlungeRateMMMin(st MoveCutStat) float64 {
+	dz := st.EndPlate[2] - st.StartPlate[2]
+	if dz >= -1e-6 || st.FeedMMMin <= 0 || st.PathLengthMM <= 1e-9 {
+		return 0
+	}
+	return st.FeedMMMin * (-dz / st.PathLengthMM)
+}
+
 func computeOptimizedFeedScale(st MoveCutStat, opt FeedOptimizeOptions, mat MaterialLimits, invKienzleExp float64) (float64, string) {
 	scale := 1.0
 	reason := ""
@@ -345,6 +362,15 @@ func computeOptimizedFeedScale(st MoveCutStat, opt FeedOptimizeOptions, mat Mate
 		if s < scale {
 			scale = s
 			reason = "spindle_power_limit"
+		}
+	}
+	if mat.MaxPlungeMMMin > 0 {
+		if plungeRate := movePlungeRateMMMin(st); plungeRate > mat.MaxPlungeMMMin {
+			s := mat.MaxPlungeMMMin / plungeRate
+			if s < scale {
+				scale = s
+				reason = "plunge_rate_limit"
+			}
 		}
 	}
 
@@ -375,6 +401,7 @@ func computeOptimizedFeedScale(st MoveCutStat, opt FeedOptimizeOptions, mat Mate
 	// Gently accelerate light lateral passes while staying under force, deflection, power, and chip-load ceilings.
 	isDownward := st.EndPlate[2] < st.StartPlate[2]-1e-6
 	if !isDownward &&
+		st.CuttingForceN > 0 &&
 		st.CuttingForceN < lightPassForceRatio*opt.MaxForceN &&
 		st.EngagementAngleDeg > 0 &&
 		st.EngagementAngleDeg < lightPassMaxEngagementDeg &&

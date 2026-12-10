@@ -23,3 +23,12 @@ work done:
 
 Fix any P0 or P1 findings surfaced and re-run the review until it comes back
 clean with zero P0/P1 issues.
+
+Follow `docs/E2E_TESTING.md` for end-to-end verification. Go package tests alone
+do not verify compiled daemon behavior: any change to G-code parsing, CutSim,
+OptiPath, tool library import/export, CamCraft export, workspace transforms, job
+queue handling, or HTTP APIs must pass `tests/e2e_real_parts.py` against a live
+compiled `bin/cncdeck` simulator daemon (executed automatically as step 9 of
+`./scripts/validate-offline.sh`). Assert against untruncated counters (such as
+`warning_counts`) rather than capped detail lists, and pair positive real-part
+assertions with negative regression checks for safety and physics limits.

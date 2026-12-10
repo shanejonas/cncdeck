@@ -16,6 +16,7 @@ const (
 	maxDexelCells                = 120000
 	maxMoveCutStats              = 5000
 	maxPhysicsWarnings           = 2000
+	maxPhysicsWarningsPerCode    = 250
 	maxDexelSnapshots            = 100
 	rapidStockMarginMM           = 0.05
 	defaultCADToleranceMM        = 0.05
@@ -228,6 +229,7 @@ type CutSimResult struct {
 	MoveStats          []MoveCutStat    `json:"move_stats"`
 	MoveStatsTruncated bool             `json:"move_stats_truncated,omitempty"`
 	Warnings           []PhysicsWarning `json:"warnings"`
+	WarningCounts      map[string]int   `json:"warning_counts,omitempty"`
 	WarningsTruncated  bool             `json:"warnings_truncated,omitempty"`
 	Snapshots          []DexelSnapshot  `json:"snapshots,omitempty"`
 	CADDiff            *CADDiffResult   `json:"cad_diff,omitempty"`
@@ -671,8 +673,12 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		Warnings:         []PhysicsWarning{},
 	}
 
+	warningCounts := map[string]int{}
+	keptByCode := map[string]int{}
 	addWarning := func(w PhysicsWarning) {
-		if len(res.Warnings) < maxPhysicsWarnings {
+		warningCounts[w.Code]++
+		if keptByCode[w.Code] < maxPhysicsWarningsPerCode && len(res.Warnings) < maxPhysicsWarnings {
+			keptByCode[w.Code]++
 			res.Warnings = append(res.Warnings, w)
 		} else {
 			res.WarningsTruncated = true
@@ -1247,6 +1253,9 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	res.RemovedVolumeMM3 = totalRemovedVol
 	if res.InitialVolumeMM3 > 0 {
 		res.RemovedPercent = (totalRemovedVol / res.InitialVolumeMM3) * 100.0
+	}
+	if len(warningCounts) > 0 {
+		res.WarningCounts = warningCounts
 	}
 	res.Grid = grid
 

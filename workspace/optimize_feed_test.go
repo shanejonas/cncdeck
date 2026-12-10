@@ -406,3 +406,56 @@ func TestOptimizeGCodeFeedsBeyondMaxMoveStats(t *testing.T) {
 	}
 	_ = fmt.Sprint(res.ModifiedLines)
 }
+
+func TestOptimizeGCodeFeedsClampsExcessivePlunge(t *testing.T) {
+	setup := testSimSetup(60, 60, 20)
+	prog := []byte(`G21 G90 G17 G54
+T11 M6
+S12000 M3
+G0 X0 Y0 Z2
+G1 Z-1.0 F240
+G1 X15 Y0 F400
+G0 Z5
+M5
+M30
+`)
+	tool := CutTool{
+		Number:        11,
+		Kind:          "endmill",
+		DiameterMM:    6.35,
+		FluteLengthMM: 19.05,
+		StickoutMM:    29.8,
+		Flutes:        1,
+		ToolMaterial:  "carbide",
+	}
+	res, err := OptimizeGCodeFeeds(
+		setup,
+		prog,
+		CutSimOptions{
+			ResolutionMM: 0.5,
+			Material:     "6061-T6",
+			DefaultTool:  tool,
+		},
+		FeedOptimizeOptions{
+			Material:     "6061-T6",
+			MaxFeedScale: 1.0,
+		},
+	)
+	if err != nil {
+		t.Fatalf("OptimizeGCodeFeeds(plunge) failed: %v", err)
+	}
+	beforePlungeWarns := 0
+	for _, w := range res.BeforeSim.Warnings {
+		if w.Code == "excessive_plunge_rate" {
+			beforePlungeWarns++
+		}
+	}
+	if beforePlungeWarns == 0 {
+		t.Fatalf("expected excessive_plunge_rate warning before optimization, got %+v", res.BeforeSim.Warnings)
+	}
+	for _, w := range res.AfterSim.Warnings {
+		if w.Code == "excessive_plunge_rate" {
+			t.Errorf("unexpected excessive_plunge_rate warning after optimization: %+v", w)
+		}
+	}
+}

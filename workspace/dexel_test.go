@@ -944,4 +944,48 @@ func TestSimulateCutG55AndPlaceStockWorkOrigin(t *testing.T) {
 	}
 }
 
+func TestSimulateCutPerCodeWarningCapAndCounts(t *testing.T) {
+	setup := testSimSetup(80, 60, 20)
+	tool := CutTool{Number: 1, Kind: "endmill", DiameterMM: 4.0, FluteLengthMM: 12.0, StickoutMM: 20.0, Flutes: 2, ToolMaterial: "carbide"}
+
+	// Generate >250 spindle_power_limit warnings across short cutting segments, followed by one late excessive_plunge_rate.
+	// The per-code cap must keep WarningCounts exact and preserve the late excessive_plunge_rate detail in Warnings.
+	var sb strings.Builder
+	sb.WriteString("G21 G90 G17 G54\nT1 M6\nS12000 M3\nG0 X-35 Y-15 Z5\nG1 Z-2.5 F100\n")
+	for i := 0; i < 320; i++ {
+		x := -34.8 + float64(i)*0.2
+		sb.WriteString(fmt.Sprintf("G1 X%.2f Y-15 F1500\n", x))
+	}
+	sb.WriteString("G0 Z5\nG0 X20 Y15 Z1\nG1 Z-2.0 F260\nG0 Z5\nM5\nM30\n")
+
+	res, err := SimulateCut(setup, []byte(sb.String()), CutSimOptions{
+		ResolutionMM: 0.25,
+		Material:     "aluminum_6061",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut failed: %v", err)
+	}
+	if res.WarningCounts["spindle_power_limit"] <= maxPhysicsWarningsPerCode {
+		t.Fatalf("expected >%d spindle_power_limit counts, got %v", maxPhysicsWarningsPerCode, res.WarningCounts)
+	}
+	if !res.WarningsTruncated {
+		t.Fatalf("expected WarningsTruncated=true when a single warning code exceeds %d", maxPhysicsWarningsPerCode)
+	}
+	if res.WarningCounts["excessive_plunge_rate"] != 1 {
+		t.Fatalf("expected exact excessive_plunge_rate count=1, got %v", res.WarningCounts)
+	}
+	foundLatePlunge := false
+	for _, w := range res.Warnings {
+		if w.Code == "excessive_plunge_rate" {
+			foundLatePlunge = true
+			break
+		}
+	}
+	if !foundLatePlunge {
+		t.Fatalf("late excessive_plunge_rate warning was dropped from Warnings despite per-code cap; counts=%v", res.WarningCounts)
+	}
+}
+
+
 

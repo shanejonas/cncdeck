@@ -53,6 +53,7 @@ func TestRealSolidCraftCamCraftPartsE2E(t *testing.T) {
 			minOp1Lines:    35000,
 			minRemovedMM3:  18000,
 			minThroughCell: 500,
+			checkMaxThick:  fPtr(18.50),
 		},
 		{
 			dir:            "machinist_valet",
@@ -63,6 +64,7 @@ func TestRealSolidCraftCamCraftPartsE2E(t *testing.T) {
 			minOp1Lines:    30000,
 			minRemovedMM3:  15000,
 			minThroughCell: 100,
+			checkMaxThick:  fPtr(18.50),
 		},
 		{
 			dir:            "smw_workstop",
@@ -199,6 +201,16 @@ func TestRealSolidCraftCamCraftPartsE2E(t *testing.T) {
 			if simRes.CADDiff.GougeCells != 0 {
 				t.Errorf("CAD Target Diff reported %d gouge cells (max %.3f mm), want 0", simRes.CADDiff.GougeCells, simRes.CADDiff.MaxGougeMM)
 			}
+			t.Logf("%s raw warning counts: %v", tc.dir, simRes.WarningCounts)
+			if n := simRes.WarningCounts["excessive_plunge_rate"]; n != 0 {
+				t.Errorf("Op 1 CutSim reported %d excessive_plunge_rate warnings", n)
+			}
+			for _, w := range simRes.Warnings {
+				if w.Code == "excessive_plunge_rate" {
+					t.Errorf("Op 1 CutSim reported excessive_plunge_rate: %+v", w)
+					break
+				}
+			}
 
 			// 4. XY Skew Rotation (+0.35 deg) on real G-code.
 			rotOut, rotRep, err := gcode.RotateGCodeXY(op1Bytes, 0, 0, 0.35)
@@ -231,6 +243,16 @@ func TestRealSolidCraftCamCraftPartsE2E(t *testing.T) {
 			}
 			if optRes.OptimizedPeakPowerW > 180.0 {
 				t.Errorf("OptiPath OptimizedPeakPowerW = %.1f W, want <= 180.0 W (original %.1f W)", optRes.OptimizedPeakPowerW, optRes.OriginalPeakPowerW)
+			}
+			t.Logf("%s after-OptiPath warning counts: %v", tc.dir, optRes.AfterSim.WarningCounts)
+			if n := optRes.AfterSim.WarningCounts["excessive_plunge_rate"]; n != 0 {
+				t.Errorf("OptiPath AfterSim reported %d excessive_plunge_rate warnings", n)
+			}
+			for _, w := range optRes.AfterSim.Warnings {
+				if w.Code == "excessive_plunge_rate" {
+					t.Errorf("OptiPath AfterSim reported excessive_plunge_rate: %+v", w)
+					break
+				}
 			}
 
 			// 6. Multi-Op In-Process Stock Breakthrough (Op 1 -> Flip X -> Op 2).
