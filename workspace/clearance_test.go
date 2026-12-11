@@ -116,18 +116,18 @@ func TestMoveClearanceTransformsAndUnits(t *testing.T) {
 func TestMoveClearanceOutputLimitAndInvalidEnvelope(t *testing.T) {
 	s := Default()
 	start := Vec3{0, 0, 100}
-	// 12,000 moves must fit within the 100,000-move cap without truncation.
-	p12k, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 12000)), ClearanceOptions{InitialPosition: &start})
-	if e != nil || !p12k.MoveClearance.CoverageComplete || len(p12k.MoveClearance.CheckedMoves) != 12000 || p12k.MoveClearance.UnrecordedBlocks != 0 {
-		t.Fatalf("expected 12,000 moves without truncation, err=%v complete=%v checked=%d unrecorded=%d", e, p12k.MoveClearance.CoverageComplete, len(p12k.MoveClearance.CheckedMoves), p12k.MoveClearance.UnrecordedBlocks)
+	// 105,000 moves must fit within the 500,000-move cap without truncation (real 3D finishing jobs exceed 100k).
+	p105k, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 105000)), ClearanceOptions{InitialPosition: &start})
+	if e != nil || !p105k.MoveClearance.CoverageComplete || len(p105k.MoveClearance.CheckedMoves) != 105000 || p105k.MoveClearance.UnrecordedBlocks != 0 {
+		t.Fatalf("expected 105,000 moves without truncation, err=%v complete=%v checked=%d unrecorded=%d", e, p105k.MoveClearance.CoverageComplete, len(p105k.MoveClearance.CheckedMoves), p105k.MoveClearance.UnrecordedBlocks)
 	}
-	// 100,002 moves trips the 100,000-move cap.
-	p, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 100002)), ClearanceOptions{InitialPosition: &start})
-	if e != nil || p.MoveClearance.CoverageComplete || len(p.MoveClearance.CheckedMoves) != 100000 || p.MoveClearance.UnrecordedBlocks != 2 {
+	// 500,002 moves trips the 500,000-move cap.
+	p, e := InspectProgramWithClearance(s, []byte("G21 G90 G54\n"+strings.Repeat("G0 X1\n", 500002)), ClearanceOptions{InitialPosition: &start})
+	if e != nil || p.MoveClearance.CoverageComplete || len(p.MoveClearance.CheckedMoves) != 500000 || p.MoveClearance.UnrecordedBlocks != 2 {
 		t.Fatal(e, len(p.MoveClearance.CheckedMoves), p.MoveClearance.UnrecordedBlocks)
 	}
-	if !strings.Contains(strings.Join(p.MoveClearance.Warnings, " "), "100,000-move") {
-		t.Fatalf("expected 100,000-move limit warning, got %+v", p.MoveClearance.Warnings)
+	if !strings.Contains(strings.Join(p.MoveClearance.Warnings, " "), "500,000-move") {
+		t.Fatalf("expected 500,000-move limit warning, got %+v", p.MoveClearance.Warnings)
 	}
 	if _, e = InspectProgramWithClearance(s, []byte("G21"), ClearanceOptions{Tool: &ToolEnvelope{Diameter: -1}}); e == nil {
 		t.Fatal("negative dimensions accepted")

@@ -548,3 +548,125 @@ func TestMachiningHoldResumeAndSimulationReview(t *testing.T) {
 		t.Fatalf("WorkspaceForSimulation WorkOrigin=%+v (rev %d), want %+v (rev %d)", simSetup.WorkOrigin, simSetup.Revision, wantPos, s.Revision)
 	}
 }
+
+func TestReviewJobLargeMoveCountAndSpindleAndPostM6ZHeadroom(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	surfZ := -30.0
+	c, sim := openMachiningController(t, simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(-5.0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			SurfaceZ:   &surfZ,
+		},
+	})
+	setupProfile(t, c)
+	verifyClosedCoverForReview(t, c)
+
+	sim.SetPosition([3]float64{-100, -80, -20})
+	probeRev, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "z_surface",
+		WCS:              "G54",
+		SetOrigin:        true,
+		BallDiameterMM:   2.0,
+		ClearanceMM:      5.0,
+		SearchDistanceMM: 25.0,
+	})
+	if err != nil {
+		t.Fatalf("ReviewGeneralProbe: %v", err)
+	}
+	probeRec, err := c.RunGeneralProbe(ctx, probeRev.ID, true)
+	if err != nil || probeRec.State != "completed" {
+		t.Fatalf("RunGeneralProbe: state=%s err=%v detail=%s", probeRec.State, err, probeRec.Error)
+	}
+
+	// Switch to calibrated cutter T11 and store T2 TLO that overshoots machine Z+0.0 at Z15.
+	sim.SetFaults(simulator.Faults{
+		Version:      "2.2.0c",
+		ToolNumber:   intPtr(11),
+		ToolOffset:   floatPtr(-10.0),
+		StockFixture: &simulator.StockFixture{},
+	})
+	highTLO := 35.0
+	if _, err := c.UpsertTool(ToolDefinition{Number: 2, Name: "Long Ball", Kind: "endmill", DiameterMM: 3.175, FluteLengthMM: 12, StickoutMM: 35, HolderDiameterMM: 16, HolderLengthMM: 25, Flutes: 2, LastMeasuredTLO: &highTLO}); err != nil {
+		t.Fatalf("UpsertTool(T2): %v", err)
+	}
+
+	// 1. Program exceeding the 100k default move cap (105,000 moves) must NOT fail ReviewJob with MovesTruncated.
+	var sb strings.Builder
+	sb.WriteString("G21 G90 G54 G17\nM6 T11\nM3 S12000\nG0 Z8\nG0 X-10 Y-10\nG1 Z-1 F120\n")
+	for i := 0; i < 105000; i++ {
+		if i%2 == 0 {
+			sb.WriteString("G1 X-11 Y-10 F400\n")
+		} else {
+			sb.WriteString("G1 X-10 Y-10 F400\n")
+		}
+	}
+	sb.WriteString("G0 Z8\nM5\nM30\n")
+	opBig, err := c.Prepare(ctx, "large-105k.nc", []byte(sb.String()), "large-105k")
+	if err != nil {
+		t.Fatalf("Prepare(large-105k): %v", err)
+	}
+	until(t, c, opBig.ID, "completed")
+	revBig, err := c.ReviewJob(ctx, opBig.JobID)
+	if err != nil {
+		t.Fatalf("ReviewJob(large-105k): %v", err)
+	}
+	if revBig.Program.MovesTruncated || len(revBig.Problems) != 0 {
+		t.Fatalf("expected 105k-move program to review cleanly: truncated=%v problems=%v", revBig.Program.MovesTruncated, revBig.Problems)
+	}
+
+	// 2. Multi-tool program with S14000 on CA1 (above 13k rating) and post-M6 T2 Z overshoot must emit both warnings.
+	progWarn := "G21 G90 G54 G17\nM6 T11\nM3 S14000\nG0 Z10\nG0 X-10 Y-10\nG1 Z-1 F120\nG0 Z10\nM5\nM6 T2\nM3 S12000\nG0 Z15\nG0 X-10 Y-10\nG1 Z-1 F120\nG0 Z15\nM5\nM30\n"
+	opWarn, err := c.Prepare(ctx, "warn-rpm-z.nc", []byte(progWarn), "warn-rpm-z")
+	if err != nil {
+		t.Fatalf("Prepare(warn-rpm-z): %v", err)
+	}
+	until(t, c, opWarn.ID, "completed")
+	revWarn, err := c.ReviewJob(ctx, opWarn.JobID)
+	if err != nil {
+		t.Fatalf("ReviewJob(warn-rpm-z): %v", err)
+	}
+	hasRPMWarn, hasZWarn := false, false
+	for _, d := range revWarn.Diagnostics {
+		if d.Code == "spindle_rpm_above_air_rating" && d.Severity == SeverityWarning {
+			hasRPMWarn = true
+		}
+		if d.Code == "multi_tool_estimated_z_limit_exceeded" && d.Severity == SeverityWarning {
+			hasZWarn = true
+		}
+	}
+	if !hasRPMWarn {
+		t.Fatalf("expected spindle_rpm_above_air_rating warning, got diagnostics=%+v", revWarn.Diagnostics)
+	}
+	if !hasZWarn {
+		t.Fatalf("expected multi_tool_estimated_z_limit_exceeded warning, got diagnostics=%+v", revWarn.Diagnostics)
+	}
+
+	// 3. When machine config declares spindle.max_rpm 13000, S14000 must become a hard spindle_rpm_limit error.
+	sim.SetFaults(simulator.Faults{
+		Version:      "2.2.0c",
+		ToolNumber:   intPtr(11),
+		ToolOffset:   floatPtr(-10.0),
+		StockFixture: &simulator.StockFixture{},
+		ConfigText:   "soft_endstop.x_min -302\nsoft_endstop.y_min -212\nsoft_endstop.z_min -121\nspindle.max_rpm 13000\n",
+	})
+	setupProfile(t, c)
+	revMaxRPM, err := c.ReviewJob(ctx, opWarn.JobID)
+	if err != nil {
+		t.Fatalf("ReviewJob(with spindle.max_rpm): %v", err)
+	}
+	hasRPMBlock := false
+	for _, d := range revMaxRPM.Diagnostics {
+		if d.Code == "spindle_rpm_limit" && d.Severity == SeverityBlocker {
+			hasRPMBlock = true
+		}
+	}
+	if !hasRPMBlock {
+		t.Fatalf("expected spindle_rpm_limit error when spindle.max_rpm=13000, got diagnostics=%+v", revMaxRPM.Diagnostics)
+	}
+}

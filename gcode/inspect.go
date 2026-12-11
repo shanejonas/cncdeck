@@ -26,6 +26,7 @@ type Limit struct {
 }
 type Setup struct {
 	IncludeMoves     bool                 `json:"include_moves,omitempty"`
+	MaxMoves         int                  `json:"max_moves,omitempty"`
 	AllowMultiTool   bool                 `json:"allow_multi_tool,omitempty"`
 	Units            string               `json:"units"`
 	DistanceMode     string               `json:"distance_mode"`
@@ -733,7 +734,11 @@ func (p *inspector) block(line int, ws []word) {
 		seg.EndLine = line
 	}
 	if p.setup.IncludeMoves {
-		if len(p.report.Moves) < maxRecordedMoves {
+		limit := maxRecordedMoves
+		if p.setup.MaxMoves > 0 {
+			limit = p.setup.MaxMoves
+		}
+		if len(p.report.Moves) < limit {
 			mv := Move{
 				Line:               line,
 				Motion:             p.motion,

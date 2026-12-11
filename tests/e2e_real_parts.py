@@ -277,8 +277,13 @@ def main() -> int:
                 st, wpf, _ = http_req(base, "POST", "/workspace/preflight", {"revision": ws_rev, "program": op1_text})
                 check(st == 200 and isinstance(wpf, dict), f"{pid} workspace preflight HTTP {st}")
                 if isinstance(wpf, dict):
-                    clr = wpf.get("clearance") or wpf
-                    check(len(clr.get("collisions") or []) == 0, f"{pid} preflight collisions: {clr.get('collisions')}")
+                    mc = wpf.get("move_clearance") or {}
+                    check(len(mc.get("collisions") or []) == 0, f"{pid} preflight collisions: {mc.get('collisions')}")
+                    if pid == "wave_showpiece":
+                        check(
+                            mc.get("unrecorded_motion_blocks") == 0,
+                            f"{pid} preflight unrecorded_motion_blocks={mc.get('unrecorded_motion_blocks')}, want 0 (full >100k-move check)",
+                        )
 
                 # 5C. Binary STL import + automatic mesh parsing.
                 st, mod, _ = http_req(
@@ -467,6 +472,100 @@ def main() -> int:
                 check(a_cnt == 0, f"negative plunge test expected after excessive_plunge_rate == 0, got {a_cnt}")
                 check(opt_p.get("slowed_lines", 0) >= 1, f"negative plunge test expected slowed_lines >= 1, got {opt_p.get('slowed_lines')}")
                 print(f"  PASS negative_plunge_clamp ({dt_p:.2f}s) · plunge warnings {b_cnt}->{a_cnt} · slowed {opt_p.get('slowed_lines')} line(s)")
+
+            # 7. Live multi-tool job execution: redundant consecutive M6 collapse + mid-job tool_change_wait resume -> completed.
+            t_mt = time.time()
+            multitool_nc = "\n".join([
+                "G21 G90 G54 G17",
+                "M6 T11",
+                "M3 S12000",
+                "G0 Z10",
+                "G0 X-10 Y-10",
+                "G1 Z-1 F120",
+                "G1 X-20 Y-10 F400",
+                "G0 Z10",
+                "M5",
+                "M6 T11",
+                "M3 S12000",
+                "G0 X-20 Y-20",
+                "G1 Z-1 F120",
+                "G0 Z10",
+                "M5",
+                "M6 T1",
+                "M3 S12000",
+                "G0 Z10",
+                "G1 Z-1 F120",
+                "G0 Z10",
+                "M5",
+                "M30",
+            ]) + "\n"
+            st_mt, mt_prep, _ = http_req(
+                base,
+                "POST",
+                "/jobs?name=multitool_e2e.nc",
+                body=multitool_nc.encode("utf-8"),
+                headers={"Content-Type": "text/plain", "Idempotency-Key": "real-parts-multitool-prep"},
+            )
+            check(st_mt == 202 and isinstance(mt_prep, dict), f"multitool POST /jobs HTTP {st_mt}: {mt_prep}")
+            if isinstance(mt_prep, dict):
+                mt_done = wait_operation(base, mt_prep)
+                mt_state = mt_done.get("state") or mt_done.get("status")
+                mt_job_id = mt_done.get("job_id") or (mt_prep.get("operation") or {}).get("job_id")
+                check(mt_state == "completed" and bool(mt_job_id), f"multitool prep op_state={mt_state} job_id={mt_job_id}")
+                if mt_job_id:
+                    st_j, job_rec, _ = http_req(base, "GET", f"/jobs/{mt_job_id}")
+                    check(st_j == 200 and isinstance(job_rec, dict), f"GET /jobs/{mt_job_id} HTTP {st_j}")
+                    if isinstance(job_rec, dict):
+                        check(
+                            sorted(job_rec.get("required_tools") or []) == [1, 11],
+                            f"multitool required_tools={job_rec.get('required_tools')}, want [1, 11]",
+                        )
+                        remote_path = job_rec.get("file") or ""
+                        if remote_path:
+                            st_f, remote_bytes, _ = http_req(
+                                base, "GET", f"/files/content?path={urllib.parse.quote(remote_path)}"
+                            )
+                            remote_txt = remote_bytes.decode("utf-8", errors="replace") if isinstance(remote_bytes, bytes) else str(remote_bytes)
+                            active_m6_t11 = [
+                                ln.strip() for ln in remote_txt.splitlines()
+                                if "M6 T11" in ln and not ln.strip().startswith("(")
+                            ]
+                            active_m6_t1 = [
+                                ln.strip() for ln in remote_txt.splitlines()
+                                if "M6 T1" in ln and "M6 T11" not in ln and not ln.strip().startswith("(")
+                            ]
+                            check(
+                                st_f == 200 and len(active_m6_t11) == 0 and len(active_m6_t1) == 1,
+                                f"multitool M6 preparation unexpected: HTTP {st_f} m6_t11={active_m6_t11} m6_t1={active_m6_t1}",
+                            )
+                    st_s, start_resp, _ = http_req(
+                        base,
+                        "POST",
+                        f"/jobs/{mt_job_id}/start",
+                        headers={"Idempotency-Key": "real-parts-multitool-start"},
+                    )
+                    check(st_s == 202 and isinstance(start_resp, dict), f"multitool start HTTP {st_s}: {start_resp}")
+                    tool_pauses = 0
+                    final_job_state = ""
+                    deadline_mt = time.time() + 25.0
+                    while time.time() < deadline_mt:
+                        st_poll, poll_rec, _ = http_req(base, "GET", f"/jobs/{mt_job_id}")
+                        if st_poll == 200 and isinstance(poll_rec, dict):
+                            final_job_state = poll_rec.get("state") or ""
+                            if final_job_state == "tool_change_wait":
+                                tool_pauses += 1
+                                st_res, res_body, _ = http_req(base, "POST", f"/jobs/{mt_job_id}/resume", {})
+                                check(st_res == 200, f"multitool resume #{tool_pauses} HTTP {st_res}: {res_body}")
+                            elif final_job_state in ("completed", "failed", "aborted", "unknown"):
+                                break
+                        time.sleep(0.1)
+                    if isinstance(start_resp, dict):
+                        start_done = wait_operation(base, start_resp, timeout=10.0)
+                        start_state = start_done.get("state") or start_done.get("status")
+                        check(start_state == "completed", f"multitool start op_state={start_state}, want completed")
+                    check(tool_pauses >= 1, f"multitool expected >=1 tool_change_wait pause, got {tool_pauses}")
+                    check(final_job_state == "completed", f"multitool final_job_state={final_job_state}, want completed")
+                    print(f"  PASS multitool_live_run ({time.time() - t_mt:.2f}s) · M6 pauses resumed={tool_pauses} · state={final_job_state}")
 
         finally:
             proc.terminate()

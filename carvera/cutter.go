@@ -164,7 +164,12 @@ func (c *Controller) changeCutter(ctx context.Context, before ToolInspection, to
 }
 
 func (c *Controller) toolChangeRefresh(ctx context.Context, generation, epoch uint64) (Status, error) {
-	waitLimit := max(15*time.Second, c.cfg.Timeout)
+	waitLimit := c.cfg.Timeout
+	if waitLimit >= 2*time.Second {
+		waitLimit = max(45*time.Second, waitLimit)
+	} else {
+		waitLimit = max(15*time.Second, waitLimit)
+	}
 	pollCtx, cancel := context.WithTimeout(ctx, waitLimit)
 	defer cancel()
 	retryEvery := min(1500*time.Millisecond, waitLimit/3)

@@ -611,6 +611,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	report, err := gcode.Inspect(program, gcode.Setup{
 		CoordinateSystem: "G54",
 		IncludeMoves:     true,
+		MaxMoves:         500000,
 		AllowMultiTool:   true,
 		TLO:              &zero,
 		G92:              []float64{0, 0, 0},

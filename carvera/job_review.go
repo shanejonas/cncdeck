@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -231,7 +232,7 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	opts := gcode.Setup{
 		Units: "mm", DistanceMode: "G90", Plane: plane, CoordinateSystem: activeWCS, WorkOffsets: t.Offsets, G92: t.Offsets["G92"],
 		TLO: t.CoordinateTLO, Rotations: inspectRotations, MachinePosition: inspectMachinePos,
-		Limits: map[string]gcode.Limit{}, IncludeMoves: true, AllowMultiTool: p.MultiTool,
+		Limits: map[string]gcode.Limit{}, IncludeMoves: true, MaxMoves: 500000, AllowMultiTool: p.MultiTool,
 	}
 	for _, axis := range []string{"X", "Y", "Z"} {
 		l := profile.Axes[axis]
@@ -327,11 +328,22 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			if hasZ {
 				estMin := p.Origin[2] + *def.LastMeasuredTLO + zMin
 				estMax := p.Origin[2] + *def.LastMeasuredTLO + zMax
-				p.Diagnostics = append(p.Diagnostics, NewInfo(
-					"multi_tool_estimated_z_bounds",
-					fmt.Sprintf("T%d estimated post-M6 machine Z bounds from stored TLO (%.3f mm): %.3f to %.3f mm", toolNum, *def.LastMeasuredTLO, estMin, estMax),
-					"Actual post-M6 Z limits are set by M490.2 tool-setter calibration at tool change.",
-				))
+				zLim := opts.Limits["Z"]
+				exceedsUpper := zLim.Maximum != nil && estMax > *zLim.Maximum+0.001
+				exceedsLower := zLim.Minimum != nil && estMin < *zLim.Minimum-0.001
+				if exceedsUpper || exceedsLower {
+					p.Diagnostics = append(p.Diagnostics, NewWarning(
+						"multi_tool_estimated_z_limit_exceeded",
+						fmt.Sprintf("T%d estimated post-M6 machine Z bounds from stored TLO (%.3f mm): %.3f to %.3f mm exceeds configured Z limits (%.3f to %.3f mm)", toolNum, *def.LastMeasuredTLO, estMin, estMax, *zLim.Minimum, *zLim.Maximum),
+						"Lower clearance Z height or shorten tool stickout before resuming after this M6 tool change.",
+					))
+				} else {
+					p.Diagnostics = append(p.Diagnostics, NewInfo(
+						"multi_tool_estimated_z_bounds",
+						fmt.Sprintf("T%d estimated post-M6 machine Z bounds from stored TLO (%.3f mm): %.3f to %.3f mm", toolNum, *def.LastMeasuredTLO, estMin, estMax),
+						"Actual post-M6 Z limits are set by M490.2 tool-setter calibration at tool change.",
+					))
+				}
 			} else {
 				p.Diagnostics = append(p.Diagnostics, NewInfo(
 					"multi_tool_estimated_z_bounds",
@@ -346,8 +358,24 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			"Verify tool stickout and clearance before resuming after each M6 tool-change pause.",
 		))
 	}
-	if rpm := p.Program.SpindleRPM; rpm != nil && rpm.Max > 24000 {
-		p.Problems = append(p.Problems, "program spindle speed exceeds 24,000 RPM")
+	if rpm := p.Program.SpindleRPM; rpm != nil {
+		maxRPM := 24000.0
+		if raw := strings.TrimSpace(profile.Settings["spindle.max_rpm"]); raw != "" {
+			if parsed, parseErr := strconv.ParseFloat(raw, 64); parseErr == nil && finite(parsed) && parsed > 0 {
+				maxRPM = parsed
+			}
+		}
+		if rpm.Max > maxRPM {
+			msg := fmt.Sprintf("program spindle speed (%.0f RPM) exceeds %.0f RPM", rpm.Max, maxRPM)
+			p.Problems = append(p.Problems, msg)
+			p.Diagnostics = append(p.Diagnostics, NewBlocker("spindle_rpm_limit", msg, "Lower the spindle RPM in CAM to stay within the machine limit."))
+		} else if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(profile.Model)), "CA1") && rpm.Max > defaultCarveraAirSpindleRPM {
+			p.Diagnostics = append(p.Diagnostics, NewWarning(
+				"spindle_rpm_above_air_rating",
+				fmt.Sprintf("Program commands %.0f RPM, above Carvera Air's %.0f RPM spindle rating; firmware clamps higher speeds and increases chip load.", rpm.Max, defaultCarveraAirSpindleRPM),
+				"Use 13,000 RPM or lower for Carvera Air jobs.",
+			))
+		}
 	}
 	spindleOn := false
 	for _, action := range p.Program.Actions {

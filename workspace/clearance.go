@@ -162,7 +162,7 @@ func inspectMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveCl
 	}
 	if out.UnrecordedBlocks > 0 {
 		out.CoverageComplete = false
-		out.Warnings = append(out.Warnings, fmt.Sprintf("%d motion blocks have no interpreted path (unknown state, unsupported commands or 100,000-move output limit); see program issues.", out.UnrecordedBlocks))
+		out.Warnings = append(out.Warnings, fmt.Sprintf("%d motion blocks have no interpreted path (unknown state, unsupported commands or 500,000-move output limit); see program issues.", out.UnrecordedBlocks))
 	}
 	obstacles := Obstacles(s)
 	var stock Box

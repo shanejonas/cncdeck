@@ -277,6 +277,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 	startedAt := time.Now()
 	seenRunning := false
 	vacuumStarted := false
+	var postToolWaitUntil time.Time
 	c.BeginFlightRecording(job.ID, job.Name)
 	defer func() {
 		_, _ = c.FinishFlightRecording(job.ID)
@@ -300,7 +301,8 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 		if terminal(current.State) {
 			return c.transition(op.ID, current.State, current.Error, nil)
 		}
-		status, err := c.Refresh(c.ctx)
+		inToolProbeWindow := current.State == "tool_change_wait" || (!postToolWaitUntil.IsZero() && time.Now().Before(postToolWaitUntil))
+		status, err := c.jobStatusRefresh(c.ctx, generation, seenRunning, inToolProbeWindow)
 		if err != nil {
 			return err
 		}
@@ -320,6 +322,9 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 			seenRunning = true
 			if current.State != "running" && current.State != "cancel_requested" {
 				wasToolWait := current.State == "tool_change_wait"
+				if wasToolWait {
+					postToolWaitUntil = time.Now().Add(60 * time.Second)
+				}
 				_ = c.transition(job.ID, "running", "Run observed", nil)
 				if !vacuumStarted {
 					vacuumStarted = true
@@ -330,6 +335,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 			}
 		case "Tool":
 			seenRunning = true
+			postToolWaitUntil = time.Now().Add(60 * time.Second)
 			if current.State != "tool_change_wait" {
 				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
 				if vacuumStarted {
@@ -368,6 +374,41 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 		}
 	}
 }
+
+// jobStatusRefresh polls live status during an active job with extended retry
+// patience: up to 45 s while Carvera Air blocks '?' replies during a mid-job
+// M6/M490.2 tool-length probe, and up to 15 s for transient Wi-Fi pauses
+// during normal cutting (when cfg.Timeout >= 2 s so short unit tests fail fast).
+func (c *Controller) jobStatusRefresh(ctx context.Context, generation uint64, seenRunning, inToolProbeWindow bool) (Status, error) {
+	waitLimit := c.cfg.Timeout
+	if seenRunning && c.cfg.Timeout >= 2*time.Second {
+		if inToolProbeWindow {
+			waitLimit = max(45*time.Second, waitLimit)
+		} else {
+			waitLimit = max(15*time.Second, waitLimit)
+		}
+	}
+	pollCtx, cancel := context.WithTimeout(ctx, waitLimit)
+	defer cancel()
+	retryEvery := time.Duration(0)
+	if waitLimit >= 2*time.Second {
+		retryEvery = min(1500*time.Millisecond, waitLimit/2)
+	}
+	err := c.session.transaction(pollCtx, func(t *transaction) error {
+		if t.generation != generation {
+			return ErrDisconnected
+		}
+		return c.queryStatusWithRetry(t, retryEvery)
+	})
+	status := c.Status()
+	if err == nil && status.Report != nil && !status.Stale {
+		if sample, ok := SampleFromStatus(status, nil); ok {
+			c.RecordTelemetrySample(sample)
+		}
+	}
+	return status, err
+}
+
 func (c *Controller) confirmJobEnd(g uint64) (bool, error) {
 	ctx, cancel := c.timeout(c.ctx)
 	defer cancel()

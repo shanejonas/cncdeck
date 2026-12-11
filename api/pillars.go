@@ -305,6 +305,7 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		report, err := gcode.Inspect([]byte(q.Program), gcode.Setup{
 			CoordinateSystem: "G54",
 			IncludeMoves:     true,
+			MaxMoves:         500000,
 			AllowMultiTool:   true,
 			TLO:              &zero,
 			G92:              []float64{0, 0, 0},

@@ -42,7 +42,7 @@ func InspectProgramWithClearance(s Setup, program []byte, options ClearanceOptio
 		return p, errors.New("enter a program first")
 	}
 	zero := 0.0
-	inspection := gcode.Setup{IncludeMoves: true, AllowMultiTool: true, TLO: &zero, G92: []float64{0, 0, 0}, WorkOffsets: map[string][]float64{"G54": {0, 0, 0}}}
+	inspection := gcode.Setup{IncludeMoves: true, MaxMoves: 500000, AllowMultiTool: true, TLO: &zero, G92: []float64{0, 0, 0}, WorkOffsets: map[string][]float64{"G54": {0, 0, 0}}}
 	if options.InitialPosition != nil {
 		inspection.MachinePosition = options.InitialPosition[:]
 	}

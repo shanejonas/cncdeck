@@ -121,6 +121,25 @@ func (c *Controller) Upload(ctx context.Context, name string, data []byte) (File
 	defer c.release()
 	return c.upload(ctx, name, data)
 }
+// transferTimeout returns the wall-clock deadline for a single upload or
+// download transfer of sizeBytes: 2 minutes base plus 1 second per 8 KB
+// (handling 4+ MB programs over Carvera Air Wi-Fi XMODEM without timing out,
+// capped at 30 minutes). Per-packet stall timeouts remain 2 s x 3 retries.
+func transferTimeout(sizeBytes int) time.Duration {
+	const (
+		minTimeout = 2 * time.Minute
+		maxTimeout = 30 * time.Minute
+	)
+	if sizeBytes <= 0 {
+		return minTimeout
+	}
+	scaled := minTimeout + time.Duration(sizeBytes/8192)*time.Second
+	if scaled > maxTimeout {
+		return maxTimeout
+	}
+	return scaled
+}
+
 func (c *Controller) upload(ctx context.Context, name string, data []byte) (File, error) {
 	if len(data) == 0 || len(data) > MaxFileBytes {
 		return File{}, fmt.Errorf("file must contain 1–%d bytes", MaxFileBytes)
@@ -144,9 +163,8 @@ func (c *Controller) upload(ctx context.Context, name string, data []byte) (File
 	}
 	sum := sha256.Sum256(data)
 	file := File{Path: remote, SHA256: fmt.Sprintf("%x", sum), Bytes: len(data)}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	err := c.session.transaction(ctx, func(t *transaction) error {
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, transferTimeout(len(data)))
+	err := c.session.transaction(uploadCtx, func(t *transaction) error {
 		if err := c.fresh(t); err != nil {
 			return err
 		}
@@ -174,9 +192,11 @@ func (c *Controller) upload(ctx context.Context, name string, data []byte) (File
 		}
 		return c.uploadWire(t, remote, data)
 	})
+	cancelUpload()
 	if err != nil {
 		return file, err
 	}
+	// Readback gets its own transfer budget rather than sharing uploadCtx.
 	readback, err := c.download(ctx, remote)
 	if err != nil {
 		return file, err
@@ -361,15 +381,18 @@ func (c *Controller) downloadAs(ctx context.Context, name string, op intent) (da
 			return nil, err
 		}
 	}
+	expectedBytes := 0
 	if op == downloadFile {
 		if err = c.validatePath(name, false); err != nil {
 			return nil, err
 		}
-		if _, err = c.store.file(name); err != nil {
-			return nil, fmt.Errorf("file not owned: %w", err)
+		owned, fileErr := c.store.file(name)
+		if fileErr != nil {
+			return nil, fmt.Errorf("file not owned: %w", fileErr)
 		}
+		expectedBytes = owned.Bytes
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, transferTimeout(expectedBytes))
 	defer cancel()
 	err = c.session.transaction(ctx, func(t *transaction) (err error) {
 		if err = c.fresh(t); err != nil {
