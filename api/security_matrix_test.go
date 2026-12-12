@@ -808,6 +808,8 @@ func TestAPIRouteEdgeAndErrorBranches(t *testing.T) {
 		{http.MethodPost, "/metrology/surface-maps/run", "{bad", http.StatusBadRequest},
 		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/warp", map[string]any{"program": "G1 X1 F100\n"}, http.StatusNotFound},
 		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/warp", "{bad", http.StatusBadRequest},
+		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/apply-max-z", map[string]any{"wcs": "G54"}, http.StatusNotFound},
+		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/apply-max-z", "{bad", http.StatusBadRequest},
 		{http.MethodPost, "/workspace/workholding/mesh-clearance", map[string]any{
 			"program": "G1 X1 F100\n",
 			"tool":    workspace.ToolEnvelope{Diameter: -1, Stickout: 20, HolderDiameter: 16, HolderLength: 25},

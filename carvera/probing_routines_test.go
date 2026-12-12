@@ -303,8 +303,8 @@ func TestGeneralProbeBossCenter(t *testing.T) {
 	if res.WidthMM == nil || math.Abs(*res.WidthMM-30.0) > 0.02 || res.LengthMM == nil || math.Abs(*res.LengthMM-20.0) > 0.02 {
 		t.Fatalf("Width=%v Length=%v, want 30x20", res.WidthMM, res.LengthMM)
 	}
-	if res.WCS != "G58" || res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[0]-(-100.0)) > 0.02 || math.Abs(res.AppliedOrigin[1]-(-80.0)) > 0.02 {
-		t.Fatalf("AppliedOrigin = %v (WCS=%s)", res.AppliedOrigin, res.WCS)
+	if res.WCS != "G58" || res.AppliedOrigin == nil || math.Abs(res.AppliedOrigin[0]-(-100.0)) > 0.02 || math.Abs(res.AppliedOrigin[1]-(-80.0)) > 0.02 || math.Abs(res.AppliedOrigin[2]-(-30.0)) > 0.02 {
+		t.Fatalf("AppliedOrigin = %v (WCS=%s), want [-100 -80 -30]", res.AppliedOrigin, res.WCS)
 	}
 }
 
@@ -492,5 +492,95 @@ func TestGeneralProbeValidationLimitsAndAuthorization(t *testing.T) {
 	cMove.sim.SetPosition([3]float64{-55, -50, -15})
 	if _, err := cMove.RunGeneralProbe(ctx, rev.ID, true); err == nil {
 		t.Fatal("expected RunGeneralProbe to reject moved position")
+	}
+}
+
+func TestBossCenterResolvedPlateAndWorkspaceOrigin(t *testing.T) {
+	if axes := generalProbeAxes(GeneralProbeSpec{Routine: "boss_center"}); axes != [3]bool{true, true, true} {
+		t.Fatalf("boss_center axes = %v, want [true true true]", axes)
+	}
+	if axes := generalProbeAxes(GeneralProbeSpec{Routine: "surface_map_max_z"}); axes != [3]bool{false, false, true} {
+		t.Fatalf("surface_map_max_z axes = %v, want [false false true]", axes)
+	}
+
+	ctx := context.Background()
+	c := setupMachine(t, "framed", simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(48.0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			Box: &simulator.ProbeBox{
+				Min: [2]float64{-168.0, -133.0},
+				Max: [2]float64{-104.0, -56.5},
+				Top: -33.0,
+			},
+		},
+	})
+	setupProfile(t, c)
+	pt, ok := c.ResolvedPlateTransform()
+	if !ok {
+		t.Fatal("ResolvedPlateTransform returned ok=false with valid profile and mounted vise")
+	}
+	if pt.Pose.Yaw != 0 {
+		t.Fatalf("ResolvedPlateTransform yaw = %.3f, want 0", pt.Pose.Yaw)
+	}
+
+	// Probe boss_center and verify ProbedOrigins and WorkspaceForSimulation resolve to top-center in plate frame.
+	c.sim.SetPosition([3]float64{-136.0, -95.0, -25.0})
+	rev, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "boss_center",
+		WCS:              "G54",
+		SetOrigin:        true,
+		ExpectedWidthMM:  64.0,
+		ExpectedLengthMM: 76.5,
+		BallDiameterMM:   2.0,
+		ProbeDepthMM:     4.0,
+		ClearanceMM:      5.0,
+		SearchDistanceMM: 15.0,
+	})
+	if err != nil {
+		t.Fatalf("ReviewGeneralProbe boss_center: %v", err)
+	}
+	if _, err := c.RunGeneralProbe(ctx, rev.ID, true); err != nil {
+		t.Fatalf("RunGeneralProbe boss_center: %v", err)
+	}
+
+	origins, err := c.ProbedOrigins()
+	if err != nil {
+		t.Fatalf("ProbedOrigins: %v", err)
+	}
+	po, ok := origins["G54"]
+	if !ok || !po.CurrentSession {
+		t.Fatalf("expected current-session G54 probed origin, got %+v", origins)
+	}
+	if po.ProbedAxes != [3]bool{true, true, true} {
+		t.Fatalf("G54 ProbedAxes = %v, want [true true true]", po.ProbedAxes)
+	}
+	wantOriginZ := -33.0 - 48.0
+	if math.Abs(po.Origin[2]-wantOriginZ) > 0.05 {
+		t.Fatalf("G54 Origin Z = %.4f, want %.4f", po.Origin[2], wantOriginZ)
+	}
+
+	simSetup, err := c.WorkspaceForSimulation()
+	if err != nil {
+		t.Fatalf("WorkspaceForSimulation: %v", err)
+	}
+	wantPlate := pt.Pose.Inverse([3]float64{-136.0, -94.75, -33.0})
+	for i := 0; i < 3; i++ {
+		if math.Abs(simSetup.WorkOrigin.Position[i]-wantPlate[i]) > 0.25 {
+			t.Fatalf("WorkspaceForSimulation WorkOrigin[%d] = %.3f, want %.3f", i, simSetup.WorkOrigin.Position[i], wantPlate[i])
+		}
+	}
+
+	// Simulate a daemon restart while the live machine stays powered on with the same G54.
+	c.machiningSession = newID()
+	originsAfterRestart, err := c.ProbedOrigins()
+	if err != nil {
+		t.Fatalf("ProbedOrigins after restart: %v", err)
+	}
+	if !originsAfterRestart["G54"].CurrentSession {
+		t.Fatalf("expected G54 CurrentSession=true after restart while live machine holds matching offset, got %+v", originsAfterRestart["G54"])
 	}
 }

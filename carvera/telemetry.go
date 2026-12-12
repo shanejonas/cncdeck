@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,8 @@ const (
 	flightRecordingMaxSamples    = 1800
 	flightRecordingRawSoftCap    = 36000
 	flightRecordingRawCompactLen = 18000
+	spindleSpinupGrace           = 6 * time.Second
+	spindleDeadStopGrace         = 2 * time.Second
 )
 
 // ErrFlightRecordingNotFound is returned when no saved flight recording exists for a job ID.
@@ -40,7 +43,12 @@ type TelemetrySample struct {
 	TargetRPM          float64    `json:"target_rpm"`
 	SpindleOverridePct float64    `json:"spindle_override_pct"`
 	SpindleTempC       *float64   `json:"spindle_temp_c,omitempty"`
+	SpindlePWM         *float64   `json:"spindle_pwm,omitempty"`
+	BaselinePWM        *float64   `json:"baseline_pwm,omitempty"`
+	DeltaPWM           *float64   `json:"delta_pwm,omitempty"`
+	SpindleLoadPct     *float64   `json:"spindle_load_pct,omitempty"`
 	EXTOn              *bool      `json:"ext_on,omitempty"`
+	LineNumber         int        `json:"line_number,omitempty"`
 	ProgressPct        float64    `json:"progress_pct"`
 	ActiveTool         int        `json:"active_tool"`
 }
@@ -79,6 +87,10 @@ type FlightRecording struct {
 	PeakRPM         float64           `json:"peak_rpm"`
 	PeakTempC       float64           `json:"peak_temp_c"`
 	MinRPMUnderLoad float64           `json:"min_rpm_under_load"`
+	PeakPWM         float64           `json:"peak_pwm,omitempty"`
+	BaselinePWM     float64           `json:"baseline_pwm,omitempty"`
+	PeakDeltaPWM    float64           `json:"peak_delta_pwm,omitempty"`
+	PeakLoadPct     float64           `json:"peak_load_pct,omitempty"`
 	Alerts          []WatchdogAlert   `json:"alerts"`
 	Samples         []TelemetrySample `json:"samples"`
 }
@@ -139,6 +151,14 @@ func SampleFromStatus(s Status, extOn *bool) (TelemetrySample, bool) {
 		temp := r.Spindle[4]
 		sample.SpindleTempC = &temp
 	}
+	if rawPWM := strings.TrimSpace(r.Fields["PWM"]); rawPWM != "" {
+		if parsed, err := strconv.ParseFloat(rawPWM, 64); err == nil && finite(parsed) && parsed >= 0 {
+			sample.SpindlePWM = &parsed
+		}
+	}
+	if len(r.Progress) >= 1 && finite(r.Progress[0]) && r.Progress[0] >= 0 {
+		sample.LineNumber = int(math.Round(r.Progress[0]))
+	}
 	if len(r.Progress) >= 2 && finite(r.Progress[1]) {
 		sample.ProgressPct = r.Progress[1]
 	}
@@ -158,6 +178,10 @@ func cloneFloatPtr(v *float64) *float64 {
 
 func cloneTelemetrySample(s TelemetrySample) TelemetrySample {
 	s.SpindleTempC = cloneFloatPtr(s.SpindleTempC)
+	s.SpindlePWM = cloneFloatPtr(s.SpindlePWM)
+	s.BaselinePWM = cloneFloatPtr(s.BaselinePWM)
+	s.DeltaPWM = cloneFloatPtr(s.DeltaPWM)
+	s.SpindleLoadPct = cloneFloatPtr(s.SpindleLoadPct)
 	s.EXTOn = cloneBoolPtr(s.EXTOn)
 	return s
 }
@@ -176,6 +200,11 @@ type activeFlightRecording struct {
 	peakTempC       float64
 	minRPMUnderLoad float64
 	hasLoadSample   bool
+	peakPWM         float64
+	baselinePWM     float64
+	hasBaselinePWM  bool
+	peakDeltaPWM    float64
+	peakLoadPct     float64
 	alerts          []WatchdogAlert
 	samples         []TelemetrySample
 }
@@ -183,18 +212,24 @@ type activeFlightRecording struct {
 // TelemetryHub holds the in-memory 1,800-sample ring buffer, active job flight
 // recording, and watchdog streak state for one Controller.
 type TelemetryHub struct {
-	mu           sync.Mutex
-	ring         [telemetryRingCapacity]TelemetrySample
-	ringStart    int
-	ringCount    int
-	alerts       []WatchdogAlert
-	policyLoaded bool
-	policy       WatchdogPolicy
-	droopStreak  int
-	droopLatched bool
-	tempStreak   int
-	tempLatched  bool
-	active       *activeFlightRecording
+	mu               sync.Mutex
+	ring             [telemetryRingCapacity]TelemetrySample
+	ringStart        int
+	ringCount        int
+	alerts           []WatchdogAlert
+	policyLoaded     bool
+	policy           WatchdogPolicy
+	droopStreak      int
+	droopLatched     bool
+	tempStreak       int
+	tempLatched      bool
+	lastState        string
+	lastTargetRPM    float64
+	lastSpindleRPM   float64
+	reachedTarget    bool
+	spinupGraceUntil time.Time
+	pwmBaselineByRPM map[int]float64
+	active           *activeFlightRecording
 }
 
 var telemetryHubs sync.Map // map[*Controller]*TelemetryHub
@@ -366,6 +401,34 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	var faults []pendingFault
 
 	hub.mu.Lock()
+	// Track per-RPM-band no-load PWM baseline and derive DeltaPWM + SpindleLoadPct
+	// from remaining ESC PWM headroom: Load% = clamp((PWM - BasePWM) / (1 - BasePWM) * 100, 0, 100).
+	effectiveTarget := sample.TargetRPM
+	if sample.SpindleOverridePct > 0 {
+		effectiveTarget = sample.TargetRPM * (sample.SpindleOverridePct / 100.0)
+	}
+	if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0 && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 {
+		band := int(math.Round(effectiveTarget/500.0)) * 500
+		if hub.pwmBaselineByRPM == nil {
+			hub.pwmBaselineByRPM = map[int]float64{}
+		}
+		base, exists := hub.pwmBaselineByRPM[band]
+		nearTarget := sample.SpindleRPM >= effectiveTarget*0.92
+		if nearTarget && (!exists || *sample.SpindlePWM < base) {
+			base = *sample.SpindlePWM
+			hub.pwmBaselineByRPM[band] = base
+			exists = true
+		}
+		if exists {
+			delta := math.Max(0, *sample.SpindlePWM-base)
+			headroom := math.Max(0.05, 1.0-base)
+			loadPct := math.Max(0, math.Min(100, (delta/headroom)*100.0))
+			sample.BaselinePWM = &base
+			sample.DeltaPWM = &delta
+			sample.SpindleLoadPct = &loadPct
+		}
+	}
+
 	// Append to 1,800-sample ring buffer.
 	if hub.ringCount < telemetryRingCapacity {
 		idx := (hub.ringStart + hub.ringCount) % telemetryRingCapacity
@@ -386,7 +449,20 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 		if sample.SpindleTempC != nil && finite(*sample.SpindleTempC) && *sample.SpindleTempC > rec.peakTempC {
 			rec.peakTempC = *sample.SpindleTempC
 		}
-		if sample.State == "Run" && sample.TargetRPM > 0 {
+		if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > rec.peakPWM {
+			rec.peakPWM = *sample.SpindlePWM
+		}
+		if sample.BaselinePWM != nil && finite(*sample.BaselinePWM) && (!rec.hasBaselinePWM || *sample.BaselinePWM < rec.baselinePWM) {
+			rec.baselinePWM = *sample.BaselinePWM
+			rec.hasBaselinePWM = true
+		}
+		if sample.DeltaPWM != nil && finite(*sample.DeltaPWM) && *sample.DeltaPWM > rec.peakDeltaPWM {
+			rec.peakDeltaPWM = *sample.DeltaPWM
+		}
+		if sample.SpindleLoadPct != nil && finite(*sample.SpindleLoadPct) && *sample.SpindleLoadPct > rec.peakLoadPct {
+			rec.peakLoadPct = *sample.SpindleLoadPct
+		}
+		if sample.State == "Run" && sample.TargetRPM > 0 && hub.reachedTarget {
 			if !rec.hasLoadSample || sample.SpindleRPM < rec.minRPMUnderLoad {
 				rec.minRPMUnderLoad = sample.SpindleRPM
 				rec.hasLoadSample = true
@@ -398,6 +474,29 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 		}
 	}
 
+	// Track spindle spin-up windows (job start, M5->M3 op transitions, RPM step-up)
+	// so normal motor ramp-up does not trigger false RPM droop alerts.
+	if sample.State != "Run" || effectiveTarget < policy.MinTargetRPM {
+		hub.reachedTarget = false
+		hub.spinupGraceUntil = time.Time{}
+	} else {
+		enteredRun := hub.lastState != "Run"
+		targetRaised := effectiveTarget > hub.lastTargetRPM+100
+		restartedFromStop := hub.lastSpindleRPM < 500 && sample.SpindleRPM <= 500 && hub.reachedTarget
+		if enteredRun || targetRaised || restartedFromStop {
+			hub.reachedTarget = false
+			hub.spinupGraceUntil = sample.At.Add(spindleSpinupGrace)
+			hub.droopStreak = 0
+			hub.droopLatched = false
+		}
+		if sample.SpindleRPM >= effectiveTarget*(1.0-policy.RPMDroopPercent/100.0) {
+			hub.reachedTarget = true
+		}
+	}
+	accelerating := sample.SpindleRPM > hub.lastSpindleRPM+50
+	deadStopEnergizing := sample.SpindleRPM < 500 && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil.Add(-(spindleSpinupGrace - spindleDeadStopGrace)))
+	inSpinupGrace := !hub.reachedTarget && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil) && (deadStopEnergizing || accelerating)
+
 	// Evaluate watchdog policy.
 	if policy.Enabled {
 		severity := "warning"
@@ -405,14 +504,10 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 			severity = "critical"
 		}
 
-		// 1. Spindle RPM droop check (active only while State == "Run").
-		effectiveTarget := sample.TargetRPM
-		if sample.SpindleOverridePct > 0 {
-			effectiveTarget = sample.TargetRPM * (sample.SpindleOverridePct / 100.0)
-		}
-		if sample.State == "Run" && effectiveTarget >= policy.MinTargetRPM {
+		// 1. Spindle RPM droop check (active only while State == "Run" and outside spin-up).
+		if sample.State == "Run" && effectiveTarget >= policy.MinTargetRPM && !inSpinupGrace {
 			droopPct := ((effectiveTarget - sample.SpindleRPM) / effectiveTarget) * 100.0
-			if droopPct >= policy.RPMDroopPercent {
+			if droopPct >= policy.RPMDroopPercent && !accelerating {
 				hub.droopStreak++
 				if hub.droopStreak >= policy.ConsecutiveSamples && !hub.droopLatched {
 					hub.droopLatched = true
@@ -420,7 +515,7 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 						code:     "rpm_droop",
 						severity: severity,
 						message: fmt.Sprintf(
-							"spindle RPM dropped %.1f%% below target (actual %.0f RPM vs target %.0f RPM for %d consecutive samples)",
+							"Spindle RPM dropped %.1f%% below target (actual %.0f RPM vs target %.0f RPM for %d consecutive samples)",
 							droopPct, sample.SpindleRPM, effectiveTarget, hub.droopStreak,
 						),
 					})
@@ -443,7 +538,7 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 					code:     "spindle_overtemp",
 					severity: "critical",
 					message: fmt.Sprintf(
-						"spindle temperature %.1f C reached limit %.1f C for %d consecutive samples",
+						"Spindle temperature %.1f °C reached limit %.1f °C for %d consecutive samples",
 						*sample.SpindleTempC, policy.MaxSpindleTempC, hub.tempStreak,
 					),
 				})
@@ -458,6 +553,9 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 		hub.tempStreak = 0
 		hub.tempLatched = false
 	}
+	hub.lastState = sample.State
+	hub.lastTargetRPM = effectiveTarget
+	hub.lastSpindleRPM = sample.SpindleRPM
 	hub.mu.Unlock()
 
 	if c.Events != nil {
@@ -633,6 +731,10 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 		PeakRPM:         active.peakRPM,
 		PeakTempC:       active.peakTempC,
 		MinRPMUnderLoad: active.minRPMUnderLoad,
+		PeakPWM:         active.peakPWM,
+		BaselinePWM:     active.baselinePWM,
+		PeakDeltaPWM:    active.peakDeltaPWM,
+		PeakLoadPct:     active.peakLoadPct,
 		Alerts:          alerts,
 		Samples:         decimateSamples(active.samples, flightRecordingMaxSamples),
 	}

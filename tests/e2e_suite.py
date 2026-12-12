@@ -677,14 +677,64 @@ def scenario_simulate_cockpit(pw) -> None:
             page = browser.new_page(viewport={"width": 1440, "height": 1000})
             page_errors, bad_responses = attach_error_collectors(page)
 
-            # 1. Dedicated #simulate cockpit: zero vise-jaw setup steps
+            # Seed T1 in the Tool Library so T1 in test_pocket.nc resolves and hides fallback cutter controls
+            st_code, _ = http_request(
+                f"{base}/tool-library/1",
+                method="PUT",
+                headers={"Content-Type": "application/json"},
+                body=json.dumps({
+                    "number": 1,
+                    "name": "1/4 in 2F Flat Endmill",
+                    "kind": "endmill",
+                    "diameter_mm": 6.35,
+                    "flute_length_mm": 19.0,
+                    "stickout_mm": 28.0,
+                    "flutes": 2,
+                    "holder_diameter_mm": 16.0,
+                    "holder_length_mm": 25.0,
+                    "material": "carbide",
+                }),
+            )
+            assert st_code in (200, 201), f"seed T1 failed with HTTP {st_code}"
+
+            # 1. Dedicated #simulate cockpit: zero vise-jaw setup steps, no showcase button, no duplicate CamCraft button
             page.goto(f"{base}/#simulate")
-            expect(page.locator("#ws-cutsim-showcase")).to_be_visible(timeout=8000)
+            expect(page.locator("#ws-cutsim-run")).to_be_visible(timeout=8000)
             assert page.locator("#ws-steps").count() == 0, "vise-jaw steps (#ws-steps) must not appear on #simulate"
             assert page.locator("#ws-vise-journeys").count() == 0, "vise-setup journeys (#ws-vise-journeys) must not appear on #simulate"
+            assert page.locator("#ws-cutsim-showcase").count() == 0, "legacy showcase button must not appear on #prepare"
+            assert page.locator("#ws-camcraft-btn").count() == 0, "Export to CamCraft belongs only on #setup, not #prepare"
 
-            # 2. Load showcase G-code -> Simulate 3D Cut -> verify floating HUD & KPIs
-            page.locator("#ws-cutsim-showcase").click()
+            # 2. Load real G-code (.nc) + real CAD target (.stl) together via #ws-cutsim-file -> Simulate 3D Cut
+            nc_path = Path(_tmp) / "test_pocket.nc"
+            nc_path.write_text(
+                "(Test 6061 Pocket)\n"
+                "G21 G90 G17 G54\n"
+                "T1 M6\n"
+                "M3 S12000\n"
+                "G0 Z6.00\n"
+                "G0 X18.00 Y14.00\n"
+                "G1 Z-2.00 F140\n"
+                "G1 X102.00 Y14.00 F480\n"
+                "G1 X102.00 Y66.00 F480\n"
+                "G1 X18.00 Y66.00 F480\n"
+                "G1 X18.00 Y14.00 F480\n"
+                "G1 Z-6.50 F140\n"
+                "G1 X102.00 Y14.00 F480\n"
+                "G1 X102.00 Y66.00 F480\n"
+                "G1 X18.00 Y66.00 F480\n"
+                "G1 X18.00 Y14.00 F480\n"
+                "G0 Z6.00\n"
+                "M5\n"
+                "M30\n",
+                encoding="utf-8",
+            )
+            stl_path = ROOT / "testdata" / "e2e_parts" / "smw_workstop" / "smw_workstop.stl"
+            assert stl_path.is_file(), f"Missing real CAD fixture {stl_path}"
+            page.locator("#ws-cutsim-file").set_input_files([str(nc_path), str(stl_path)])
+            expect(page.locator("#ws-cutsim-cad-status")).to_contain_text("smw_workstop.stl", timeout=10000)
+            expect(page.locator("#ws-cutsim-fallback-tool")).to_be_hidden()
+
             page.locator("#ws-cutsim-run").click()
             expect(page.locator("#ws-cockpit-hud")).to_be_visible(timeout=12000)
             assert page.locator("#ws-cutsim-kpis .ws-cutsim-kpi").count() == 6
@@ -749,7 +799,9 @@ def scenario_simulate_cockpit(pw) -> None:
             m_bt = re.search(r"Breakthrough Cells\s*(\d+)", op2_text, re.I)
             assert m_bt and int(m_bt.group(1)) > 0, f"Expected Breakthrough Cells > 0: {op2_text}"
 
-            # 8. CamCraft Export popover
+            # 8. CamCraft Export popover on its single canonical home (#setup)
+            page.goto(f"{base}/#setup")
+            expect(page.locator("#ws-camcraft-btn")).to_be_visible(timeout=8000)
             page.locator("#ws-camcraft-btn").click()
             pop = page.locator("#ws-camcraft-popover")
             expect(pop).to_be_visible(timeout=8000)

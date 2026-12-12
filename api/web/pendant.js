@@ -1,5 +1,5 @@
 import { isProbeTool, toolName, toolProgress } from './machining.js';
-import { jobName, resolveWaitingTool } from './jobs.js';
+import { isActiveJobState, resolveWaitingTool } from './jobs.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -58,8 +58,9 @@ function pendingApprovalsBanner(approvals) {
 }
 
 function checkPill(label, value, yes = 'OK', no = 'Attention', goodValue = true) {
-  const cls = value == null ? 'neutral' : value === goodValue ? 'good' : 'warn';
-  const txt = value == null ? 'Unknown' : value ? yes : no;
+  if (value == null) return '';
+  const cls = value === goodValue ? 'good' : 'warn';
+  const txt = value ? yes : no;
   return `<span class="badge ${cls}">${esc(label)}: ${esc(txt)}</span>`;
 }
 
@@ -74,11 +75,14 @@ export function pendantView(state, { fmt, date }) {
   const isHeld = connected && ['Hold', 'Pause'].includes(r?.state);
   const jogEnabled = isIdle && (s?.capability === 'simulator' || ready?.homed !== false);
   const extOn = state.vacuum?.ext_on ?? diag?.ext_on ?? null;
-  const activeJob = (state.jobs || []).find(j => ['starting', 'running', 'paused', 'tool_change_wait'].includes(j.state));
-  const cutterWait = state.machining?.cutter?.state === 'tool_change_wait';
+  const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
+  const liveToolWait = r?.state === 'Tool';
+  const cutterTarget = state.machining?.cutter?.result?.tool;
+  const cutterDoneOnLive = r?.state === 'Idle' && cutterTarget != null && r?.tool?.[0] === cutterTarget;
+  const cutterWait = liveToolWait || (state.machining?.cutter?.state === 'tool_change_wait' && !cutterDoneOnLive);
   const toolWaitActive = activeJob?.state === 'tool_change_wait' || cutterWait;
   const waitingTool = toolWaitActive ? resolveWaitingTool(activeJob, state.machining, s) : null;
-  const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'Tool';
+  const waitingShort = waitingTool != null ? `T${waitingTool}` : 'TOOL';
   const activeToolNum = r?.tool?.[0];
   const validTool = isProbeTool(activeToolNum) || (activeToolNum >= 1 && activeToolNum <= 99);
   const feedNow = Number.isFinite(r?.feed?.[2]) ? Math.round(r.feed[2]) : null;
@@ -115,7 +119,7 @@ export function pendantView(state, { fmt, date }) {
   `;
 
   const holdButton = toolWaitActive
-    ? `<button type="button" class="pendant-hold-btn" data-action="finish-cutter">CONFIRM ${esc(waitingLabel)} INSTALLED</button>`
+    ? `<button type="button" class="pendant-hold-btn" data-action="finish-cutter">CONFIRM ${esc(waitingShort)} INSTALLED</button>`
     : activeJob?.state === 'paused'
       ? `<button type="button" class="pendant-hold-btn" data-action="resume-job" data-id="${esc(activeJob.id)}">RESUME JOB</button>`
       : activeJob?.state === 'running'
@@ -129,22 +133,8 @@ export function pendantView(state, { fmt, date }) {
     ? `<div class="result ${state.mdiResult.error ? 'failed' : ''}"><strong>${esc(state.mdiResult.command || 'MDI')}</strong> · ${esc(state.mdiResult.state || 'done')}${state.mdiResult.error ? ' — ' + esc(state.mdiResult.error) : ''}</div>`
     : '';
 
-  const activeJobBanner = activeJob
-    ? `<section class="panel pendant-job-strip" data-current-job="${esc(activeJob.state)}" aria-label="Active job">
-        <div class="pendant-job-strip-head">
-          <div>
-            <strong>${esc(jobName(activeJob))}</strong>
-            <span class="badge ${activeJob.state === 'tool_change_wait' || activeJob.state === 'paused' ? 'warn' : ''}">${esc(activeJob.state.replaceAll('_', ' '))}</span>
-          </div>
-          <a class="button secondary" href="#run">Open Run &amp; monitor →</a>
-        </div>
-        <div class="job-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
-      </section>`
-    : '';
-
   return `<div class="pendant-cockpit" id="pendant-cockpit">
     ${pendingApprovalsBanner(state.approvals)}
-    ${activeJobBanner}
 
     <section class="pendant-emergency-strip${isAlarm ? ' has-alarm' : ''}" aria-label="Emergency controls">
       <button type="button" class="danger pendant-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>
@@ -210,7 +200,7 @@ export function pendantView(state, { fmt, date }) {
         <section class="panel pendant-ext-panel" aria-label="EXT Vacuum toggle">
           <div class="panel-head">
             <h2>EXT Vacuum (SSR)</h2>
-            <span class="badge ${extOn === true ? '' : 'neutral'}">${extOn === true ? 'ON' : extOn === false ? 'OFF' : 'UNKNOWN'}</span>
+            ${extOn == null ? '' : `<span class="badge ${extOn === true ? '' : 'neutral'}">${extOn === true ? 'ON' : 'OFF'}</span>`}
           </div>
           <button type="button" class="pendant-vac-btn ${extOn === true ? 'is-on' : 'secondary'}" data-action="toggle-vacuum-ext" data-enabled="${extOn === true ? 'false' : 'true'}" ${connected ? '' : 'disabled'}>
             ${extOn === true ? '● VACUUM RUNNING — TAP TO STOP' : '○ TAP TO START EXT VACUUM'}

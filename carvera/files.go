@@ -8,7 +8,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -208,8 +210,64 @@ func (c *Controller) upload(ctx context.Context, name string, data []byte) (File
 	if err = c.store.saveFile(file); err != nil {
 		return file, err
 	}
+	c.cacheFileContent(file.SHA256, data)
 	c.Events.Publish("file_verified", file)
 	return file, nil
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) fileCacheDir() string {
+	db := strings.TrimSpace(c.cfg.Database)
+	if db == "" || db == ":memory:" || strings.HasPrefix(db, "file:") {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(db), "file-cache")
+}
+
+func (c *Controller) cacheFileContent(sum string, data []byte) {
+	dir := c.fileCacheDir()
+	if dir == "" || !isHexSHA256(sum) || len(data) == 0 || len(data) > MaxFileBytes {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	dst := filepath.Join(dir, sum)
+	tmp := dst + ".tmp." + newID()
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func (c *Controller) cachedFileContent(sum string) ([]byte, bool) {
+	dir := c.fileCacheDir()
+	if dir == "" || !isHexSHA256(sum) {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, sum))
+	if err != nil || len(data) == 0 || len(data) > MaxFileBytes {
+		return nil, false
+	}
+	got := fmt.Sprintf("%x", sha256.Sum256(data))
+	if got != sum {
+		return nil, false
+	}
+	return data, true
 }
 func (c *Controller) transferBegin() { c.transferMu.Lock(); c.transfer = true; c.transferMu.Unlock() }
 func (c *Controller) transferEnd(t *transaction, err *error) {
@@ -357,16 +415,37 @@ func (c *Controller) Download(ctx context.Context, name string) ([]byte, error) 
 	if err := c.authorize(downloadFile); err != nil {
 		return nil, err
 	}
+	if err := c.validatePath(name, false); err != nil {
+		return nil, err
+	}
+	owned, ownedErr := c.store.file(name)
+	if ownedErr == nil && owned.Verified && owned.SHA256 != "" {
+		if cached, ok := c.cachedFileContent(owned.SHA256); ok {
+			return cached, nil
+		}
+	}
 	if err := c.acquire(); err != nil {
 		return nil, err
 	}
 	defer c.release()
-	return c.download(ctx, name)
+	data, err := c.download(ctx, name)
+	if err == nil && ownedErr == nil && owned.SHA256 != "" {
+		if fmt.Sprintf("%x", sha256.Sum256(data)) == owned.SHA256 {
+			c.cacheFileContent(owned.SHA256, data)
+		}
+	}
+	return data, err
 }
 func (c *Controller) download(ctx context.Context, name string) ([]byte, error) {
-	return c.downloadAs(ctx, name, downloadFile)
+	return c.downloadAsWithProgress(ctx, name, downloadFile, nil)
+}
+func (c *Controller) downloadWithProgress(ctx context.Context, name string, onProgress func(received, total int)) ([]byte, error) {
+	return c.downloadAsWithProgress(ctx, name, downloadFile, onProgress)
 }
 func (c *Controller) downloadAs(ctx context.Context, name string, op intent) (data []byte, err error) {
+	return c.downloadAsWithProgress(ctx, name, op, nil)
+}
+func (c *Controller) downloadAsWithProgress(ctx context.Context, name string, op intent, onProgress func(received, total int)) (data []byte, err error) {
 	if err := c.authorize(op); err != nil {
 		return nil, err
 	}
@@ -490,6 +569,13 @@ func (c *Controller) downloadAs(ctx context.Context, name string, op intent) (da
 					return errors.New("short intermediate download packet")
 				}
 				data = append(data, f.Data[4:]...)
+				if onProgress != nil {
+					total := expectedBytes
+					if total <= 0 {
+						total = int(packets) * int(size)
+					}
+					onProgress(len(data), total)
+				}
 				next++
 				retries = 0
 				if seq == packets {

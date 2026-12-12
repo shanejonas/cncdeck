@@ -625,3 +625,61 @@ func TestInspectMoveCap100000(t *testing.T) {
 		t.Fatalf("100002 moves cap mismatch: truncated=%v moves=%d motionBlocks=%d", r100k.MovesTruncated, len(r100k.Moves), r100k.MotionBlocks)
 	}
 }
+
+func TestInspectPostM6RepeatedWCSPreservesWorkZ(t *testing.T) {
+	s := setup()
+	s.AllowMultiTool = true
+	s.IncludeMoves = true
+
+	// After M6 T2, the first op establishes XYZ. A second same-tool op re-states
+	// G17 G90 G54 before G0 Z15 -> G0 X... Y...; GeometryComplete must stay true
+	// and every move after the first post-M6 re-positioning must retain known Z.
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-1 F200",
+		"G0 Z15",
+		"M5",
+		"M6 T2",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X20 Y20",
+		"G1 Z-2 F200",
+		"G0 Z15",
+		"M5",
+		"G17 G90 G54",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X30 Y30",
+		"G1 Z-3 F200",
+		"G0 Z15",
+		"M5",
+		"M30",
+	}, "\n")
+
+	r, err := Inspect([]byte(prog), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true when post-M6 operation repeats active G54, issues=%+v", r.Issues)
+	}
+	// Check line 18 (G0 Z15 after repeated G54) has known start XYZ.
+	found := false
+	for _, mv := range r.Moves {
+		if mv.Line == 18 {
+			found = true
+			for axis := 0; axis < 3; axis++ {
+				if mv.Start[axis] == nil || mv.End[axis] == nil {
+					t.Fatalf("line 18 move lost known axis %d after repeated G54: start=%+v end=%+v", axis, mv.Start, mv.End)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("did not record move for line 18")
+	}
+}

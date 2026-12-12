@@ -661,6 +661,44 @@ func (c *Controller) WorkspaceForSimulation() (workspace.Setup, error) {
 			return setup, nil
 		}
 	}
+	if probed, err := c.ProbedOrigins(); err == nil {
+		wcs := c.ActiveWCS()
+		if wcs == "" {
+			wcs = "G54"
+		}
+		if po, ok := probed[wcs]; ok {
+			if pt, ok := c.ResolvedPlateTransform(); ok {
+				var zero workspace.Vec3
+				useProbed := false
+				if po.CurrentSession {
+					zero = po.Origin
+					zero[2] += pt.ReferenceTLOMM
+					useProbed = true
+				} else if snap := c.session.snapshot(); snap.Connected && !snap.Stale && snap.Report != nil && len(snap.Report.Machine) >= 3 && len(snap.Report.Work) >= 3 {
+					liveZero := workspace.Vec3{
+						snap.Report.Machine[0] - snap.Report.Work[0],
+						snap.Report.Machine[1] - snap.Report.Work[1],
+						snap.Report.Machine[2] - snap.Report.Work[2],
+					}
+					if math.Abs(liveZero[0]-po.Origin[0]) <= 1.0 && math.Abs(liveZero[1]-po.Origin[1]) <= 1.0 {
+						zero = liveZero
+						useProbed = true
+					}
+				}
+				if useProbed {
+					yaw := -pt.Pose.Yaw
+					if ang, err := c.LatestStockAngle(); err == nil && ang != nil && ang.Applied && ang.WCS == wcs {
+						yaw += ang.AngleDegrees
+					}
+					setup.WorkOrigin = workspace.Pose{
+						Position: pt.Pose.Inverse(zero),
+						Yaw:      yaw,
+					}
+					return setup, nil
+				}
+			}
+		}
+	}
 	if setup.WorkOrigin == (workspace.Pose{}) {
 		if origin, e := workspace.DefaultWorkOriginInPlate(setup); e == nil {
 			setup.WorkOrigin = origin

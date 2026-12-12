@@ -68,11 +68,12 @@ type ArcParams struct {
 
 // ToolSegment summarizes motion blocks and work extents recorded under one tool.
 type ToolSegment struct {
-	Tool         int               `json:"tool"`
-	StartLine    int               `json:"start_line"`
-	EndLine      int               `json:"end_line"`
-	MotionBlocks int               `json:"motion_blocks"`
-	WorkBounds   map[string]Extent `json:"work_bounds_mm,omitempty"`
+	Tool             int               `json:"tool"`
+	StartLine        int               `json:"start_line"`
+	EndLine          int               `json:"end_line"`
+	MotionBlocks     int               `json:"motion_blocks"`
+	EstimatedSeconds float64           `json:"estimated_seconds,omitempty"`
+	WorkBounds       map[string]Extent `json:"work_bounds_mm,omitempty"`
 }
 
 // Move records interpreted endpoints and modal context. Nil coordinates remain unknown.
@@ -491,8 +492,19 @@ func (p *inspector) block(line int, ws []word) {
 				p.plane = g
 			case wcs(g):
 				modal("coordinate system")
-				p.coord = g
-				p.work = p.convert(p.machine, false)
+				if g != p.coord {
+					prevCoord := p.coord
+					prevWorkZ := p.work[2]
+					p.coord = g
+					p.work = p.convert(p.machine, false)
+					if p.work[2] == nil && prevWorkZ != nil && p.pendingToolChangeTLO && prevCoord != "" {
+						oldOff := p.setup.WorkOffsets[prevCoord]
+						newOff := p.setup.WorkOffsets[g]
+						if len(oldOff) >= 3 && len(newOff) >= 3 && p.setup.Rotations[prevCoord] == 0 && p.setup.Rotations[g] == 0 {
+							p.work[2] = ptr(*prevWorkZ + oldOff[2] - newOff[2])
+						}
+					}
+				}
 			case g == "G0" || g == "G1" || g == "G2" || g == "G3":
 				modal("motion")
 				p.motion = g
@@ -727,11 +739,13 @@ func (p *inspector) block(line int, ws []word) {
 			p.record(line, q, p.convert(q, true))
 		}
 	}
-	p.report.EstimatedSeconds += segmentDurationSeconds(p.motion, start, end, arcParams, p.feed)
+	segDur := segmentDurationSeconds(p.motion, start, end, arcParams, p.feed)
+	p.report.EstimatedSeconds += segDur
 	if p.activeSeg >= 0 {
 		seg := &p.report.ToolSegments[p.activeSeg]
 		seg.MotionBlocks++
 		seg.EndLine = line
+		seg.EstimatedSeconds += segDur
 	}
 	if p.setup.IncludeMoves {
 		limit := maxRecordedMoves

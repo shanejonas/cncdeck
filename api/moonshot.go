@@ -494,31 +494,7 @@ func (s Server) buildMoonshotCutSimOptions(
 }
 
 func moonshotCutToolFromDefinition(td carvera.ToolDefinition) (workspace.CutTool, bool) {
-	kind := strings.ToLower(strings.TrimSpace(td.Kind))
-	switch kind {
-	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill", "threadmill":
-	case "engraver":
-		kind = "vbit"
-	default:
-		// Skip non-cutting probe entries (probe_3d, probe_z).
-		return workspace.CutTool{}, false
-	}
-	toolMat := "carbide"
-	switch strings.ToLower(strings.TrimSpace(td.Material)) {
-	case "hss", "steel":
-		toolMat = "hss"
-	}
-	return workspace.CutTool{
-		Number:         td.Number,
-		Kind:           kind,
-		DiameterMM:     td.DiameterMM,
-		FluteLengthMM:  td.FluteLengthMM,
-		StickoutMM:     td.StickoutMM,
-		Flutes:         td.Flutes,
-		CornerRadiusMM: td.CornerRadiusMM,
-		TipAngleDeg:    td.TipAngleDeg,
-		ToolMaterial:   toolMat,
-	}, true
+	return carvera.CutToolFromDefinition(td)
 }
 
 func writeSTLAttachment(w http.ResponseWriter, filename string, data []byte) {

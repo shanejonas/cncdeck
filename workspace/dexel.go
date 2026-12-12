@@ -208,6 +208,8 @@ type PhysicsWarning struct {
 type DexelSnapshot struct {
 	MoveIndex        int       `json:"move_index"`
 	Line             int       `json:"line"`
+	Tool             int       `json:"tool,omitempty"`
+	ToolPlate        *Vec3     `json:"tool_plate_mm,omitempty"`
 	ElapsedSeconds   float64   `json:"elapsed_seconds"`
 	RemovedVolumeMM3 float64   `json:"removed_volume_mm3"`
 	Heights          []float32 `json:"heights_mm"`
@@ -696,6 +698,8 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	lastSnapshotCutMove := -1
 	hasLowEngagementPass := false
 	lastToolNum := -1
+	var lastCutTool int
+	var lastCutPlate *Vec3
 
 	for moveIdx, m := range report.Moves {
 		if !isSimulatableMove(m) {
@@ -1302,12 +1306,18 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		}
 
 		cutMoveCount++
+		ptCopy := endPlate
+		lastCutTool = toolNum
+		lastCutPlate = &ptCopy
 		if snapshotInterval > 0 && (cutMoveCount%snapshotInterval == 0 || cutMoveCount == totalCutMoves) && len(res.Snapshots) < maxSnapshots {
 			snapHeights := make([]float32, len(heights))
 			copy(snapHeights, heights)
+			snapPt := endPlate
 			res.Snapshots = append(res.Snapshots, DexelSnapshot{
 				MoveIndex:        moveIdx,
 				Line:             m.Line,
+				Tool:             toolNum,
+				ToolPlate:        &snapPt,
 				ElapsedSeconds:   elapsedSec,
 				RemovedVolumeMM3: totalRemovedVol,
 				Heights:          snapHeights,
@@ -1323,6 +1333,8 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		res.Snapshots = append(res.Snapshots, DexelSnapshot{
 			MoveIndex:        len(report.Moves) - 1,
 			Line:             report.Lines,
+			Tool:             lastCutTool,
+			ToolPlate:        lastCutPlate,
 			ElapsedSeconds:   elapsedSec,
 			RemovedVolumeMM3: totalRemovedVol,
 			Heights:          snapHeights,

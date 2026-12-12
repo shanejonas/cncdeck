@@ -232,7 +232,13 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			if !snap.Connected || len(c.owner) != 0 {
 				return
 			}
+			status, _ := c.Refresh(c.ctx)
 			if c.cfg.ExpectedModel != "" || c.cfg.ExpectedFirmware != "" {
+				// Avoid sending slow console commands (model/version) while the
+				// controller is actively cutting or changing tools.
+				if status.Report != nil && (status.Report.State == "Run" || status.Report.State == "Tool") {
+					return
+				}
 				c.mu.Lock()
 				verifiedGen := c.identityVerifiedGen
 				c.mu.Unlock()
@@ -243,7 +249,6 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 					}
 				}
 			}
-			_, _ = c.Refresh(c.ctx)
 		}
 		for {
 			select {
@@ -736,7 +741,11 @@ func (c *Controller) Identity(ctx context.Context) (map[string]string, error) {
 		op  intent
 		key string
 	}{{queryModel, "model"}, {queryVersion, "version"}} {
-		queryCtx, cancel := c.timeout(ctx)
+		queryTimeout := c.cfg.Timeout
+		if queryTimeout >= 2*time.Second && queryTimeout < 12*time.Second {
+			queryTimeout = 12 * time.Second
+		}
+		queryCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 		err := c.session.transaction(queryCtx, func(t *transaction) error {
 			if err := c.dispatch(queryCtx, t, q.op, ""); err != nil {
 				return err

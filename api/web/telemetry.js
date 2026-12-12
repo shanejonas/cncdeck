@@ -2,8 +2,40 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
 
+function capitalizeSentence(value) {
+  const s = String(value ?? '').trim();
+  return s ? s[0].toUpperCase() + s.slice(1) : '';
+}
+
+const ALERT_CODE_LABELS = {
+  rpm_droop: 'RPM droop',
+  spindle_overtemp: 'Spindle overtemp',
+};
+
+const WATCHDOG_ACTION_LABELS = {
+  alert: 'Alert only',
+  feed_drop_50: 'Drop feed to 50%',
+  hold: 'Feed hold',
+};
+
+function formatAlertCode(code) {
+  if (!code) return 'Alert';
+  return ALERT_CODE_LABELS[code] || capitalizeSentence(String(code).replaceAll('_', ' '));
+}
+
+function formatWatchdogAction(action) {
+  if (!action) return '';
+  return WATCHDOG_ACTION_LABELS[action] || capitalizeSentence(String(action).replaceAll('_', ' '));
+}
+
+function safeTimestamp(value) {
+  const ms = Date.parse(value || '');
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function sparklineSVG({
   id,
+  idPrefix = 'live',
   values,
   secondaryValues = null,
   minVal = 0,
@@ -45,48 +77,63 @@ function sparklineSVG({
   const areaPath = mainPts.length >= 2
     ? `M ${mainPts[0]} L ${mainPts.slice(1).join(' L ')} L ${mainPts[mainPts.length - 1].split(',')[0]},${(H - padY).toFixed(1)} L ${mainPts[0].split(',')[0]},${(H - padY).toFixed(1)} Z`
     : '';
-  const gradId = `tele-grad-${id}`;
+  const gradId = `tele-grad-${idPrefix}-${id}`;
 
   const gridLines = [0.25, 0.5, 0.75].map(frac => {
     const y = (padY + usableH * frac).toFixed(1);
-    return `<line x1="${padX}" y1="${y}" x2="${W - padX}" y2="${y}" stroke="#28282c" stroke-width="1"/>`;
+    return `<line x1="${padX}" y1="${y}" x2="${W - padX}" y2="${y}" stroke="#28282c" stroke-width="1" vector-effect="non-scaling-stroke"/>`;
   }).join('');
 
   const thresholdLine = Number.isFinite(threshold) && threshold >= lo && threshold <= hi
-    ? `<line x1="${padX}" y1="${mapY(threshold).toFixed(1)}" x2="${W - padX}" y2="${mapY(threshold).toFixed(1)}" stroke="${thresholdStroke}" stroke-width="1" stroke-dasharray="4 3" opacity="0.8"/>`
+    ? `<line x1="${padX}" y1="${mapY(threshold).toFixed(1)}" x2="${W - padX}" y2="${mapY(threshold).toFixed(1)}" stroke="${thresholdStroke}" stroke-width="1" stroke-dasharray="4 3" opacity="0.8" vector-effect="non-scaling-stroke"/>`
     : '';
 
   const secLine = secPts.length >= 2
-    ? `<polyline fill="none" stroke="${secondaryStroke}" stroke-width="1.4" stroke-dasharray="4 3" points="${secPts.join(' ')}" opacity="0.85"/>`
+    ? `<polyline fill="none" stroke="${secondaryStroke}" stroke-width="1.4" stroke-dasharray="4 3" points="${secPts.join(' ')}" opacity="0.85" vector-effect="non-scaling-stroke"/>`
     : '';
 
   const mainLine = mainPts.length >= 2
-    ? `<path d="${areaPath}" fill="url(#${gradId})"/><polyline fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${mainPts.join(' ')}"/>`
-    : mainPts.length === 1
-      ? `<circle cx="${mainPts[0].split(',')[0]}" cy="${mainPts[0].split(',')[1]}" r="3" fill="${stroke}"/>`
-      : `<text x="${W / 2}" y="${H / 2 + 4}" text-anchor="middle" fill="#77736e" font-size="11" font-family="monospace">Waiting for samples…</text>`;
+    ? `<path d="${areaPath}" fill="url(#${gradId})"/><polyline fill="none" stroke="${stroke}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${mainPts.join(' ')}" vector-effect="non-scaling-stroke"/>`
+    : '';
 
-  const lastPt = mainPts.length ? mainPts[mainPts.length - 1].split(',') : null;
-  const endDot = lastPt ? `<circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="3.2" fill="${stroke}"/>` : '';
+  const emptyLabel = idPrefix === 'replay'
+    ? (id === 'temp' ? 'No temperature samples' : id === 'load' ? 'No PWM load samples' : 'No recorded samples')
+    : 'Waiting for samples…';
+  const emptyOverlay = mainPts.length === 0
+    ? `<span class="tele-svg-empty mono">${esc(emptyLabel)}</span>`
+    : '';
 
-  return `<svg class="tele-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(id)} telemetry chart">
-    <defs>
-      <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="${stroke}" stop-opacity="0.28"/>
-        <stop offset="100%" stop-color="${stroke}" stop-opacity="0.01"/>
-      </linearGradient>
-    </defs>
-    ${gridLines}
-    ${thresholdLine}
-    ${secLine}
-    ${mainLine}
-    ${endDot}
-    <text x="${W - 6}" y="14" text-anchor="end" fill="#8b8680" font-size="9" font-family="monospace">${esc(Math.round(hi))}${esc(unit)}</text>
-    <text x="${W - 14}" y="${H - 12}" text-anchor="end" fill="#8b8680" font-size="9" font-family="monospace">${esc(Math.round(lo))}${esc(unit)}</text>
-  </svg>`;
+  return `<div class="tele-svg-wrap">
+    <svg class="tele-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(id)} telemetry chart">
+      <defs>
+        <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="${stroke}" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="${stroke}" stop-opacity="0.01"/>
+        </linearGradient>
+      </defs>
+      ${gridLines}
+      ${thresholdLine}
+      ${secLine}
+      ${mainLine}
+    </svg>
+    <span class="tele-svg-axis tele-svg-axis-hi mono">${esc(Math.round(hi))}${esc(unit)}</span>
+    <span class="tele-svg-axis tele-svg-axis-lo mono">${esc(Math.round(lo))}${esc(unit)}</span>
+    ${emptyOverlay}
+  </div>`;
 }
 
-export function telemetryChartsMarkup(state) {
+function sampleLoadPct(s) {
+  if (s?.spindle_load_pct != null && Number.isFinite(s.spindle_load_pct)) {
+    return Math.max(0, Math.min(100, s.spindle_load_pct));
+  }
+  if (s?.delta_pwm != null && Number.isFinite(s.delta_pwm) && s?.baseline_pwm != null && Number.isFinite(s.baseline_pwm)) {
+    const headroom = Math.max(0.05, 1.0 - s.baseline_pwm);
+    return Math.max(0, Math.min(100, (s.delta_pwm / headroom) * 100));
+  }
+  return NaN;
+}
+
+export function telemetryChartsMarkup(state, idPrefix = 'live') {
   const samples = Array.isArray(state.telemetry?.samples) ? state.telemetry.samples : [];
   const watchdog = state.telemetry?.watchdog || {};
   const latest = samples[samples.length - 1] || null;
@@ -94,19 +141,34 @@ export function telemetryChartsMarkup(state) {
 
   const rpmSeries = samples.map(s => Number.isFinite(s.spindle_rpm) ? s.spindle_rpm : NaN);
   const targetSeries = samples.map(s => Number.isFinite(s.target_rpm) ? s.target_rpm : NaN);
+  const loadSeries = samples.map(sampleLoadPct);
   const tempSeries = samples.map(s => s.spindle_temp_c != null && Number.isFinite(s.spindle_temp_c) ? s.spindle_temp_c : NaN);
   const feedOvrSeries = samples.map(s => Number.isFinite(s.feed_override_pct) ? s.feed_override_pct : NaN);
 
   const curRPM = latest?.spindle_rpm ?? report?.spindle?.[0];
   const curTarget = latest?.target_rpm ?? report?.spindle?.[1];
+  const curLoad = latest ? sampleLoadPct(latest) : NaN;
+  const curDeltaPWM = latest?.delta_pwm;
   const curTemp = latest?.spindle_temp_c;
   const curFeedOvr = latest?.feed_override_pct ?? report?.feed?.[2];
   const curFeedRate = latest?.feed_mm_min ?? report?.feed?.[0];
 
+  const hasLoad = loadSeries.some(Number.isFinite);
   const hasTemp = tempSeries.some(Number.isFinite);
   const maxTempThresh = Number.isFinite(watchdog.max_spindle_temp_c) ? watchdog.max_spindle_temp_c : 65;
   const spindleStoppedIdle = report?.state === 'Idle' && (!Number.isFinite(curRPM) || Math.round(curRPM) === 0);
   const targetBadgeLabel = spindleStoppedIdle ? 'Target —' : `Target ${Number.isFinite(curTarget) ? Math.round(curTarget) : '—'}`;
+  const loadValid = !spindleStoppedIdle && hasLoad && Number.isFinite(curLoad);
+  const loadVal = loadValid ? Math.round(curLoad) : null;
+  const headroomVal = loadVal != null ? Math.max(0, 100 - loadVal) : null;
+  const loadBadgeCls = loadVal == null ? 'neutral' : loadVal >= 80 ? 'bad' : loadVal >= 65 ? 'warn' : 'good';
+  const loadStroke = loadVal != null && loadVal >= 80 ? '#ff6b66' : loadVal != null && loadVal >= 65 ? '#fbbf24' : '#38bdf8';
+  const pwmBadge = !spindleStoppedIdle && Number.isFinite(curDeltaPWM)
+    ? `<span class="badge neutral mono">ΔPWM +${(curDeltaPWM * 100).toFixed(0)}%</span>`
+    : '';
+  const headroomBadge = headroomVal != null
+    ? `<span class="badge ${loadBadgeCls} mono">${headroomVal}% headroom</span>`
+    : '<span class="badge neutral">Limit 80%</span>';
 
   return `<div class="tele-charts-grid">
     <div class="tele-chart-card">
@@ -119,12 +181,34 @@ export function telemetryChartsMarkup(state) {
       </div>
       ${sparklineSVG({
         id: 'rpm',
+        idPrefix,
         values: rpmSeries,
         secondaryValues: targetSeries,
         minVal: 0,
         maxVal: Math.max(15000, ...rpmSeries.filter(Number.isFinite), ...targetSeries.filter(Number.isFinite)),
         stroke: '#ff8a36',
         secondaryStroke: '#edc46a',
+      })}
+    </div>
+
+    <div class="tele-chart-card">
+      <div class="tele-chart-head">
+        <div>
+          <span class="tele-chart-label">Spindle Load (PWM Headroom)</span>
+          <strong class="tele-chart-val">${loadVal != null ? loadVal + '%' : 'N/A'}</strong>
+        </div>
+        <div class="tele-chart-badges">${pwmBadge}${headroomBadge}</div>
+      </div>
+      ${sparklineSVG({
+        id: 'load',
+        idPrefix,
+        values: loadSeries,
+        minVal: 0,
+        maxVal: 100,
+        stroke: loadStroke,
+        threshold: 80,
+        thresholdStroke: '#ff8480',
+        unit: '%',
       })}
     </div>
 
@@ -138,6 +222,7 @@ export function telemetryChartsMarkup(state) {
       </div>
       ${sparklineSVG({
         id: 'temp',
+        idPrefix,
         values: tempSeries,
         minVal: 15,
         maxVal: Math.max(75, maxTempThresh + 10),
@@ -158,6 +243,7 @@ export function telemetryChartsMarkup(state) {
       </div>
       ${sparklineSVG({
         id: 'feed',
+        idPrefix,
         values: feedOvrSeries,
         minVal: 0,
         maxVal: 200,
@@ -170,29 +256,48 @@ export function telemetryChartsMarkup(state) {
   </div>`;
 }
 
-export function telemetryAlertsMarkup(state, timeFn) {
+export function telemetryAlertsMarkup(state, timeFn, ariaLabel = 'Watchdog alerts') {
   const alerts = Array.isArray(state.telemetry?.alerts) ? state.telemetry.alerts : [];
   if (!alerts.length) {
     return '<p class="fine">No spindle droop or overtemperature watchdog alerts recorded.</p>';
   }
   const fmtTime = timeFn || (v => (v ? new Date(v).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : ''));
-  return `<ul class="tele-alerts-list">${alerts.slice(0, 8).map(a => `
+  // Reverse-chronological (newest first) inside a fixed-height scrollable area.
+  const ordered = [...alerts].sort((a, b) => safeTimestamp(b.at) - safeTimestamp(a.at));
+  return `<div class="tele-alerts-scroll" role="region" aria-label="${esc(ariaLabel)}"><ul class="tele-alerts-list">${ordered.map(a => `
     <li>
-      <span class="badge ${a.severity === 'critical' || a.severity === 'error' ? 'bad' : 'warn'}">${esc(a.code || 'alert')}</span>
-      <time class="mono">${esc(fmtTime(a.at))}</time>
-      <span>${esc(a.message)}</span>
-      ${a.action_taken ? `<small class="mono">Action: ${esc(a.action_taken)}</small>` : ''}
+      <span class="badge ${a.severity === 'critical' || a.severity === 'error' ? 'bad' : 'warn'}">${esc(formatAlertCode(a.code))}</span>
+      <time class="mono nowrap">${esc(fmtTime(a.at))}</time>
+      <span>${esc(capitalizeSentence(a.message))}</span>
+      ${a.action_taken ? `<small class="mono nowrap">Response: ${esc(formatWatchdogAction(a.action_taken))}</small>` : ''}
     </li>
-  `).join('')}</ul>`;
+  `).join('')}</ul></div>`;
+}
+
+function watchdogHeaderSummary(tele) {
+  const wd = tele?.watchdog || { enabled: true, action: 'alert' };
+  const alerts = Array.isArray(tele?.alerts) ? tele.alerts : [];
+  const hasCritical = alerts.some(a => a.severity === 'critical' || a.severity === 'error');
+  const cls = alerts.length ? (hasCritical ? 'bad' : 'warn') : 'neutral';
+  const text = wd.enabled
+    ? (alerts.length ? `Watchdog: ${alerts.length} alert${alerts.length === 1 ? '' : 's'} (${formatWatchdogAction(wd.action || 'alert')})` : 'Watchdog: Armed')
+    : 'Watchdog: Off';
+  return { cls, text };
 }
 
 export function updateTelemetryCharts(state, timeFn) {
   const host = document.getElementById('tele-charts-live');
-  if (host) host.innerHTML = telemetryChartsMarkup(state);
+  if (host) host.innerHTML = telemetryChartsMarkup(state, 'live');
   const badge = document.getElementById('tele-sample-count');
   if (badge) {
     const count = state.telemetry?.samples?.length || 0;
     badge.textContent = `${count} samples`;
+  }
+  const wdBadge = document.getElementById('tele-watchdog-badge');
+  if (wdBadge) {
+    const info = watchdogHeaderSummary(state.telemetry);
+    wdBadge.className = `badge ${info.cls}`;
+    wdBadge.textContent = info.text;
   }
   const alertsHost = document.getElementById('tele-alerts-live');
   if (alertsHost) alertsHost.innerHTML = telemetryAlertsMarkup(state, timeFn);
@@ -207,7 +312,7 @@ export function vacuumPolicyView(state, { time }) {
   const extOn = vac?.ext_on ?? state.readiness?.diagnostic?.ext_on ?? null;
   const fwAuto = vac?.firmware_auto_ext;
   const fwBadge = fwAuto == null
-    ? '<span class="badge neutral">Firmware auto_ext_out: Unknown</span>'
+    ? ''
     : `<span class="badge ${fwAuto ? 'warn' : 'neutral'}">Firmware auto_ext_out: ${fwAuto ? 'On' : 'Off'}${vac?.firmware_ext_pin ? ' · ' + esc(vac.firmware_ext_pin) : ''}</span>`;
 
   const vacStateBadge = vac?.cooldown_active
@@ -216,7 +321,7 @@ export function vacuumPolicyView(state, { time }) {
       ? '<span class="badge vac-on-badge">EXT VACUUM ON</span>'
       : extOn === false
         ? '<span class="badge neutral">EXT VACUUM OFF</span>'
-        : '<span class="badge neutral">EXT STATE UNKNOWN</span>';
+        : '';
 
   return `<section class="panel machine-vacuum" id="machine-vacuum-panel" aria-labelledby="vacuum-title">
     <div class="panel-head">
@@ -271,63 +376,51 @@ export function vacuumPolicyView(state, { time }) {
   </section>`;
 }
 
-export function telemetryPanelView(state, { time, date }) {
+export function flightReplayMarkup(selectedRec, wd, { date, time }) {
+  if (!selectedRec) return '';
+  const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
+  const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
+  const replayState = { telemetry: { samples: recSamples, alerts: recAlerts, watchdog: wd || {} }, status: null };
+  const loadSummary = Number.isFinite(selectedRec.peak_load_pct) && selectedRec.peak_load_pct > 0
+    ? ` · Peak load ${Math.round(selectedRec.peak_load_pct)}%${Number.isFinite(selectedRec.peak_delta_pwm) && selectedRec.peak_delta_pwm > 0 ? ` (ΔPWM +${(selectedRec.peak_delta_pwm * 100).toFixed(0)}%)` : ''}`
+    : (Number.isFinite(selectedRec.peak_delta_pwm) && selectedRec.peak_delta_pwm > 0
+      ? ` · Peak ΔPWM +${(selectedRec.peak_delta_pwm * 100).toFixed(0)}%`
+      : '');
+  return `<div class="tele-replay-box section-space" id="tele-replay-panel">
+    <div class="panel-head">
+      <div>
+        <h3>Flight Replay · ${esc(selectedRec.job_name || selectedRec.job_id)}</h3>
+        <span class="fine">${recSamples.length} recorded samples · ${esc(date(selectedRec.started_at))} → ${esc(date(selectedRec.ended_at))}${esc(loadSummary)}</span>
+      </div>
+      <button type="button" class="quiet" data-action="close-flight-recording">Close replay</button>
+    </div>
+    ${recSamples.length ? telemetryChartsMarkup(replayState, 'replay') : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
+    ${recAlerts.length ? `<div class="section-space">${telemetryAlertsMarkup(replayState, time, 'Recorded flight watchdog alerts')}</div>` : ''}
+  </div>`;
+}
+
+export function telemetryPanelView(state, { time }) {
   const cap = state.status?.capability;
   if (cap !== 'machining' && cap !== 'simulator') return '';
 
   const tele = state.telemetry || {};
   const wd = tele.watchdog || { enabled: true, rpm_droop_percent: 25, min_target_rpm: 3000, consecutive_samples: 3, max_spindle_temp_c: 65, action: 'alert' };
-  const recordings = Array.isArray(state.recordings) ? state.recordings : [];
-
+  const wdInfo = watchdogHeaderSummary(tele);
   const alertsMarkup = telemetryAlertsMarkup(state, time);
-
-  const selectedRec = state.selectedRecording || null;
-  const replayMarkup = selectedRec ? (() => {
-    const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
-    const replayState = { telemetry: { samples: recSamples, watchdog: wd }, status: null };
-    const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
-    return `<div class="tele-replay-box section-space" id="tele-replay-panel">
-      <div class="panel-head">
-        <div>
-          <h3>Flight Replay · ${esc(selectedRec.job_name || selectedRec.job_id)}</h3>
-          <span class="fine">${recSamples.length} recorded samples · ${esc(date(selectedRec.started_at))} → ${esc(date(selectedRec.ended_at))}</span>
-        </div>
-        <button type="button" class="quiet" data-action="close-flight-recording">Close replay</button>
-      </div>
-      ${recSamples.length ? telemetryChartsMarkup(replayState) : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
-      ${recAlerts.length ? `<ul class="tele-alerts-list section-space">${recAlerts.map(a => `<li><span class="badge warn">${esc(a.code || 'alert')}</span><time class="mono">${esc(time(a.at))}</time><span>${esc(a.message)}</span></li>`).join('')}</ul>` : ''}
-    </div>`;
-  })() : '';
-
-  const recordingsMarkup = recordings.length
-    ? `<div class="table-wrap"><table>
-        <thead><tr><th>Job</th><th>Samples</th><th>Peak RPM</th><th>Min Load RPM</th><th>Peak Temp</th><th>Alerts</th><th>Ended</th><th></th></tr></thead>
-        <tbody>${recordings.slice(0, 12).map(rec => `<tr>
-          <td><strong>${esc(rec.job_name || rec.job_id)}</strong></td>
-          <td class="mono">${esc(rec.sample_count ?? 0)}</td>
-          <td class="mono">${Number.isFinite(rec.peak_rpm) ? Math.round(rec.peak_rpm) : '—'}</td>
-          <td class="mono">${Number.isFinite(rec.min_rpm_under_load) && rec.min_rpm_under_load > 0 ? Math.round(rec.min_rpm_under_load) : '—'}</td>
-          <td class="mono">${Number.isFinite(rec.peak_temp_c) && rec.peak_temp_c > 0 ? rec.peak_temp_c.toFixed(1) + ' °C' : '—'}</td>
-          <td class="mono">${Array.isArray(rec.alerts) ? rec.alerts.length : (rec.alerts ?? 0)}</td>
-          <td>${esc(date(rec.ended_at || rec.started_at))}</td>
-          <td><button type="button" class="quiet" data-action="inspect-flight-recording" data-job-id="${esc(rec.job_id)}">Replay</button></td>
-        </tr>`).join('')}</tbody>
-      </table></div>${replayMarkup}`
-    : '<p class="fine">Completed jobs automatically save flight telemetry summaries here.</p>';
 
   return `<section class="panel machine-telemetry" id="machine-telemetry-panel" aria-labelledby="telemetry-title">
     <div class="panel-head">
       <div>
         <h2 id="telemetry-title">Live Telemetry &amp; Spindle Watchdog</h2>
-        <p class="tele-sub">Real-time spindle load, thermal trend, feed override, stall protection, and per-job flight recorder.</p>
+        <p class="tele-sub">Real-time spindle RPM, load, thermal trend, feed override, and stall protection.</p>
       </div>
       <div class="actions">
-        <span class="badge ${(tele.alerts || []).length ? 'warn' : 'neutral'}">Watchdog: ${wd.enabled ? ((tele.alerts || []).length ? esc(wd.action || 'alert') : 'Armed') : 'Off'}</span>
+        <span id="tele-watchdog-badge" class="badge ${wdInfo.cls}">${esc(wdInfo.text)}</span>
         <span id="tele-sample-count" class="badge neutral">${(tele.samples || []).length} samples</span>
       </div>
     </div>
 
-    <div id="tele-charts-live">${telemetryChartsMarkup(state)}</div>
+    <div id="tele-charts-live">${telemetryChartsMarkup(state, 'live')}</div>
 
     <details class="section-space" id="watchdog-config-details">
       <summary>Spindle stall &amp; thermal watchdog settings</summary>
@@ -368,15 +461,9 @@ export function telemetryPanelView(state, { time, date }) {
       </form>
     </details>
 
-    <div class="tele-bottom-grid section-space">
-      <div>
-        <h3>Watchdog alerts</h3>
-        <div id="tele-alerts-live">${alertsMarkup}</div>
-      </div>
-      <div>
-        <h3>Flight recordings</h3>
-        ${recordingsMarkup}
-      </div>
+    <div class="section-space">
+      <h3>Watchdog alerts</h3>
+      <div id="tele-alerts-live">${alertsMarkup}</div>
     </div>
   </section>`;
 }

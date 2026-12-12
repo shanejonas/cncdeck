@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -19,22 +20,40 @@ type Observation struct {
 	State  string    `json:"state"`
 	Detail string    `json:"detail,omitempty"`
 }
+type ToolSegmentSummary struct {
+	Tool             int     `json:"tool"`
+	StartLine        int     `json:"start_line"`
+	EndLine          int     `json:"end_line"`
+	EstimatedSeconds float64 `json:"estimated_seconds,omitempty"`
+}
+
+type JobVerifyProgress struct {
+	Stage      string  `json:"stage"` // "verifying_sd", "checking_setup", "starting_firmware"
+	Bytes      int     `json:"bytes,omitempty"`
+	TotalBytes int     `json:"total_bytes,omitempty"`
+	Percent    float64 `json:"percent"`
+}
+
 type Record struct {
-	ID              string          `json:"id"`
-	Kind            string          `json:"kind"`
-	Target          string          `json:"target"`
-	State           string          `json:"state"`
-	RequestedAction string          `json:"requested_action,omitempty"`
-	JobID           string          `json:"job_id,omitempty"`
-	File            string          `json:"file,omitempty"`
-	Name            string          `json:"name,omitempty"`
-	RequiredTools   []int           `json:"required_tools,omitempty"`
-	SHA256          string          `json:"sha256,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	Observations    []Observation   `json:"observations"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	ID               string               `json:"id"`
+	Kind             string               `json:"kind"`
+	Target           string               `json:"target"`
+	State            string               `json:"state"`
+	RequestedAction  string               `json:"requested_action,omitempty"`
+	JobID            string               `json:"job_id,omitempty"`
+	File             string               `json:"file,omitempty"`
+	Name             string               `json:"name,omitempty"`
+	RequiredTools    []int                `json:"required_tools,omitempty"`
+	TotalLines       int                  `json:"total_lines,omitempty"`
+	EstimatedSeconds float64              `json:"estimated_seconds,omitempty"`
+	ToolSchedule     []ToolSegmentSummary `json:"tool_schedule,omitempty"`
+	VerifyProgress   *JobVerifyProgress   `json:"verify_progress,omitempty"`
+	SHA256           string               `json:"sha256,omitempty"`
+	Error            string               `json:"error,omitempty"`
+	Result           json.RawMessage      `json:"result,omitempty"`
+	Observations     []Observation        `json:"observations"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
 }
 type File struct {
 	Path     string `json:"path"`
@@ -121,6 +140,10 @@ func (s *store) get(id string) (Record, error) {
 	err = json.Unmarshal([]byte(b), &r)
 	return r, err
 }
+func (s *store) delete(id string) error {
+	_, err := s.db.Exec(`DELETE FROM records WHERE id=? AND target=?`, id, s.target)
+	return err
+}
 func (s *store) list(kind string) ([]Record, error) {
 	rows, err := s.db.Query(`SELECT data FROM records WHERE target=? AND (?='' OR kind=?) ORDER BY id`, s.target, kind, kind)
 	if err != nil {
@@ -139,7 +162,16 @@ func (s *store) list(kind string) ([]Record, error) {
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 func terminal(state string) bool {
 	switch state {

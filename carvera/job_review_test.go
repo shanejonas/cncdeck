@@ -670,3 +670,135 @@ func TestReviewJobLargeMoveCountAndSpindleAndPostM6ZHeadroom(t *testing.T) {
 		t.Fatalf("expected spindle_rpm_limit error when spindle.max_rpm=13000, got diagnostics=%+v", revMaxRPM.Diagnostics)
 	}
 }
+
+func TestReviewJobMultiToolRepeatedWCSAndFacedRapid(t *testing.T) {
+	ctx := context.Background()
+	box := &simulator.ProbeBox{
+		Min: [2]float64{-130, -100},
+		Max: [2]float64{-70, -50},
+		Top: -30.0,
+	}
+	c, sim := openMachiningController(t, simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(-5.0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			Box:        box,
+		},
+	})
+	setupProfile(t, c)
+	verifyClosedCoverForReview(t, c)
+
+	// Probe stock corner + Z into G54.
+	sim.SetPosition([3]float64{-125, -95, -22})
+	probeRev, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "xy_corner",
+		Corner:           "front_left",
+		WCS:              "G54",
+		SetOrigin:        true,
+		BallDiameterMM:   2.0,
+		ProbeDepthMM:     4.0,
+		ClearanceMM:      5.0,
+		SearchDistanceMM: 15.0,
+	})
+	if err != nil {
+		t.Fatalf("ReviewGeneralProbe: %v", err)
+	}
+	if rec, err := c.RunGeneralProbe(ctx, probeRev.ID, true); err != nil || rec.State != "completed" {
+		t.Fatalf("RunGeneralProbe: state=%s err=%v detail=%s", rec.State, err, rec.Error)
+	}
+
+	sim.SetFaults(simulator.Faults{
+		Version:    "2.2.0c",
+		ToolNumber: intPtr(11),
+		ToolOffset: floatPtr(-10.0),
+	})
+
+	// Multi-tool program: T11 faces top, switches to T1, then a second T1 operation
+	// repeats G17 G90 G54 (its redundant M6 T1 is stripped by PrepareMultiToolProgram).
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"M6 T11",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G0 Z0.6",
+		"G1 Z-1.15 F120",
+		"G1 X40 Y10 F400",
+		"G0 Z5",
+		"G0 X20 Y10 Z-0.55",
+		"G0 Z15",
+		"M5",
+		"M6 T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X20 Y10",
+		"G1 Z-2 F120",
+		"G0 Z15",
+		"M5",
+		"G17 G90 G54",
+		"M6 T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X30 Y10",
+		"G1 Z-3 F120",
+		"G0 Z15",
+		"M5",
+		"M30",
+	}, "\n") + "\n"
+
+	op, err := c.Prepare(ctx, "multi-op-wcs.nc", []byte(prog), "multi-op-wcs")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	until(t, c, op.ID, "completed")
+
+	rev, err := c.ReviewJob(ctx, op.JobID)
+	if err != nil {
+		t.Fatalf("ReviewJob: %v", err)
+	}
+	if rev.ID == "" || !rev.Program.GeometryComplete || len(rev.Problems) != 0 {
+		t.Fatalf("expected clean multi-tool review, got id=%q complete=%v problems=%v diags=%+v", rev.ID, rev.Program.GeometryComplete, rev.Problems, rev.Diagnostics)
+	}
+
+	// Simulate a post-restart persisted probe (different session ID) + stale status
+	// snapshot (like right after a long XMODEM download in runJob) before StartReviewedJob.
+	c.machiningSession = "restarted-session"
+	c.session.mu.Lock()
+	c.session.last = time.Now().Add(-10 * time.Minute)
+	c.session.mu.Unlock()
+
+	revAfterRestart, err := c.ReviewJob(ctx, op.JobID)
+	if err != nil {
+		t.Fatalf("ReviewJob after restart + stale status failed: %v", err)
+	}
+	if revAfterRestart.ID == "" || len(revAfterRestart.Problems) != 0 {
+		t.Fatalf("expected clean post-restart review, got id=%q problems=%v", revAfterRestart.ID, revAfterRestart.Problems)
+	}
+	// Make status stale again right before StartReviewedJob (reproducing long SD download before runJob re-inspects).
+	c.session.mu.Lock()
+	c.session.last = time.Now().Add(-10 * time.Minute)
+	c.session.mu.Unlock()
+
+	startOp, err := c.StartReviewedJob(op.JobID, "start-after-stale", revAfterRestart.ID, true)
+	if err != nil {
+		t.Fatalf("StartReviewedJob failed: %v", err)
+	}
+	// Wait until startOp leaves "accepted" (either running/accepted_by_firmware or failed).
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, recErr := c.Record(startOp.ID)
+		if recErr != nil {
+			t.Fatalf("Record(startOp): %v", recErr)
+		}
+		if cur.State == "failed" {
+			t.Fatalf("StartReviewedJob failed asynchronously with stale status: %s", cur.Error)
+		}
+		if cur.State != "accepted" && cur.State != "transmitting" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

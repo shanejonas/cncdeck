@@ -3,6 +3,7 @@ package carvera
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,9 @@ func (c *Controller) transition(id, state, detail string, result any) error {
 		return err
 	}
 	r.State = state
+	if state != "starting" {
+		r.VerifyProgress = nil
+	}
 	if state == "unknown" || state == "failed" {
 		r.Error = detail
 	} else if state == "completed" {
@@ -58,6 +62,59 @@ func (c *Controller) Jobs() ([]Record, error) {
 	defer c.mu.Unlock()
 	return c.store.list("job")
 }
+
+// DeleteJob removes a non-active prepared/loaded job record and deletes its owned
+// SD card file from the machine when connected and idle.
+func (c *Controller) DeleteJob(ctx context.Context, id string) error {
+	if err := c.authorize(deleteFile); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	job, err := c.store.get(id)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if job.Kind != "job" {
+		return sql.ErrNoRows
+	}
+	switch job.State {
+	case "starting", "running", "paused", "tool_change_wait", "cancel_requested", "created", "uploading":
+		return errors.New("cannot delete an active or uploading program")
+	}
+
+	if job.File != "" {
+		c.mu.Lock()
+		_, owned := c.store.file(job.File)
+		c.mu.Unlock()
+		if owned == nil {
+			// Delete owned SD file when machine is reachable; if already missing on SD, still clean up the record.
+			if err := c.Delete(ctx, job.File); err != nil {
+				msg := strings.ToLower(err.Error())
+				if !strings.Contains(msg, "not found") && !strings.Contains(msg, "no such") && !errors.Is(err, ErrDisconnected) {
+					return err
+				}
+				c.mu.Lock()
+				_ = c.store.forgetFile(job.File)
+				c.mu.Unlock()
+			}
+		}
+	}
+
+	c.mu.Lock()
+	if c.jobPreview != nil && c.jobPreview.Job == id {
+		c.jobPreview = nil
+	}
+	err = c.store.delete(id)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if c.Events != nil {
+		c.Events.Publish("job", map[string]any{"id": id, "state": "deleted", "name": job.Name})
+	}
+	return nil
+}
 func outcome(err error) string {
 	if errors.Is(err, ErrDisconnected) || errors.Is(err, ErrHalted) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return "unknown"
@@ -75,6 +132,9 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 		return Record{}, err
 	}
 	var requiredTools []int
+	var totalLines int
+	var estimatedSeconds float64
+	var toolSchedule []ToolSegmentSummary
 	if c.cfg.Capability == Machining || c.cfg.Capability == Simulation {
 		_, initialPlan, err := gcode.PrepareMultiToolProgram(data, 0)
 		if err != nil {
@@ -89,6 +149,16 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 			return Record{}, err
 		}
 		requiredTools = report.Tools
+		totalLines = report.Lines
+		estimatedSeconds = report.EstimatedSeconds
+		for _, seg := range report.ToolSegments {
+			toolSchedule = append(toolSchedule, ToolSegmentSummary{
+				Tool:             seg.Tool,
+				StartLine:        seg.StartLine,
+				EndLine:          seg.EndLine,
+				EstimatedSeconds: seg.EstimatedSeconds,
+			})
+		}
 	}
 	checksum := sha256.Sum256(data)
 	fp := fmt.Sprintf("%s:%x", name, checksum)
@@ -100,7 +170,18 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 	if err := c.acquire(); err != nil {
 		return Record{}, err
 	}
-	job := Record{ID: newID(), Kind: "job", State: "created", Name: name, RequiredTools: requiredTools, SHA256: fmt.Sprintf("%x", checksum), RequestedAction: "prepare"}
+	job := Record{
+		ID:               newID(),
+		Kind:             "job",
+		State:            "created",
+		Name:             name,
+		RequiredTools:    requiredTools,
+		TotalLines:       totalLines,
+		EstimatedSeconds: estimatedSeconds,
+		ToolSchedule:     toolSchedule,
+		SHA256:           fmt.Sprintf("%x", checksum),
+		RequestedAction:  "prepare",
+	}
 	op := Record{ID: newID(), Kind: "operation", State: "accepted", JobID: job.ID, RequestedAction: "prepare"}
 	if err := c.persist(&job); err != nil {
 		c.release()
@@ -118,13 +199,21 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				c.release()
+			}
+		}
+		defer release()
 		if c.transition(job.ID, "uploading", "upload requested", nil) != nil {
 			return
 		}
 		_ = c.transition(op.ID, "running", "uploading", nil)
 		file, err := c.upload(c.ctx, name, content)
 		if err != nil {
+			release()
 			_ = c.transition(job.ID, outcome(err), err.Error(), file)
 			_ = c.transition(op.ID, outcome(err), err.Error(), file)
 			return
@@ -139,6 +228,7 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 		if e != nil {
 			return
 		}
+		release()
 		_ = c.transition(job.ID, "ready", "remote content verified by byte readback", file)
 		_ = c.transition(op.ID, "completed", "job prepared; execution not requested", file)
 	}()
@@ -199,14 +289,26 @@ func (c *Controller) startJob(id, key, review string, confirmed, requireReview b
 	}
 	if planned != nil {
 		c.jobPreview = nil
+	}
+	if c.cfg.Capability == Machining || c.cfg.Capability == Simulation {
 		c.machiningJob = true
 	}
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
-		defer func() { c.mu.Lock(); c.machiningJob = false; c.mu.Unlock() }()
-		err := c.runJob(job, op, planned)
+		released := false
+		release := func() {
+			if released {
+				return
+			}
+			released = true
+			c.mu.Lock()
+			c.machiningJob = false
+			c.mu.Unlock()
+			c.release()
+		}
+		defer release()
+		err := c.runJob(job, op, planned, release)
 		if err != nil {
 			state := outcome(err)
 			jobState := state
@@ -215,14 +317,49 @@ func (c *Controller) startJob(id, key, review string, confirmed, requireReview b
 					jobState = "ready" // No play command was sent.
 				}
 			}
+			release()
 			_ = c.transition(job.ID, jobState, err.Error(), nil)
 			_ = c.transition(op.ID, state, err.Error(), nil)
 		}
 	}()
 	return op, nil
 }
-func (c *Controller) runJob(job, op Record, planned *JobReview) error {
-	data, err := c.download(c.ctx, job.File)
+func (c *Controller) updateJobVerifyProgress(jobID string, vp *JobVerifyProgress) {
+	c.mu.Lock()
+	r, err := c.store.get(jobID)
+	if err != nil || r.State != "starting" {
+		c.mu.Unlock()
+		return
+	}
+	r.VerifyProgress = vp
+	_ = c.persist(&r)
+	c.mu.Unlock()
+}
+
+func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) error {
+	var lastReportedPct float64 = -10
+	var lastReportedAt time.Time
+	c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{Stage: "verifying_sd", Percent: 0})
+	data, err := c.downloadWithProgress(c.ctx, job.File, func(received, total int) {
+		if total <= 0 {
+			return
+		}
+		pct := float64(received) / float64(total) * 90.0 // 0–90% for SD readback, 90–100% for final checks + play
+		if pct > 90 {
+			pct = 90
+		}
+		now := time.Now()
+		if pct-lastReportedPct >= 4 || now.Sub(lastReportedAt) >= 400*time.Millisecond || received >= total {
+			lastReportedPct = pct
+			lastReportedAt = now
+			c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{
+				Stage:      "verifying_sd",
+				Bytes:      received,
+				TotalBytes: total,
+				Percent:    pct,
+			})
+		}
+	})
 	if err != nil {
 		return err
 	}
@@ -231,6 +368,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 		return errors.New("job content changed since preparation")
 	}
 	if planned != nil {
+		c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{Stage: "checking_setup", Bytes: len(data), TotalBytes: len(data), Percent: 94})
 		current, err := c.inspectJob(c.ctx, job, data)
 		if err != nil {
 			return err
@@ -239,6 +377,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 			return errors.New("machine, tool or setup changed; review the job again")
 		}
 	}
+	c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{Stage: "starting_firmware", Bytes: len(data), TotalBytes: len(data), Percent: 98})
 	ctx, cancel := c.timeout(c.ctx)
 	defer cancel()
 	generation := uint64(0)
@@ -299,6 +438,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 			return err
 		}
 		if terminal(current.State) {
+			release()
 			return c.transition(op.ID, current.State, current.Error, nil)
 		}
 		inToolProbeWindow := current.State == "tool_change_wait" || (!postToolWaitUntil.IsZero() && time.Now().Before(postToolWaitUntil))
@@ -364,6 +504,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview) error {
 							_ = c.RecordToolUsage(planned.Tool, elapsed)
 						}
 					}
+					release()
 					_ = c.transition(job.ID, "completed", "player finished and machine is Idle", nil)
 					return c.transition(op.ID, "completed", "job completed", nil)
 				}

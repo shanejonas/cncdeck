@@ -97,6 +97,13 @@
           "clicks": 1,
           "confirmations": 0,
           "produces_facts": ["stock_modeled"]
+        },
+        {
+          "id": "export_camcraft_bundle",
+          "label": "Export to CamCraft",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0
         }
       ],
       "edges": ["setup.workholding", "setup.probe", "prepare.sim", "pendant"]
@@ -162,6 +169,15 @@
           "confirmations": 0,
           "uses_facts": ["wcs_origin_probed", "stock_modeled", "probe_3d_loaded"],
           "produces_facts": ["surface_map_probed"]
+        },
+        {
+          "id": "apply_surface_map_max_z",
+          "label": "Use Max Z as WCS Z=0",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["surface_map_probed"],
+          "produces_facts": ["wcs_origin_probed"]
         }
       ],
       "edges": ["setup.vise", "setup.workholding", "prepare.sim", "pendant"]
@@ -202,7 +218,7 @@
         },
         {
           "id": "queue_job_on_mill",
-          "label": "Queue Job on Mill",
+          "label": "Send to Mill",
           "kind": "routine",
           "clicks": 1,
           "confirmations": 0,
@@ -234,13 +250,22 @@
       "label": "Run & monitor",
       "route": "#run",
       "selector": "#machine-telemetry-panel",
+      "suppress_global_run_bar": true,
+      "temporal_order": [
+        "#machine-telemetry-panel",
+        "#machine-chatter-panel",
+        "#job-history-panel"
+      ],
       "capabilities": [
         "upload_job_file",
+        "select_loaded_job",
+        "delete_loaded_job",
         "review_and_start_job",
         "restart_job_from_line",
         "monitor_telemetry_and_watchdog",
         "replay_flight_recording",
         "monitor_acoustic_chatter",
+        "auto_start_acoustic_chatter",
         "configure_vacuum_policy",
         "capture_vision_checkpoints"
       ],
@@ -510,7 +535,10 @@
     "load-tool-direct": "api/web/tool-library.js",
     "new-tool-def": "api/web/tool-library.js",
     "new-setup-sheet": "api/web/setup-sheets.js",
-    "apply-fai-wear-comp": "api/web/metrology.js"
+    "apply-fai-wear-comp": "api/web/metrology.js",
+    "inspect-flight-recording": "api/web/jobs.js",
+    "close-flight-recording": "api/web/telemetry.js",
+    "delete-job": "api/web/jobs.js"
   },
   "global_shared_actions": [
     "halt-machining",
@@ -524,6 +552,9 @@
     "calibrate-machine-tool",
     "open-restart-program",
     "review-job"
+  ],
+  "global_shared_button_ids": [
+    "ws-fit"
   ],
   "tracked_legacy_duplicates": []
 }

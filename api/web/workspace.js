@@ -11,10 +11,13 @@ const number=v=>Number(v).toFixed(2);
 const pretty=v=>JSON.stringify(v,(_,x)=>typeof x==='number'?Math.round(x*10000)/10000:x,2);
 
 export async function mountWorkspace(host,api,headers,hooks={}) {
-  const [initial,catalog,fixtureCatalog,machine]=await Promise.all([
-    api('/workspace'),api('/workspace/catalog'),api('/workspace/fixtures'),api('/status')
+  const [initial,catalog,fixtureCatalog,machine,initialMachSetup]=await Promise.all([
+    api('/workspace'),api('/workspace/catalog'),api('/workspace/fixtures'),api('/status'),
+    api('/machining/setup').catch(()=>null)
   ]);
   let setup=initial, saved=clone(initial), dirty=false, disposed=false;
+  let livePlateTransform=initialMachSetup?.resolved_plate_transform||null;
+  let liveWorkOrigin=initialMachSetup?.resolved_work_origin||null;
   let models=[], mounts=[], contact=null;
   let picking=null, alternatives=null, candidateIndex=0, previewCandidate=null;
   let activeVise=setup.vises.find(v=>v.id===setup.stock.holding.vise_id)?.id ?? setup.vises[0]?.id;
@@ -56,8 +59,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   if(simulateMode) {
     host.innerHTML=`<div class="ws-summary ws-sim-context"><span class="ws-name"></span>${simulator?'<small>Simulator</small>':''}<small id="ws-revision"></small><small class="ws-sim-stock-pill">Stock <b id="ws-stock-size"></b> mm</small><a class="button quiet ws-sim-edit-link" href="#setup">Edit setup &amp; stock</a></div>
       <div class="ws-error" role="alert" hidden></div>
-      <div class="ws-layout ws-layout-simulate"><div><section class="ws-stage" aria-label="3D cut simulation viewport"><div class="ws-toolbar"><div class="ws-views" role="group" aria-label="View orientation">${['perspective','top','front','side'].map(v=>`<button class="secondary" data-view="${v}" aria-pressed="${v==='perspective'}">${v==='perspective'?'3D Perspective':v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><div class="ws-toolbar-right"><button type="button" class="secondary" id="ws-camcraft-btn">Export to CamCraft</button><button class="quiet" id="ws-fit">Reset view</button></div></div>
-      <div id="ws-camcraft-popover" class="ws-camcraft-popover" hidden></div>
+      <div class="ws-layout ws-layout-simulate"><div><section class="ws-stage" aria-label="3D cut simulation viewport"><div class="ws-toolbar"><div class="ws-views" role="group" aria-label="View orientation">${['perspective','top','front','side'].map(v=>`<button class="secondary" data-view="${v}" aria-pressed="${v==='perspective'}">${v==='perspective'?'3D Perspective':v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><div class="ws-toolbar-right"><button class="quiet" id="ws-fit">Reset view</button></div></div>
       <div id="ws-move-inspector" class="ws-move-inspector" hidden></div>
       <div id="ws-cockpit-hud" class="ws-cockpit-hud" hidden></div>
       <div class="ws-canvas" aria-label="3D cut simulation and stock view"><div class="ws-view-label">PLATE COORDINATES</div><div class="ws-legend"><span id="ws-fixture-legend"><i class="ws-key ws-fixture-key"></i>SMW fixtures</span><span id="ws-stock-legend"><i class="ws-key ws-stock-key"></i>Stock</span></div><div class="ws-scale">Drag to orbit · Scroll to zoom</div></div></section></div>
@@ -130,9 +132,9 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     stageEl:$('.ws-stage'),
     hudEl:$('#ws-cockpit-hud'),
     inspectorEl:$('#ws-move-inspector'),
-    getSetup:()=>setup,
+    getSetup:()=>effectiveSceneSetup(),
     getToolLibrary:()=>hooks.getToolLibrary?.()||[],
-    syncSpindle:()=>syncSpindle(machineStatus),
+    syncSpindle:(force=false)=>syncSpindle(machineStatus,force),
     showError:error,
     onSetupMutated:()=>changed(),
     openRestart:hooks.openRestartWithProgram,
@@ -176,6 +178,13 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     showError: error,
     carrySkewToPrepare: hooks.carrySkewToPrepare,
     carrySurfaceMapToPrepare: hooks.carrySurfaceMapToPrepare,
+    onMachiningSetupChanged: (ms) => {
+      if (!ms) return;
+      livePlateTransform = ms.resolved_plate_transform || livePlateTransform;
+      liveWorkOrigin = ms.resolved_work_origin || liveWorkOrigin;
+      scene.update(effectiveSceneSetup());
+      syncSpindle(machineStatus);
+    },
     onProbeCompleted: () => {},
   }) : null;
   function setWorkspacePanel(next){
@@ -253,6 +262,18 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   function put(path,value,draft=setup){const a=path.split('.'),k=a.pop();a.reduce((o,k)=>o[k],draft)[k]=value}
   const field=(label,path,step='any',min='-1000',max='1000')=>`<div><label for="ws-${path}">${label}</label><input id="ws-${path}" data-path="${path}" type="number" required step="${step}" min="${min}" max="${max}" value="${esc(get(path))}"></div>`;
   const triple=(path,labels=['X','Y','Z'],positive=false)=>`<div class="ws-fields">${labels.map((l,i)=>field(l,`${path}.${i}`,'any',positive?'0.1':'-1000')).join('')}</div>`;
+  function stockRotated90(s=setup){
+    const v=s.vises?.find(x=>x.id===(s.stock?.holding?.vise_id||activeVise))||s.vises?.[0];
+    const yaw=Number(s.stock?.pose?.yaw_degrees??v?.jaws?.fixed?.pose?.yaw_degrees??0);
+    const norm=((yaw%180)+180)%180;
+    return Math.abs(norm-90)<45;
+  }
+  function stockDimsFields(){
+    const rot=stockRotated90(setup);
+    const [ix,iy]=rot?[1,0]:[0,1];
+    const clampAxis=rot?'X':'Y', jawAxis=rot?'Y':'X';
+    return `<div class="ws-fields">${field('Width X',`stock.size.${ix}`,'any','0.1')}${field('Length Y',`stock.size.${iy}`,'any','0.1')}${field('Height Z','stock.size.2','any','0.1')}</div><p class="fine">Clamped along ${clampAxis} (${esc(number(setup.stock.size[1]))} mm between jaws) · ${esc(number(setup.stock.size[0]))} mm along ${jawAxis} jaw face.</p>`;
+  }
   function currentVise(){const index=Math.max(0,setup.vises.findIndex(v=>v.id===activeVise));return [setup.vises[index],index]}
   function steps(){return journey==='stock'?['stock','adjustable','check']:['fixed','indicate','stock','adjustable','check']}
   function fields(){
@@ -268,8 +289,8 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       const preparation=releasedForJog?'':indicationPreparation(locked);
       html+=liveIndication(v,reading,releasedForJog,fixtureCatalog.smooth_insert.support_height_mm,setup.machine_from_plate?.yaw_degrees||0,aboveInsert,preparation,machining);
     }
-    else if(['fixed','indicate','adjustable','planning'].includes(step))html+=v?fixtureControls(v,index,fixtureCatalog,mounts,picking,step,planningSize??setup.stock.size,stockPlaced(),locked,simulator):'<p>Add a jaw pair in Settings to begin.</p>';
-    if(step==='stock')html+=`<div class="ws-label">Dimensions · mm</div>${triple('stock.size',['Width X','Length Y','Height Z'],true)}${holdingControls(setup,contact,'stock')}${machining?'':`<details><summary>Material & manual placement</summary><label for="ws-material">Material</label><input id="ws-material" value="${esc(setup.stock.material)}"><label><input type="checkbox" id="ws-example" ${setup.stock.example?'checked':''}> Example stock</label>${triple('stock.pose.position')}${field('XY angle °','stock.pose.yaw_degrees','any','-360','360')}${field('Placement ± mm','stock.placement_uncertainty_mm','any','0','50')}</details>`}`;
+    else if(['fixed','indicate','adjustable','planning'].includes(step))html+=v?fixtureControls(v,index,fixtureCatalog,mounts,picking,step,planningSize??setup.stock.size,stockPlaced(),locked,simulator,stockRotated90(setup)):'<p>Add a jaw pair in Settings to begin.</p>';
+    if(step==='stock')html+=`<div class="ws-label">Dimensions (Machine X × Y × Z) · mm</div>${stockDimsFields()}${holdingControls(setup,contact,'stock')}${machining?'':`<details><summary>Material & manual placement</summary><label for="ws-material">Material</label><input id="ws-material" value="${esc(setup.stock.material)}"><label><input type="checkbox" id="ws-example" ${setup.stock.example?'checked':''}> Example stock</label>${triple('stock.pose.position')}${field('XY angle °','stock.pose.yaw_degrees','any','-360','360')}${field('Placement ± mm','stock.placement_uncertainty_mm','any','0','50')}</details>`}`;
     if(step==='check'){
       html+=holdingControls(setup,contact,'check',simulator);
       if(machining && contact?.valid && stockPlaced()){
@@ -423,6 +444,12 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     const sequence=steps(),index=sequence.indexOf(step);
     if(index<sequence.length-1)await goStep(sequence[index+1]);
   }
+  function effectiveSceneSetup(s=setup){
+    if(liveWorkOrigin && s===setup && !dirty){
+      return {...s, work_origin: liveWorkOrigin, work_origin_probed: true};
+    }
+    return s;
+  }
   function spindlePlatePosition(status){
     const report=status?.report;
     if(!status?.connected||status.stale||!report)return null;
@@ -433,11 +460,19 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       const r=(p.yaw_degrees||0)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
       return [c*dx+s*dy,-s*dx+c*dy,mpos[2]-p.position[2]];
     }
+    if(livePlateTransform?.pose&&Array.isArray(mpos)&&mpos.length>=3&&mpos.every(Number.isFinite)){
+      const p=livePlateTransform.pose;
+      const dx=mpos[0]-p.position[0],dy=mpos[1]-p.position[1];
+      const r=(p.yaw_degrees||0)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
+      const liveTlo=Array.isArray(report.tool)&&Number.isFinite(report.tool[1])?report.tool[1]:livePlateTransform.reference_tlo_mm;
+      const refTlo=Number.isFinite(livePlateTransform.reference_tlo_mm)?livePlateTransform.reference_tlo_mm:liveTlo;
+      return [c*dx+s*dy,-s*dx+c*dy,mpos[2]-p.position[2]-(liveTlo-refTlo)];
+    }
     const wpos=report.work_position;
-    if((simulator||machining)&&setup.work_origin&&Array.isArray(wpos)&&wpos.length>=3&&wpos.every(Number.isFinite)){
-      const o=setup.work_origin;
-      const r=(o.yaw_degrees||0)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
-      return [o.position[0]+c*wpos[0]-s*wpos[1],o.position[1]+s*wpos[0]+c*wpos[1],o.position[2]+wpos[2]];
+    const wo=liveWorkOrigin||setup.work_origin;
+    if((simulator||machining)&&wo&&Array.isArray(wpos)&&wpos.length>=3&&wpos.every(Number.isFinite)){
+      const r=(wo.yaw_degrees||0)*Math.PI/180,c=Math.cos(r),s=Math.sin(r);
+      return [wo.position[0]+c*wpos[0]-s*wpos[1],wo.position[1]+s*wpos[0]+c*wpos[1],wo.position[2]+wpos[2]];
     }
     if(Array.isArray(mpos)&&mpos.length>=3&&mpos.every(Number.isFinite)){
       const [w,h,t]=setup.plate.size;
@@ -445,12 +480,28 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     }
     return null;
   }
-  function syncSpindle(status){scene.setSpindlePosition?.(spindlePlatePosition(status),status?.report?.state||'Idle')}
+  function liveToolSpecFor(status){
+    const num=status?.report?.tool?.[0];
+    if(num==null||!Number.isFinite(Number(num)))return null;
+    if(Number(num)===999990){
+      return {number:999990,kind:'probe',diameter_mm:setup?.probe?.tip_diameter_mm||2,stickout_mm:setup?.probe?.stem_length_mm||22};
+    }
+    const lib=hooks.getToolLibrary?.()||[];
+    const def=Array.isArray(lib)?lib.find(t=>Number(t.number)===Number(num)):null;
+    if(def)return def;
+    return {number:Number(num),kind:'endmill',diameter_mm:6.35,flute_length_mm:16,stickout_mm:24,holder_diameter_mm:19};
+  }
+  function syncSpindle(status,force=false){
+    if(!force && simulateMode && cutSim?.controlsSpindle?.())return;
+    scene.setSpindlePosition?.(spindlePlatePosition(status),status?.report?.state||'Idle',true,liveToolSpecFor(status));
+  }
   function stockStats(s,preview=false){
     const szEl=$('#ws-stock-size');
     if(szEl){
-      szEl.textContent=s.stock.size.map(number).join(' × ');
-      if(!simulateMode&&szEl.previousElementSibling)szEl.previousElementSibling.textContent=preview?'PREVIEW STOCK SIZE':'STOCK SIZE';
+      const rot=stockRotated90(s);
+      const disp=rot?[s.stock.size[1],s.stock.size[0],s.stock.size[2]]:s.stock.size;
+      szEl.textContent=disp.map(number).join(' × ');
+      if(!simulateMode&&szEl.previousElementSibling)szEl.previousElementSibling.textContent=preview?'PREVIEW STOCK (X × Y × Z)':'STOCK SIZE (X × Y × Z)';
     }
     const posEl=$('#ws-stock-pos');
     if(posEl){
@@ -458,7 +509,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       if(posEl.previousElementSibling)posEl.previousElementSibling.textContent=preview?'PREVIEW BOTTOM CENTER / PLATE':'BOTTOM CENTER / PLATE';
     }
   }
-  function update(){dirty=hasChanges();previewCandidate=null;$('.ws-scale').textContent=view==='perspective'?'Drag to orbit · Scroll to zoom':'Scroll to zoom · Right-drag to pan';scene.update(setup);scene.setMounts?.(mounts);syncSpindle(machineStatus);cutSim.syncSetup?.();$('#ws-revision').textContent=`Revision ${setup.revision}${dirty?' · Unsaved changes':''}`;$('#ws-revision').className=dirty?'ws-dirty':'';stockStats(setup);$('.ws-name').textContent=setup.name;$('#ws-fixture-legend').innerHTML='<span><i class="ws-key ws-fixed-key"></i>Fixed jaw</span><span><i class="ws-key ws-adjustable-key"></i>Adjustable jaw</span>';$('#ws-stock-legend').innerHTML=`<i class="ws-key ws-stock-key"></i>${setup.stock.example?'Example stock':'Stock'}`;controlState()}
+  function update(){dirty=hasChanges();previewCandidate=null;$('.ws-scale').textContent=view==='perspective'?'Drag to orbit · Scroll to zoom':'Scroll to zoom · Right-drag to pan';scene.update(effectiveSceneSetup());scene.setMounts?.(mounts);syncSpindle(machineStatus);cutSim.syncSetup?.();$('#ws-revision').textContent=`Revision ${setup.revision}${dirty?' · Unsaved changes':''}`;$('#ws-revision').className=dirty?'ws-dirty':'';stockStats(setup);$('.ws-name').textContent=setup.name;$('#ws-fixture-legend').innerHTML='<span><i class="ws-key ws-fixed-key"></i>Fixed jaw</span><span><i class="ws-key ws-adjustable-key"></i>Adjustable jaw</span>';$('#ws-stock-legend').innerHTML=`<i class="ws-key ws-stock-key"></i>${setup.stock.example?'Example stock':'Stock'}`;controlState()}
   async function previewJaws(args={}, draft=setup){
     const result=await api('/workspace/jaws/preview','POST',{setup:draft,...args});
     setup=result.setup;
@@ -486,7 +537,8 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   host.addEventListener('input',event=>{
     const input=event.target;
     if(input.id.startsWith('ws-search-stock-')){
-      planningSize=[0,1,2].map(i=>$('#ws-search-stock-'+i).value);
+      const vals=[0,1,2].map(i=>$('#ws-search-stock-'+i).value);
+      planningSize=stockRotated90(setup)?[vals[1],vals[0],vals[2]]:vals;
       alternatives=null;
       $('#ws-candidates').replaceChildren();
       update();
@@ -698,7 +750,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     if(b.id==='ws-save')action(saveSetup);
     if(b.id==='ws-revert')action(async()=>{finishPicking();setup=await api('/workspace');saved=clone(setup);activeVise=setup.vises.some(v=>v.id===activeVise)?activeVise:setup.vises[0]?.id;changed();await loadPlate();await statuses();if(liveSweep && step==='indicate' && activeVise){await readIndication();fields()}});
     if(b.id==='ws-export')saveFile('cncdeck-workspace.json',setup);
-    if(b.id==='ws-origin'){const p=setup.stock.pose,r=p.yaw_degrees*Math.PI/180,x=-setup.stock.size[0]/2,y=-setup.stock.size[1]/2;setup.work_origin={position:[p.position[0]+Math.cos(r)*x-Math.sin(r)*y,p.position[1]+Math.sin(r)*x+Math.cos(r)*y,p.position[2]+setup.stock.size[2]],yaw_degrees:p.yaw_degrees};fields();changed()}
+    if(b.id==='ws-origin'){const p=setup.stock.pose,rot=stockRotated90(setup),hx=(rot?setup.stock.size[1]:setup.stock.size[0])/2,hy=(rot?setup.stock.size[0]:setup.stock.size[1])/2;setup.work_origin={position:[p.position[0]-hx,p.position[1]-hy,p.position[2]+setup.stock.size[2]],yaw_degrees:0};fields();changed()}
     if(b.id==='ws-add-vise'&&setup.vises.length<8){const v=clone(setup.vises[0]||{id:'',catalog_id:'smw-hobby-gen3-m6',pose:{position:[153,111,17.8],yaw_degrees:0},opening_mm:80,width_mm:128,support_height_mm:25.4,jaw_height_mm:4.57,base_depth_mm:50,visual:{model_id:'',offset:[0,0,0],rotation_degrees:[0,0,0]},jaws:{reference:{inset_from_ledge_mm:null,contact_height_mm:28.4,sample_span_mm:60,description:'Unverified insert geometry'},adjustable_inset_mm:null}});v.id='vise-'+Date.now();v.mounting=null;v.jaws.registration=null;v.jaws.registration_history=[];for(const kind of ['fixed','adjustable'])v.jaws[kind]={pose:{position:[153,kind==='fixed'?151:71,17.8],yaw_degrees:0},mounted:false,bolt_holes:['',''],pin_holes:['',''],slot_offset_mm:0,needs_physical_reposition:false};setup.vises.push(v);activeVise=v.id;action(()=>previewJaws());}
     if(b.dataset.removeVise!==undefined){const removed=setup.vises.splice(Number(b.dataset.removeVise),1)[0];if(picking?.startsWith(removed.id+':')){picking=null;scene.pickHoles?.(null)}activeVise=setup.vises[0]?.id;action(()=>previewJaws());}
     if(b.dataset.downloadModel)action(async()=>{await api('/workspace/models/download','POST',{catalog_id:b.dataset.downloadModel});await loadModels()});

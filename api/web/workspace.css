@@ -97,6 +97,7 @@
 .ws-hm-ok{background:#22c55e}
 .ws-hm-gouge{background:#ef4444}
 .ws-hm-uncut{background:#3b82f6}
+.ws-hm-cad{background:rgba(226,245,255,.22);border:1.5px solid #f8fafc;box-sizing:border-box}
 .ws-cutsim-cad-summary{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .ws-playback-bar{display:flex;align-items:center;gap:12px;padding:12px 14px;background:#111113;border:1px solid var(--line);border-radius:8px;margin:12px 0}
 .ws-playback-bar button{min-width:92px;min-height:36px;padding:6px 12px}
@@ -233,8 +234,14 @@
 }
 .ws-hud-frame{
   font:11px var(--mono);
+  font-variant-numeric:tabular-nums;
   color:#e4dfd8;
   white-space:nowrap;
+  flex:0 0 245px;
+  width:245px;
+  text-align:right;
+  overflow:hidden;
+  text-overflow:ellipsis;
 }
 .ws-hud-live-badge{
   font:700 10px var(--mono);
@@ -908,12 +915,19 @@
 .ws-prog-tools {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
 }
 .ws-prog-tools .badge {
   font-size: 10px;
-  padding: 4px 8px;
+  padding: 3px 8px;
   text-decoration: none;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  text-align: left;
+  box-sizing: border-box;
 }
 .ws-prog-handoff {
   margin-top: 2px;
@@ -944,4 +958,12 @@
   margin-bottom: 10px;
   display: grid;
   gap: 8px;
+}
+.ws-fallback-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ws-fallback-tool-grid[hidden] {
+  display: none;
 }

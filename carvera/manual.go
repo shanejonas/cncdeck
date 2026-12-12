@@ -153,7 +153,14 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				c.release()
+			}
+		}
+		defer release()
 		run, cancel := context.WithTimeout(c.ctx, limit)
 		defer cancel()
 		if c.transition(record.ID, "running", action, nil) != nil {
@@ -164,6 +171,7 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 		if err != nil {
 			state, detail = outcome(err), err.Error()
 		}
+		release()
 		_ = c.transition(record.ID, state, detail, nil)
 	}()
 	return record, nil

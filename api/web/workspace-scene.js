@@ -4,7 +4,7 @@ import {OrbitControls} from './vendor/OrbitControls.js';
 export function createScene(host, fixtures) {
   let renderer;
   try { renderer=new THREE.WebGLRenderer({antialias:true,alpha:false,preserveDrawingBuffer:true}); }
-  catch { host.insertAdjacentHTML('afterbegin','<p class="ws-canvas-fallback">WebGL 2 is unavailable. Setup fields and dimension tables remain available.</p>'); return {update(){},view(){},dispose(){},plan(){},measurement(){},preflight(){},drawToolpath(){},setSpindlePosition(){},renderDexelStock(){},clearDexelStock(){},renderForceToolpath(){},clearForceToolpath(){},highlightForceMove(){},renderSurfaceMapOverlay(){},clearSurfaceMapOverlay(){},renderSurfaceGridPreview(){},clearSurfaceGridPreview(){},onMovePick(){},animateStockFlip(_,cb){cb?.()},showModel(){throw new Error('CAD viewing requires WebGL 2. Original model remains cached.')}}; }
+  catch { host.insertAdjacentHTML('afterbegin','<p class="ws-canvas-fallback">WebGL 2 is unavailable. Setup fields and dimension tables remain available.</p>'); return {update(){},view(){},dispose(){},plan(){},measurement(){},preflight(){},drawToolpath(){},setSpindlePosition(){},renderDexelStock(){},clearDexelStock(){},renderCadTarget(){},clearCadTarget(){},renderForceToolpath(){},clearForceToolpath(){},highlightForceMove(){},renderSurfaceMapOverlay(){},clearSurfaceMapOverlay(){},renderSurfaceGridPreview(){},clearSurfaceGridPreview(){},onMovePick(){},animateStockFlip(_,cb){cb?.()},showModel(){throw new Error('CAD viewing requires WebGL 2. Original model remains cached.')}}; }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio,2));renderer.setClearColor(0x101012);
   renderer.outputColorSpace=THREE.SRGBColorSpace;host.prepend(renderer.domElement);
   const scene=new THREE.Scene();
@@ -12,10 +12,10 @@ export function createScene(host, fixtures) {
   const light=new THREE.DirectionalLight(0xffffff,3.1);light.position.set(100,-140,400);scene.add(light);
   const fill=new THREE.DirectionalLight(0x8baec6,1.4);fill.position.set(400,350,240);scene.add(fill);
   const world=new THREE.Group();scene.add(world);
-  let camera,controls,setup,currentView='perspective',planGroup=new THREE.Group(),modelGroup=null,fitGroup=new THREE.Group(),programGroup=new THREE.Group(),forceGroup=new THREE.Group(),highlightGroup=new THREE.Group(),spindleGroup=new THREE.Group(),dexelGroup=new THREE.Group(),surfaceMapGroup=new THREE.Group(),surfaceGridPreviewGroup=new THREE.Group(),stockGroup=null,plateModel=null,viseModel=null,insertModel=null,holeCallback=null,movePickCallback=null,mountStatuses=[],pointerStart=null;
-  let spindleRig=null,lastSpindlePos=null,lastSpindleState=null,dexelState=null,forceMoveStats=[],highlightedMoveIndex=-1,flipAnimFrame=null;
+  let camera,controls,setup,currentView='perspective',planGroup=new THREE.Group(),modelGroup=null,fitGroup=new THREE.Group(),programGroup=new THREE.Group(),forceGroup=new THREE.Group(),highlightGroup=new THREE.Group(),spindleGroup=new THREE.Group(),dexelGroup=new THREE.Group(),cadTargetGroup=new THREE.Group(),surfaceMapGroup=new THREE.Group(),surfaceGridPreviewGroup=new THREE.Group(),stockGroup=null,stockMesh=null,plateModel=null,viseModel=null,insertModel=null,holeCallback=null,movePickCallback=null,mountStatuses=[],pointerStart=null;
+  let spindleRig=null,lastSpindlePos=null,lastSpindleState=null,lastSpindleToolKey='',lastSpindleToolSpec=null,dexelState=null,cadTargetState=null,forceMoveStats=[],highlightedMoveIndex=-1,flipAnimFrame=null;
   scene.add(planGroup);
-  scene.add(fitGroup,programGroup,forceGroup,highlightGroup,spindleGroup,dexelGroup,surfaceMapGroup,surfaceGridPreviewGroup);
+  scene.add(fitGroup,programGroup,forceGroup,highlightGroup,spindleGroup,dexelGroup,cadTargetGroup,surfaceMapGroup,surfaceGridPreviewGroup);
   const holeGroup=new THREE.Group();scene.add(holeGroup);
   const target=new THREE.Vector3(153,111,20);
   const labelLayer=document.createElement('div');labelLayer.className='ws-jaw-labels';host.append(labelLayer);
@@ -116,7 +116,7 @@ export function createScene(host, fixtures) {
       text(g,label,[0,0,sz+7],'#e0dbd3',8.5);
     }
   }
-  function update(s){setup=s;labelLayer.replaceChildren();jawLabels=[];stockGroup=null;host.dataset.insertGeometry=s.vises.some(v=>v.jaws?.insert_profile)?(insertModel?'vendor-cad':'nominal-fallback'):'unspecified';host.dataset.plateGeometry=plateModel&&s.plate.visual.model_id?'vendor-cad':'simplified';clear(world);const [w,h,t]=s.plate.size;
+  function update(s){setup=s;labelLayer.replaceChildren();jawLabels=[];stockGroup=null;stockMesh=null;host.dataset.insertGeometry=s.vises.some(v=>v.jaws?.insert_profile)?(insertModel?'vendor-cad':'nominal-fallback'):'unspecified';host.dataset.plateGeometry=plateModel&&s.plate.visual.model_id?'vendor-cad':'simplified';clear(world);const [w,h,t]=s.plate.size;
     for(let x=-60;x<=w+60;x+=20)line(world,[[x,-60,-1],[x,h+60,-1]],0x343437,.55);
     for(let y=-60;y<=h+60;y+=20)line(world,[[-60,y,-1],[w+60,y,-1]],0x343437,.55);
     const shape=new THREE.Shape();shape.moveTo(0,0);shape.lineTo(w,0);shape.lineTo(w,h-20);shape.lineTo(w-20,h-20);shape.lineTo(w-20,h);shape.lineTo(0,h);shape.closePath();
@@ -127,14 +127,15 @@ export function createScene(host, fixtures) {
     if(plateModel&&s.plate.visual.model_id){plate.visible=false;holeMesh.visible=false;const group=new THREE.Group();group.position.set(...s.plate.visual.offset);group.rotation.set(...s.plate.visual.rotation_degrees.map(v=>v*Math.PI/180));world.add(group);for(const m of plateModel.meshes){const geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.Float32BufferAttribute(m.positions,3));geo.setIndex(m.indices);geo.computeVertexNormals();group.add(new THREE.Mesh(geo,mat(0x9b9b99,.5,.5)))}}
     s.vises.forEach(drawVise);
     (s.fixtures||[]).forEach(drawFixtureItem);
-    if(!s.stock.removed_for_setup){stockGroup=new THREE.Group();stockGroup.position.set(...s.stock.pose.position);stockGroup.rotation.z=s.stock.pose.yaw_degrees*Math.PI/180;world.add(stockGroup);box(stockGroup,s.stock.size,[0,0,s.stock.size[2]/2],0xc6a369);
+    if(!s.stock.removed_for_setup){stockGroup=new THREE.Group();stockGroup.position.set(...s.stock.pose.position);stockGroup.rotation.z=s.stock.pose.yaw_degrees*Math.PI/180;world.add(stockGroup);stockMesh=box(stockGroup,s.stock.size,[0,0,s.stock.size[2]/2],0xc6a369);
     const [sx,sy,sz]=s.stock.size;
     line(stockGroup,[[-sx/2,-sy/2-9,sz+1],[sx/2,-sy/2-9,sz+1]],0xd1b57e);text(stockGroup,`${sx.toFixed(1)} mm`,[0,-sy/2-18,sz+1],'#e2c58d',18);
     text(stockGroup,`${sy.toFixed(1)} mm`,[sx/2+23,0,sz],'#e2c58d',18);
-    if(dexelGroup.children.length>0)stockGroup.visible=false;}
+    if(dexelGroup.children.length>0)stockGroup.visible=false;
+    else if(cadTargetState)setStockTranslucent(true);}
     const origin=new THREE.Group();origin.position.set(...s.work_origin.position);origin.position.z+=.3;origin.rotation.z=s.work_origin.yaw_degrees*Math.PI/180;world.add(origin);axes(origin,[0,0,0],24);text(world,'PLATE 0,0',[0,-17,0],'#aaa6a0',11);
     text(world,`${w} × ${h} mm · M6 / ${pitch} mm`,[w/2,-32,0],'#b2aca4',16);
-    target.set(w/2,h/2,20);drawHoles();if(lastSpindlePos)setSpindlePosition(lastSpindlePos,lastSpindleState,false);render();
+    target.set(w/2,h/2,20);drawHoles();if(lastSpindlePos)setSpindlePosition(lastSpindlePos,lastSpindleState,false,lastSpindleToolSpec);render();
   }
   function spindleColorFor(machineState){
     if(machineState==='Idle')return 0x34d399;
@@ -143,21 +144,113 @@ export function createScene(host, fixtures) {
     if(machineState==='Tool')return 0x5ec2e8;
     return 0xedc46a;
   }
-  function ensureSpindleRig(){
-    if(spindleRig)return spindleRig;
+  function normalizeSpindleTool(toolSpec){
+    if(!toolSpec||typeof toolSpec!=='object'){
+      return {isProbe:false,kind:'endmill',dia:6.35,shankDia:6.35,loc:16,stickout:24,holderDia:19};
+    }
+    const num=Number(toolSpec.number);
+    const kind=String(toolSpec.kind||'').toLowerCase();
+    const isProbe=num===999990||kind==='probe'||kind==='touch_probe';
+    if(isProbe){
+      const ballDia=Number(toolSpec.diameter_mm)>0?Number(toolSpec.diameter_mm):2.0;
+      const stickout=Number(toolSpec.stickout_mm)>10?Number(toolSpec.stickout_mm):22.0;
+      return {isProbe:true,kind:'probe',dia:ballDia,shankDia:Math.max(1.2,ballDia*0.7),loc:ballDia,stickout,holderDia:30};
+    }
+    const dia=Math.max(0.4,Math.min(25,Number(toolSpec.diameter_mm)||6.35));
+    const stickout=Math.max(6,Math.min(90,Number(toolSpec.stickout_mm)||Math.max(19,dia*3.5)));
+    const loc=Math.max(2,Math.min(stickout,Number(toolSpec.flute_length_mm)||Math.min(stickout,dia*3)));
+    const shankDia=Math.max(dia,Math.min(10,Number(toolSpec.shank_diameter_mm)||(dia<=3.2?3.175:dia<=6.4?6.35:dia)));
+    const holderDia=Math.max(shankDia+4,Math.min(34,Number(toolSpec.holder_diameter_mm)||19));
+    return {isProbe:false,kind:kind||'endmill',dia,shankDia,loc,stickout,holderDia};
+  }
+  function ensureSpindleRig(toolSpec){
+    const spec=normalizeSpindleTool(toolSpec);
+    const key=`${spec.isProbe?1:0}:${spec.kind}:${spec.dia.toFixed(2)}:${spec.shankDia.toFixed(2)}:${spec.loc.toFixed(2)}:${spec.stickout.toFixed(2)}:${spec.holderDia.toFixed(1)}`;
+    if(spindleRig && lastSpindleToolKey===key)return spindleRig;
+    if(spindleRig){
+      clear(spindleGroup);
+      spindleRig=null;
+    }
+    lastSpindleToolKey=key;
     const root=new THREE.Group();
-    const tipMat=new THREE.MeshStandardMaterial({color:0x34d399,emissive:0x34d399,emissiveIntensity:.45,transparent:true,opacity:.85,roughness:.3,metalness:.35});
-    const tipGeo=new THREE.ConeGeometry(3.2,16,20);tipGeo.rotateX(-Math.PI/2);
-    const tip=new THREE.Mesh(tipGeo,tipMat);tip.position.z=8;root.add(tip);
-    const colletMat=new THREE.MeshStandardMaterial({color:0x4b4f56,emissive:0x34d399,emissiveIntensity:.14,transparent:true,opacity:.78,roughness:.38,metalness:.65});
-    const colletGeo=new THREE.CylinderGeometry(7.5,5.5,14,16);colletGeo.rotateX(Math.PI/2);
-    const collet=new THREE.Mesh(colletGeo,colletMat);collet.position.z=23;root.add(collet);
-    const bodyMat=new THREE.MeshStandardMaterial({color:0x2b2d32,transparent:true,opacity:.58,roughness:.45,metalness:.55});
-    const bodyGeo=new THREE.CylinderGeometry(13,13,28,24);bodyGeo.rotateX(Math.PI/2);
-    const body=new THREE.Mesh(bodyGeo,bodyMat);body.position.z=44;root.add(body);
+    const tipMat=new THREE.MeshStandardMaterial({color:spec.isProbe?0xef4444:0xd8b96a,emissive:0x34d399,emissiveIntensity:.18,roughness:.28,metalness:.72});
+    const shankMat=new THREE.MeshStandardMaterial({color:0x8e959e,roughness:.32,metalness:.78});
+    const colletMat=new THREE.MeshStandardMaterial({color:0x3c4149,emissive:0x34d399,emissiveIntensity:.12,roughness:.42,metalness:.68});
+    const bodyMat=new THREE.MeshStandardMaterial({color:0x2b2d32,transparent:true,opacity:.56,roughness:.45,metalness:.55});
     const ringMat=new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:.92});
-    const ring=new THREE.Mesh(new THREE.TorusGeometry(13.2,.9,10,32),ringMat);ring.position.z=32;root.add(ring);
-    const laserMat=new THREE.LineBasicMaterial({color:0x34d399,transparent:true,opacity:.78,depthTest:false});
+
+    const r=spec.dia*0.5;
+    const sr=spec.shankDia*0.5;
+    const hr=spec.holderDia*0.5;
+    const nutH=spec.isProbe?24:14;
+    const spindleR=Math.max(hr+5,21);
+
+    if(spec.isProbe){
+      const ball=new THREE.Mesh(new THREE.SphereGeometry(r,16,12),tipMat);
+      ball.position.z=r;
+      root.add(ball);
+      const stemLen=Math.max(2,spec.stickout-r);
+      const stemGeo=new THREE.CylinderGeometry(sr,sr,stemLen,16);stemGeo.rotateX(Math.PI/2);
+      const stem=new THREE.Mesh(stemGeo,shankMat);
+      stem.position.z=r+stemLen*0.5;
+      root.add(stem);
+      const probeBodyGeo=new THREE.CylinderGeometry(hr,hr,nutH,24);probeBodyGeo.rotateX(Math.PI/2);
+      const probeBody=new THREE.Mesh(probeBodyGeo,colletMat);
+      probeBody.position.z=spec.stickout+nutH*0.5;
+      root.add(probeBody);
+    }else{
+      // Cutting flute section from Z=0 up to flute_length_mm.
+      if(spec.kind==='ballnose'){
+        const ball=new THREE.Mesh(new THREE.SphereGeometry(r,18,12),tipMat);
+        ball.position.z=r;
+        root.add(ball);
+        const cylLen=Math.max(0.5,spec.loc-r);
+        const cylGeo=new THREE.CylinderGeometry(r,r,cylLen,20);cylGeo.rotateX(Math.PI/2);
+        const cyl=new THREE.Mesh(cylGeo,tipMat);
+        cyl.position.z=r+cylLen*0.5;
+        root.add(cyl);
+      }else if(spec.kind==='drill'||spec.kind==='chamfer'||spec.kind==='vbit'){
+        const coneH=Math.min(spec.loc,spec.kind==='drill'?r*0.75:r);
+        const coneGeo=new THREE.ConeGeometry(r,coneH,20);coneGeo.rotateX(-Math.PI/2);
+        const cone=new THREE.Mesh(coneGeo,tipMat);
+        cone.position.z=coneH*0.5;
+        root.add(cone);
+        const cylLen=spec.loc-coneH;
+        if(cylLen>0.3){
+          const cylGeo=new THREE.CylinderGeometry(r,r,cylLen,20);cylGeo.rotateX(Math.PI/2);
+          const cyl=new THREE.Mesh(cylGeo,tipMat);
+          cyl.position.z=coneH+cylLen*0.5;
+          root.add(cyl);
+        }
+      }else{
+        const fluteGeo=new THREE.CylinderGeometry(r,r,spec.loc,20);fluteGeo.rotateX(Math.PI/2);
+        const flute=new THREE.Mesh(fluteGeo,tipMat);
+        flute.position.z=spec.loc*0.5;
+        root.add(flute);
+      }
+      // Unfluted shank from flute_length_mm up to stickout_mm (collet nut face).
+      const shankLen=spec.stickout-spec.loc;
+      if(shankLen>0.3){
+        const shankGeo=new THREE.CylinderGeometry(sr,sr,shankLen,18);shankGeo.rotateX(Math.PI/2);
+        const shank=new THREE.Mesh(shankGeo,shankMat);
+        shank.position.z=spec.loc+shankLen*0.5;
+        root.add(shank);
+      }
+      // ER11 / Carvera Air collet nut starting at exact stickout_mm above cutter tip.
+      const colletGeo=new THREE.CylinderGeometry(hr,hr*0.92,nutH,20);colletGeo.rotateX(Math.PI/2);
+      const collet=new THREE.Mesh(colletGeo,colletMat);
+      collet.position.z=spec.stickout+nutH*0.5;
+      root.add(collet);
+    }
+
+    // Spindle nose / housing above collet nut.
+    const bodyZ=spec.stickout+nutH;
+    const bodyH=30;
+    const bodyGeo=new THREE.CylinderGeometry(spindleR,spindleR*0.94,bodyH,24);bodyGeo.rotateX(Math.PI/2);
+    const body=new THREE.Mesh(bodyGeo,bodyMat);body.position.z=bodyZ+bodyH*0.5;root.add(body);
+    const ring=new THREE.Mesh(new THREE.TorusGeometry(spindleR+0.4,.85,10,32),ringMat);ring.position.z=bodyZ+4;root.add(ring);
+
+    const laserMat=new THREE.LineBasicMaterial({color:0x34d399,transparent:true,opacity:.72,depthTest:false});
     const laserGeo=new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0),new THREE.Vector3(0,0,-20)]);
     const laser=new THREE.Line(laserGeo,laserMat);root.add(laser);
     const reticle=new THREE.Group();
@@ -168,10 +261,10 @@ export function createScene(host, fixtures) {
     ]);
     reticle.add(new THREE.LineSegments(crossGeo,crossMat));
     const reticleRingMat=new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:.85,side:THREE.DoubleSide,depthTest:false});
-    reticle.add(new THREE.Mesh(new THREE.RingGeometry(3.2,4.1,24),reticleRingMat));
+    reticle.add(new THREE.Mesh(new THREE.RingGeometry(Math.max(2.2,r),Math.max(3.1,r+0.9),24),reticleRingMat));
     root.add(reticle);
     spindleGroup.add(root);
-    spindleRig={root,tipMat,colletMat,ringMat,laser,laserMat,reticle,crossMat,reticleRingMat};
+    spindleRig={root,tipMat,colletMat,ringMat,laser,laserMat,reticle,crossMat,reticleRingMat,isProbe:spec.isProbe};
     return spindleRig;
   }
   function stockPlateAABB(){
@@ -198,20 +291,23 @@ export function createScene(host, fixtures) {
     const lx=dx*c-dy*s,ly=dx*s+dy*c;
     return Math.abs(lx)<=aabb.rawSize[0]*0.5+0.05 && Math.abs(ly)<=aabb.rawSize[1]*0.5+0.05;
   }
-  function setSpindlePosition(plateVec3,machineState='Idle',shouldRender=true){
+  function setSpindlePosition(plateVec3,machineState='Idle',shouldRender=true,toolSpec=null){
     if(!Array.isArray(plateVec3)||plateVec3.length<3||!plateVec3.every(Number.isFinite)){
-      lastSpindlePos=null;lastSpindleState=null;
+      lastSpindlePos=null;lastSpindleState=null;lastSpindleToolSpec=null;
       if(spindleRig){spindleRig.root.visible=false}
       if(shouldRender&&camera)render();
       return;
     }
     lastSpindlePos=[plateVec3[0],plateVec3[1],plateVec3[2]];
     lastSpindleState=machineState;
-    const rig=ensureSpindleRig();
+    lastSpindleToolSpec=toolSpec||lastSpindleToolSpec;
+    const rig=ensureSpindleRig(lastSpindleToolSpec);
     const hex=spindleColorFor(machineState);
     rig.root.visible=true;
     rig.root.position.set(plateVec3[0],plateVec3[1],plateVec3[2]);
-    rig.tipMat.color.setHex(hex);rig.tipMat.emissive.setHex(hex);
+    if(!rig.isProbe){
+      rig.tipMat.emissive.setHex(hex);
+    }
     rig.colletMat.emissive.setHex(hex);
     rig.ringMat.color.setHex(hex);
     rig.laserMat.color.setHex(hex);
@@ -223,7 +319,10 @@ export function createScene(host, fixtures) {
     if(stockBox && pointInsideStockXY(plateVec3[0],plateVec3[1],stockBox) && plateVec3[2]>=stockBox.bottomZ-0.5){
       hitZ=Math.min(plateVec3[2],stockBox.topZ);
     }
-    const dropZ=hitZ-plateVec3[2];
+    const dropZ=Math.min(0,hitZ-plateVec3[2]);
+    const showGuide=dropZ<-0.5;
+    rig.laser.visible=showGuide;
+    rig.reticle.visible=showGuide;
     const pos=rig.laser.geometry.attributes.position;
     pos.setXYZ(0,0,0,0);
     pos.setXYZ(1,0,0,dropZ);
@@ -280,6 +379,102 @@ export function createScene(host, fixtures) {
       }catch{return null}
     }
     return null;
+  }
+  function setStockTranslucent(translucent){
+    if(!stockMesh?.material)return;
+    stockMesh.material.transparent=!!translucent;
+    stockMesh.material.opacity=translucent?0.30:1.0;
+    stockMesh.material.depthWrite=!translucent;
+    stockMesh.material.needsUpdate=true;
+  }
+  function clearCadTarget(shouldRender=true){
+    clear(cadTargetGroup);
+    cadTargetState=null;
+    setStockTranslucent(false);
+    if(shouldRender&&camera)render();
+  }
+  function renderCadTarget(meshData,pose,opts={}){
+    const meshes=Array.isArray(meshData?.meshes)?meshData.meshes:(Array.isArray(meshData)?meshData:[]);
+    if(!meshes.length||!pose||!Array.isArray(pose.position)||pose.position.length<3){
+      clearCadTarget(true);
+      return;
+    }
+    const mode=opts.mode||'heatmap';
+    const meshKey=String(opts.meshKey||meshes.length);
+    if(!cadTargetState||cadTargetState.meshKey!==meshKey){
+      clear(cadTargetGroup);
+      const root=new THREE.Group();
+      const fillMat=new THREE.MeshStandardMaterial({
+        color:0xe2f5ff,
+        metalness:0.12,
+        roughness:0.42,
+        transparent:true,
+        opacity:0.24,
+        depthWrite:false,
+        side:THREE.DoubleSide,
+        polygonOffset:true,
+        polygonOffsetFactor:-1,
+        polygonOffsetUnits:-1,
+      });
+      const edgeMat=new THREE.LineBasicMaterial({
+        color:0xf8fafc,
+        transparent:true,
+        opacity:0.72,
+        depthTest:false,
+      });
+      const fillMeshes=[];
+      const edgeLines=[];
+      for(const m of meshes){
+        if(!Array.isArray(m.positions)||m.positions.length<9)continue;
+        const geo=new THREE.BufferGeometry();
+        geo.setAttribute('position',new THREE.Float32BufferAttribute(m.positions,3));
+        if(Array.isArray(m.indices)&&m.indices.length)geo.setIndex(m.indices);
+        geo.computeVertexNormals();
+        const fm=new THREE.Mesh(geo,fillMat);
+        fm.renderOrder=8;
+        root.add(fm);
+        fillMeshes.push(fm);
+        const eGeo=new THREE.EdgesGeometry(geo,22);
+        const el=new THREE.LineSegments(eGeo,edgeMat);
+        el.renderOrder=12;
+        root.add(el);
+        edgeLines.push(el);
+      }
+      cadTargetGroup.add(root);
+      cadTargetState={meshKey,root,fillMat,edgeMat,fillMeshes,edgeLines};
+    }
+    const st=cadTargetState;
+    st.root.position.set(Number(pose.position[0])||0,Number(pose.position[1])||0,Number(pose.position[2])||0);
+    st.root.rotation.set(0,0,(Number(pose.yaw_degrees)||0)*Math.PI/180);
+    if(mode==='heatmap'){
+      st.fillMat.color.setHex(0xe2f5ff);
+      st.fillMat.opacity=0.22;
+      st.fillMeshes.forEach(m=>{m.visible=true;});
+      st.edgeMat.color.setHex(0xf8fafc);
+      st.edgeMat.opacity=0.72;
+      st.edgeMat.depthTest=false;
+      st.edgeLines.forEach(l=>{l.visible=true;l.renderOrder=12;});
+      setStockTranslucent(false);
+    }else if(mode==='uncut'){
+      st.fillMat.color.setHex(0x7dd3fc);
+      st.fillMat.opacity=0.38;
+      st.fillMeshes.forEach(m=>{m.visible=true;});
+      st.edgeMat.color.setHex(0xe0f2fe);
+      st.edgeMat.opacity=0.82;
+      st.edgeMat.depthTest=false;
+      st.edgeLines.forEach(l=>{l.visible=true;l.renderOrder=12;});
+      setStockTranslucent(true);
+    }else{
+      st.fillMeshes.forEach(m=>{m.visible=false;});
+      st.edgeMat.color.setHex(0x7dd3fc);
+      st.edgeMat.opacity=0.30;
+      st.edgeMat.depthTest=true;
+      st.edgeLines.forEach(l=>{l.visible=true;l.renderOrder=9;});
+      setStockTranslucent(false);
+    }
+    st.fillMat.needsUpdate=true;
+    st.edgeMat.needsUpdate=true;
+    if(camera)render();
   }
   function clearDexelStock(shouldRender=true){
     if(flipAnimFrame){cancelAnimationFrame(flipAnimFrame);flipAnimFrame=null;}
@@ -703,8 +898,10 @@ export function createScene(host, fixtures) {
     const heightY=Number.isFinite(grid.height_y_mm)&&grid.height_y_mm>0?grid.height_y_mm:spanY;
     const dx=widthX/(nx-1);
     const dy=heightY/(ny-1);
-    const baseX=aabb?aabb.minX:(stockPos[0]-spanX*0.5);
-    const baseY=aabb?aabb.minY:(stockPos[1]-spanY*0.5);
+    const centeredOrigin=originX<0||originY<0;
+    const probedOrigin=setup.work_origin_probed&&Array.isArray(setup.work_origin?.position)?setup.work_origin.position:null;
+    const baseX=probedOrigin?probedOrigin[0]:(aabb?(centeredOrigin?aabb.centerX:aabb.minX):(stockPos[0]-(centeredOrigin?0:spanX*0.5)));
+    const baseY=probedOrigin?probedOrigin[1]:(aabb?(centeredOrigin?aabb.centerY:aabb.minY):(stockPos[1]-(centeredOrigin?0:spanY*0.5)));
     const topZ=aabb?aabb.topZ:(stockPos[2]+stockSize[2]);
 
     const vertCount=nx*ny;
@@ -852,8 +1049,10 @@ export function createScene(host, fixtures) {
     if(!Number.isFinite(ox)||!Number.isFinite(oy)||!(wx>0)||!(hy>0)){if(camera)render();return;}
     const aabb=stockPlateAABB();
     const wOrigin=setup.work_origin?.position;
-    const baseX=aabb?aabb.minX:(Array.isArray(wOrigin)?wOrigin[0]:0);
-    const baseY=aabb?aabb.minY:(Array.isArray(wOrigin)?wOrigin[1]:0);
+    const centeredOrigin=ox<0||oy<0;
+    const probedOrigin=setup.work_origin_probed&&Array.isArray(wOrigin)?wOrigin:null;
+    const baseX=probedOrigin?probedOrigin[0]:(aabb?(centeredOrigin?aabb.centerX:aabb.minX):(Array.isArray(wOrigin)?wOrigin[0]:0));
+    const baseY=probedOrigin?probedOrigin[1]:(aabb?(centeredOrigin?aabb.centerY:aabb.minY):(Array.isArray(wOrigin)?wOrigin[1]:0));
     const zPlane=(aabb?aabb.topZ:(setup.plate?.size?.[2]??17.8))+1.2;
     const dx=wx/(nx-1),dy=hy/(ny-1);
     const pathPts=[];
@@ -943,8 +1142,8 @@ export function createScene(host, fixtures) {
     }
     if(camera)render();
   }
-  function showModel(meshes){if(modelGroup){disposeObject(modelGroup);scene.remove(modelGroup);modelGroup=null}if(!meshes){world.visible=true;holeGroup.visible=true;planGroup.visible=true;fitGroup.visible=true;programGroup.visible=true;forceGroup.visible=true;highlightGroup.visible=true;spindleGroup.visible=true;dexelGroup.visible=true;surfaceMapGroup.visible=true;surfaceGridPreviewGroup.visible=true;if(setup)target.set(setup.plate.size[0]/2,setup.plate.size[1]/2,20);view(currentView);return}
-    world.visible=false;holeGroup.visible=false;planGroup.visible=false;fitGroup.visible=false;programGroup.visible=false;forceGroup.visible=false;highlightGroup.visible=false;spindleGroup.visible=false;dexelGroup.visible=false;surfaceMapGroup.visible=false;surfaceGridPreviewGroup.visible=false;modelGroup=new THREE.Group();scene.add(modelGroup);
+  function showModel(meshes){if(modelGroup){disposeObject(modelGroup);scene.remove(modelGroup);modelGroup=null}if(!meshes){world.visible=true;holeGroup.visible=true;planGroup.visible=true;fitGroup.visible=true;programGroup.visible=true;forceGroup.visible=true;highlightGroup.visible=true;spindleGroup.visible=true;dexelGroup.visible=true;cadTargetGroup.visible=true;surfaceMapGroup.visible=true;surfaceGridPreviewGroup.visible=true;if(setup)target.set(setup.plate.size[0]/2,setup.plate.size[1]/2,20);view(currentView);return}
+    world.visible=false;holeGroup.visible=false;planGroup.visible=false;fitGroup.visible=false;programGroup.visible=false;forceGroup.visible=false;highlightGroup.visible=false;spindleGroup.visible=false;dexelGroup.visible=false;cadTargetGroup.visible=false;surfaceMapGroup.visible=false;surfaceGridPreviewGroup.visible=false;modelGroup=new THREE.Group();scene.add(modelGroup);
     for(const m of meshes){const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(m.positions,3));g.setIndex(m.indices);g.computeVertexNormals();const mesh=new THREE.Mesh(g,mat(m.color?new THREE.Color(...m.color):0x9baea3));modelGroup.add(mesh)}
     const bounds=new THREE.Box3().setFromObject(modelGroup);bounds.getCenter(target);view('perspective');const span=bounds.getSize(new THREE.Vector3()).length();camera.position.copy(target).add(new THREE.Vector3(.7,-.9,.8).multiplyScalar(span));controls.update();render();
   }
@@ -1082,5 +1281,5 @@ export function createScene(host, fixtures) {
     cameraAnimFrame=requestAnimationFrame(tick);
   }
   view('perspective');const observer=new ResizeObserver(resize);observer.observe(host);
-  return {update,view,plan,measurement,preflight,drawToolpath,setSpindlePosition,renderDexelStock,clearDexelStock,renderForceToolpath,clearForceToolpath,highlightForceMove,renderSurfaceMapOverlay,clearSurfaceMapOverlay,renderSurfaceGridPreview,clearSurfaceGridPreview,animateStockFlip,focusStock,startOrbit,stopCameraMotion,onMovePick(cb){movePickCallback=cb},showModel,setMounts(data){mountStatuses=data;drawHoles();render()},pickHoles(callback){holeCallback=callback;host.dataset.picking=String(!!callback);if(!callback){renderer.domElement.style.cursor='auto';renderer.domElement.title='';pointerStart=null}drawHoles();render()},setInsertModel(data){insertModel=data;if(setup)update(setup)},setViseModel(data){viseModel=data;if(setup)update(setup)},setPlateModel(data){plateModel=data;if(setup)update(setup)},dispose(){stopCameraMotion();if(flipAnimFrame){cancelAnimationFrame(flipAnimFrame);flipAnimFrame=null;}observer.disconnect();controls.dispose();clear(world);clear(planGroup);clear(fitGroup);clear(programGroup);clear(forceGroup);clear(highlightGroup);clear(spindleGroup);clear(dexelGroup);clear(surfaceMapGroup);clear(surfaceGridPreviewGroup);clear(holeGroup);spindleRig=null;dexelState=null;forceMoveStats=[];if(modelGroup)disposeObject(modelGroup);renderer.dispose();renderer.domElement.remove();labelLayer.remove()}};
+  return {update,view,plan,measurement,preflight,drawToolpath,setSpindlePosition,renderDexelStock,clearDexelStock,renderCadTarget,clearCadTarget,renderForceToolpath,clearForceToolpath,highlightForceMove,renderSurfaceMapOverlay,clearSurfaceMapOverlay,renderSurfaceGridPreview,clearSurfaceGridPreview,animateStockFlip,focusStock,startOrbit,stopCameraMotion,onMovePick(cb){movePickCallback=cb},showModel,setMounts(data){mountStatuses=data;drawHoles();render()},pickHoles(callback){holeCallback=callback;host.dataset.picking=String(!!callback);if(!callback){renderer.domElement.style.cursor='auto';renderer.domElement.title='';pointerStart=null}drawHoles();render()},setInsertModel(data){insertModel=data;if(setup)update(setup)},setViseModel(data){viseModel=data;if(setup)update(setup)},setPlateModel(data){plateModel=data;if(setup)update(setup)},dispose(){stopCameraMotion();if(flipAnimFrame){cancelAnimationFrame(flipAnimFrame);flipAnimFrame=null;}observer.disconnect();controls.dispose();clear(world);clear(planGroup);clear(fitGroup);clear(programGroup);clear(forceGroup);clear(highlightGroup);clear(spindleGroup);clear(dexelGroup);clear(cadTargetGroup);clear(surfaceMapGroup);clear(surfaceGridPreviewGroup);clear(holeGroup);spindleRig=null;dexelState=null;cadTargetState=null;forceMoveStats=[];if(modelGroup)disposeObject(modelGroup);renderer.dispose();renderer.domElement.remove();labelLayer.remove()}};
 }

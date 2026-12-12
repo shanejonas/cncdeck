@@ -8,9 +8,10 @@ import (
 )
 
 const (
-	arcMaxSagittaMM = 0.05
-	arcMinSegments  = 4
-	arcMaxSegments  = 512
+	arcMaxSagittaMM     = 0.05
+	arcMinSegments      = 4
+	arcMaxSegments      = 512
+	holderStockMarginMM = 1.0
 )
 
 // ToolEnvelope describes assumed maximum cylindrical extents above the tool tip.
@@ -22,9 +23,12 @@ type ToolEnvelope struct {
 	HolderLength   float64 `json:"holder_length_mm"`
 }
 type ClearanceOptions struct {
-	Tool            *ToolEnvelope        `json:"tool,omitempty"`
-	ToolEnvelopes   map[int]ToolEnvelope `json:"tool_envelopes,omitempty"`
-	InitialPosition *Vec3                `json:"initial_work_position_mm,omitempty"`
+	Tool                 *ToolEnvelope        `json:"tool,omitempty"`
+	ToolEnvelopes        map[int]ToolEnvelope `json:"tool_envelopes,omitempty"`
+	CutTools             map[int]CutTool      `json:"cut_tools,omitempty"`
+	InitialPosition      *Vec3                `json:"initial_work_position_mm,omitempty"`
+	SimulateStockRemoval bool                 `json:"simulate_stock_removal,omitempty"`
+	ProbedStockTop       bool                 `json:"probed_stock_top,omitempty"`
 }
 
 func validateToolEnvelope(t ToolEnvelope) error {
@@ -166,11 +170,37 @@ func inspectMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveCl
 	}
 	obstacles := Obstacles(s)
 	var stock Box
+	var dexelGrid DexelGrid
+	useDexelStock := false
+	var maxDexelZ float64
 	if !s.Stock.Removed {
-		stock = StockBox(s.Stock)
-		for i := range stock.Min {
-			stock.Min[i] -= s.Stock.Uncertainty
-			stock.Max[i] += s.Stock.Uncertainty
+		if options.SimulateStockRemoval {
+			if g, _, err := buildDexelGrid(s.Stock, defaultDexelResolutionMM); err == nil {
+				initZ := s.Stock.Size[2]
+				if options.ProbedStockTop {
+					probedTopLocalZ := s.Stock.Pose.Inverse(s.WorkOrigin.Apply(Vec3{0, 0, 0}))[2]
+					if finite(probedTopLocalZ) && probedTopLocalZ > initZ {
+						initZ = probedTopLocalZ
+					}
+				} else {
+					initZ += s.Stock.Uncertainty
+				}
+				initH := float32(initZ)
+				for i := range g.Heights {
+					g.Heights[i] = initH
+				}
+				dexelGrid = g
+				maxDexelZ = initZ
+				useDexelStock = true
+				out.Warnings[len(out.Warnings)-1] = "G0 is checked as a straight segment; the actual controller rapid trajectory is unverified. G2/G3 arcs are sampled into chords with at most 0.05 mm radial sagitta (4 to 512 segments per arc). Remaining stock height is tracked on a 0.5 mm dexel grid for rapid and tool-holder checks."
+			}
+		}
+		if !useDexelStock {
+			stock = StockBox(s.Stock)
+			for i := range stock.Min {
+				stock.Min[i] -= s.Stock.Uncertainty
+				stock.Max[i] += s.Stock.Uncertainty
+			}
 		}
 	}
 	usedCenterlineFallback := false
@@ -278,7 +308,7 @@ func inspectMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveCl
 					)
 				}
 			}
-			if !s.Stock.Removed {
+			if !s.Stock.Removed && !useDexelStock {
 				// A straight upward retract may begin inside a cut. A rapid
 				// down or sideways into the stock still counts as an overlap.
 				up := segA[0] == segB[0] && segA[1] == segB[1] && segB[2] > segA[2]
@@ -312,10 +342,295 @@ func inspectMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveCl
 				}
 			}
 		}
+
+		if useDexelStock {
+			checkAndUpdateDexelStock(s, &dexelGrid, maxDexelZ, m, platePts, tool, options, recordHit)
+		}
+
 		out.CheckedMoves = append(out.CheckedMoves, check)
 	}
 	if usedCenterlineFallback {
 		out.Warnings = append(out.Warnings, "One or more moves had no matching tool envelope and were checked using the tool-tip centerline only.")
 	}
 	return out
+}
+
+func checkAndUpdateDexelStock(
+	s Setup,
+	grid *DexelGrid,
+	maxDexelZ float64,
+	m gcode.Move,
+	platePts []Vec3,
+	tool *ToolEnvelope,
+	options ClearanceOptions,
+	recordHit func(label, code, obstacleName, part string, segA, segB Vec3, message string),
+) {
+	nx, ny := grid.NX, grid.NY
+	dx, dy := grid.DX, grid.DY
+	halfSX, halfSY := grid.StockSize[0]*0.5, grid.StockSize[1]*0.5
+	invDX, invDY := 1.0/dx, 1.0/dy
+	maxStep := math.Min(dx, dy) * 0.5
+	heights := grid.Heights
+
+	var ct CutTool
+	hasCutTool := false
+	if m.Tool != nil {
+		if mapped, ok := options.CutTools[*m.Tool]; ok {
+			ct = mapped
+			hasCutTool = true
+		}
+	}
+	radius := 0.0
+	isFlat := true
+	if hasCutTool && ct.DiameterMM > 0 {
+		radius = ct.DiameterMM * 0.5
+		isFlat = (ct.Kind == "endmill" || ct.Kind == "facemill" || ct.Kind == "threadmill") && ct.CornerRadiusMM == 0
+	} else if tool != nil && tool.Diameter > 0 {
+		radius = tool.Diameter * 0.5
+		ct = CutTool{Kind: "endmill", DiameterMM: tool.Diameter}
+	}
+	r2 := radius * radius
+
+	stockPts := make([]Vec3, len(platePts))
+	for i, pt := range platePts {
+		stockPts[i] = s.Stock.Pose.Inverse(pt)
+	}
+
+	if m.Motion == "G0" {
+		for k := 0; k < len(stockPts)-1; k++ {
+			segA, segB := platePts[k], platePts[k+1]
+			// A straight upward retract may begin inside a cut.
+			if segA[0] == segB[0] && segA[1] == segB[1] && segB[2] > segA[2] {
+				continue
+			}
+			a, b := stockPts[k], stockPts[k+1]
+			if a[2] >= maxDexelZ && b[2] >= maxDexelZ {
+				continue
+			}
+			ca, cb, ok := clipSegmentXY(a, b, -halfSX-radius, halfSX+radius, -halfSY-radius, halfSY+radius)
+			if !ok {
+				continue
+			}
+			segXY := math.Hypot(cb[0]-ca[0], cb[1]-ca[1])
+			steps := 1
+			if segXY > 0 {
+				steps = int(math.Ceil(segXY / maxStep))
+				if steps < 1 {
+					steps = 1
+				}
+				if steps > 100000 {
+					steps = 100000
+				}
+			}
+			worstInterf := 0.0
+			hitRapid := false
+			for step := 0; step <= steps; step++ {
+				t := float64(step) / float64(steps)
+				px := ca[0] + (cb[0]-ca[0])*t
+				py := ca[1] + (cb[1]-ca[1])*t
+				pz := ca[2] + (cb[2]-ca[2])*t
+				if pz >= maxDexelZ {
+					continue
+				}
+				if radius == 0 {
+					ix := int(math.Floor((px + halfSX) * invDX))
+					iy := int(math.Floor((py + halfSY) * invDY))
+					if ix >= 0 && ix < nx && iy >= 0 && iy < ny {
+						h := float64(heights[iy*nx+ix])
+						if h > pz+rapidStockMarginMM {
+							if interf := h - pz; interf > worstInterf {
+								worstInterf = interf
+								hitRapid = true
+							}
+						}
+					}
+					continue
+				}
+				ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY, nx, ny)
+				if ixMin > ixMax || iyMin > iyMax {
+					continue
+				}
+				for iy := iyMin; iy <= iyMax; iy++ {
+					cy := -halfSY + (float64(iy)+0.5)*dy
+					dyc := cy - py
+					dy2 := dyc * dyc
+					rowOff := iy * nx
+					for ix := ixMin; ix <= ixMax; ix++ {
+						cx := -halfSX + (float64(ix)+0.5)*dx
+						dxc := cx - px
+						d2 := dxc*dxc + dy2
+						if d2 > r2 {
+							continue
+						}
+						toolZ := pz
+						if !isFlat {
+							toolZ = toolBottomZ(ct.Kind, math.Sqrt(d2), pz, ct)
+						}
+						h := float64(heights[rowOff+ix])
+						if h > toolZ+rapidStockMarginMM {
+							if interf := h - toolZ; interf > worstInterf {
+								worstInterf = interf
+								hitRapid = true
+							}
+						}
+					}
+				}
+			}
+			if hitRapid {
+				recordHit(
+					"estimated stock · rapid",
+					"rapid_into_stock",
+					"estimated stock",
+					"rapid",
+					segA, segB,
+					fmt.Sprintf("Line %d (G0): rapid move enters remaining stock by %.2f mm", m.Line, worstInterf),
+				)
+			}
+		}
+	} else if radius > 0 {
+		// Cutting move: lower remaining stock heights along the swept cutter footprint.
+		for k := 0; k < len(stockPts)-1; k++ {
+			a, b := stockPts[k], stockPts[k+1]
+			if a[2] >= maxDexelZ && b[2] >= maxDexelZ {
+				continue
+			}
+			ca, cb, ok := clipSegmentXY(a, b, -halfSX-radius, halfSX+radius, -halfSY-radius, halfSY+radius)
+			if !ok {
+				continue
+			}
+			segXY := math.Hypot(cb[0]-ca[0], cb[1]-ca[1])
+			steps := 1
+			if segXY > 0 {
+				steps = int(math.Ceil(segXY / maxStep))
+				if steps < 1 {
+					steps = 1
+				}
+				if steps > 100000 {
+					steps = 100000
+				}
+			}
+			for step := 0; step <= steps; step++ {
+				t := float64(step) / float64(steps)
+				px := ca[0] + (cb[0]-ca[0])*t
+				py := ca[1] + (cb[1]-ca[1])*t
+				pz := ca[2] + (cb[2]-ca[2])*t
+				if pz >= maxDexelZ {
+					continue
+				}
+				ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY, nx, ny)
+				if ixMin > ixMax || iyMin > iyMax {
+					continue
+				}
+				for iy := iyMin; iy <= iyMax; iy++ {
+					cy := -halfSY + (float64(iy)+0.5)*dy
+					dyc := cy - py
+					dy2 := dyc * dyc
+					rowOff := iy * nx
+					for ix := ixMin; ix <= ixMax; ix++ {
+						cx := -halfSX + (float64(ix)+0.5)*dx
+						dxc := cx - px
+						d2 := dxc*dxc + dy2
+						if d2 > r2 {
+							continue
+						}
+						toolZ := pz
+						if !isFlat {
+							toolZ = toolBottomZ(ct.Kind, math.Sqrt(d2), pz, ct)
+						}
+						if toolZ < 0 {
+							toolZ = 0
+						}
+						idx := rowOff + ix
+						if float32(toolZ) < heights[idx] {
+							heights[idx] = float32(toolZ)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Check tool holder against remaining stock with a minimum safety margin.
+	if tool == nil {
+		return
+	}
+	holderRadius := tool.HolderDiameter * 0.5
+	holderR2 := holderRadius * holderRadius
+	holderMargin := holderStockMarginMM
+	if !options.ProbedStockTop && s.Stock.Uncertainty > holderMargin {
+		holderMargin = s.Stock.Uncertainty
+	}
+	for k := 0; k < len(stockPts)-1; k++ {
+		a, b := stockPts[k], stockPts[k+1]
+		if math.Min(a[2], b[2])+tool.Stickout >= maxDexelZ+holderMargin {
+			continue
+		}
+		ca, cb, ok := clipSegmentXY(a, b, -halfSX-holderRadius, halfSX+holderRadius, -halfSY-holderRadius, halfSY+holderRadius)
+		if !ok {
+			continue
+		}
+		segXY := math.Hypot(cb[0]-ca[0], cb[1]-ca[1])
+		steps := 1
+		if segXY > 0 {
+			steps = int(math.Ceil(segXY / maxStep))
+			if steps < 1 {
+				steps = 1
+			}
+			if steps > 100000 {
+				steps = 100000
+			}
+		}
+		hitHolder := false
+		minClearance := math.Inf(1)
+		for step := 0; step <= steps; step++ {
+			t := float64(step) / float64(steps)
+			px := ca[0] + (cb[0]-ca[0])*t
+			py := ca[1] + (cb[1]-ca[1])*t
+			holderZ := ca[2] + (cb[2]-ca[2])*t + tool.Stickout
+			if holderZ >= maxDexelZ+holderMargin {
+				continue
+			}
+			ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, holderRadius, halfSX, halfSY, invDX, invDY, nx, ny)
+			if ixMin > ixMax || iyMin > iyMax {
+				continue
+			}
+			for iy := iyMin; iy <= iyMax; iy++ {
+				cy := -halfSY + (float64(iy)+0.5)*dy
+				dyc := cy - py
+				dy2 := dyc * dyc
+				rowOff := iy * nx
+				for ix := ixMin; ix <= ixMax; ix++ {
+					cx := -halfSX + (float64(ix)+0.5)*dx
+					dxc := cx - px
+					if dxc*dxc+dy2 > holderR2 {
+						continue
+					}
+					h := float64(heights[rowOff+ix])
+					clearance := holderZ - h
+					if clearance < holderMargin {
+						hitHolder = true
+						if clearance < minClearance {
+							minClearance = clearance
+						}
+					}
+				}
+			}
+		}
+		if hitHolder {
+			var msg string
+			if minClearance < 0 {
+				msg = fmt.Sprintf("Line %d (%s): tool holder overlaps remaining stock by %.2f mm", m.Line, m.Motion, -minClearance)
+			} else {
+				msg = fmt.Sprintf("Line %d (%s): tool holder clears remaining stock by only %.2f mm (minimum %.1f mm margin)", m.Line, m.Motion, minClearance, holderMargin)
+			}
+			recordHit(
+				"estimated stock · holder",
+				"holder_stock_overlap",
+				"estimated stock",
+				"holder",
+				platePts[k], platePts[k+1],
+				msg,
+			)
+		}
+	}
 }

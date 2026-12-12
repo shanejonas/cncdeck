@@ -400,3 +400,103 @@ func TestMoveClearanceG18AndG19Arcs(t *testing.T) {
 		t.Fatalf("expected downward G19 G2 arc to hit fixture plate, got %+v", p19Hit.MoveClearance.Issues)
 	}
 }
+
+func TestMoveClearanceSimulatedStockRemoval(t *testing.T) {
+	s := Default()
+	s.Vises = nil
+	// Stock spans X:[100,160], Y:[80,140], Z:[40,68] (size 60x60x28), uncertainty 2.0 mm.
+	s.Stock.Pose = Pose{Position: Vec3{130, 110, 40}}
+	s.Stock.Size = Vec3{60, 60, 28}
+	s.Stock.Uncertainty = 2.0
+	// Live-probed top center sits 0.35 mm above nominal top (Z=68.35).
+	s.WorkOrigin = Pose{Position: Vec3{130, 110, 68.35}}
+
+	t1 := ToolEnvelope{Diameter: 6.0, Stickout: 19.0, HolderDiameter: 16.0, HolderLength: 25.0}
+	t2 := ToolEnvelope{Diameter: 6.0, Stickout: 25.0, HolderDiameter: 16.0, HolderLength: 25.0}
+	start := Vec3{0, 0, 15}
+
+	// Positive test: rapid to Z=+0.60 above probed top (inside nominal +2 mm uncertainty),
+	// face the center strip to Z=-1.15, then rapid down to Z=-0.55 inside the faced strip -> 0 issues.
+	clearProg := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"G0 X0 Y0 Z15",
+		"G0 X-20 Y0 Z0.6",
+		"G1 Z-1.15 F120",
+		"G1 X20 Y0 Z-1.15 F400",
+		"G0 Z5",
+		"G0 X0 Y0 Z-0.55",
+		"G0 Z15",
+		"M30",
+	}, "\n")
+	opts := ClearanceOptions{
+		Tool:                 &t1,
+		ToolEnvelopes:        map[int]ToolEnvelope{1: t1, 2: t2},
+		InitialPosition:      &start,
+		SimulateStockRemoval: true,
+		ProbedStockTop:       true,
+	}
+	resClear, err := InspectProgramWithClearance(s, []byte(clearProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resClear.MoveClearance.Issues) != 0 {
+		t.Fatalf("expected 0 issues for rapid above probed top and into faced strip, got %+v", resClear.MoveClearance.Issues)
+	}
+
+	// Negative test 1: rapid into UNCUT stock (Y=20 was never faced!) must still block.
+	badRapidProg := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"G0 X0 Y20 Z15",
+		"G0 X0 Y20 Z-0.55",
+		"M30",
+	}, "\n")
+	resBadRapid, err := InspectProgramWithClearance(s, []byte(badRapidProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRapid := false
+	for _, iss := range resBadRapid.MoveClearance.Issues {
+		if iss.Code == "rapid_into_stock" && iss.Line == 4 {
+			foundRapid = true
+		}
+	}
+	if !foundRapid {
+		t.Fatalf("expected rapid_into_stock on uncut area at line 4, got %+v", resBadRapid.MoveClearance.Issues)
+	}
+
+	// Negative test 2: deep plunge with T1 (19 mm stickout) to Z=-18.5 leaves only 0.5 mm
+	// between holder and surrounding uncut stock (< 1.0 mm safety margin) -> must flag holder_stock_overlap.
+	tightHolderProg := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"G0 X0 Y0 Z15",
+		"G1 Z-18.5 F120",
+		"G0 Z15",
+		"M30",
+	}, "\n")
+	resTight, err := InspectProgramWithClearance(s, []byte(tightHolderProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHolder := false
+	for _, iss := range resTight.MoveClearance.Issues {
+		if iss.Code == "holder_stock_overlap" {
+			foundHolder = true
+		}
+	}
+	if !foundHolder {
+		t.Fatalf("expected holder_stock_overlap for 0.5 mm holder clearance, got %+v", resTight.MoveClearance.Issues)
+	}
+
+	// Same deep plunge with T2 (25 mm stickout -> 6.5 mm holder clearance) -> must pass cleanly.
+	longToolProg := strings.ReplaceAll(tightHolderProg, "T1", "T2")
+	resLong, err := InspectProgramWithClearance(s, []byte(longToolProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resLong.MoveClearance.Issues) != 0 {
+		t.Fatalf("expected T2 with 25 mm stickout to clear stock cleanly, got %+v", resLong.MoveClearance.Issues)
+	}
+}

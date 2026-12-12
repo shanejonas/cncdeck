@@ -103,9 +103,9 @@ func normalizeSurfaceMapSpec(spec SurfaceMapSpec) (SurfaceMapSpec, error) {
 		return spec, errors.New("feed_mm_min must be 10–300 mm/min")
 	}
 	switch spec.ReferenceZMode {
-	case "origin", "mean", "zero":
+	case "origin", "mean", "max", "zero":
 	default:
-		return spec, errors.New("reference_z_mode must be origin, mean, or zero")
+		return spec, errors.New("reference_z_mode must be origin, mean, max, or zero")
 	}
 	return spec, nil
 }
@@ -411,6 +411,8 @@ func (c *Controller) RunSurfaceMap(ctx context.Context, reviewID string, confirm
 		}
 
 		grid.ComputeStats()
+		baseOriginZ := p.WCSOrigin[2]
+		grid.BaseOriginZMM = &baseOriginZ
 		switch p.Spec.ReferenceZMode {
 		case "origin":
 			grid.ReferenceZ = grid.Z[0][0]
@@ -422,6 +424,8 @@ func (c *Controller) RunSurfaceMap(ctx context.Context, reviewID string, confirm
 				}
 			}
 			grid.ReferenceZ = sum / float64(p.Spec.NX*p.Spec.NY)
+		case "max":
+			grid.ReferenceZ = grid.MaxZ
 		case "zero":
 			grid.ReferenceZ = 0
 		}
@@ -501,6 +505,135 @@ func (c *Controller) GetSurfaceMap(id string) (gcode.SurfaceGrid, error) {
 		grid.CreatedAt = rec.CreatedAt
 	}
 	return grid, nil
+}
+
+// SurfaceMapApplyZResult summarizes updating a WCS Z origin to the maximum Z
+// measured in a completed surface map.
+type SurfaceMapApplyZResult struct {
+	MapID             string         `json:"map_id"`
+	WCS               string         `json:"wcs"`
+	PreviousOriginZMM float64        `json:"previous_origin_z_mm"`
+	NewOriginZMM      float64        `json:"new_origin_z_mm"`
+	DeltaZMM          float64        `json:"delta_z_mm"`
+	MaxZMM            float64        `json:"max_z_mm"`
+	AppliedOrigin     workspace.Vec3 `json:"applied_origin_machine_mm"`
+}
+
+// ApplySurfaceMapMaxZ updates the target WCS Z origin so that Z=0 sits at the
+// highest measured point (MaxZ) of the stored surface map. When the map records
+// its capture-time WCS Z origin (BaseOriginZMM), repeated calls are idempotent.
+func (c *Controller) ApplySurfaceMapMaxZ(ctx context.Context, mapID, targetWCS string) (SurfaceMapApplyZResult, error) {
+	if err := c.authorize(generalProbe); err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+	grid, err := c.GetSurfaceMap(mapID)
+	if err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+	grid.ComputeStats()
+	wcs := strings.TrimSpace(strings.ToUpper(targetWCS))
+	if wcs == "" {
+		wcs = grid.WCS
+	}
+	if wcs == "" {
+		wcs = "G54"
+	}
+	wcsNum, ok := wcsNumber(wcs)
+	if !ok {
+		return SurfaceMapApplyZResult{}, errors.New("WCS must be G54 through G59")
+	}
+	if err := c.acquire(); err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+	defer c.release()
+
+	t, err := c.inspectTools(ctx)
+	if err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+	r := t.Status.Report
+	if r == nil || r.State != "Idle" {
+		return SurfaceMapApplyZResult{}, errors.New("machine must be freshly Idle to set WCS Z from surface map")
+	}
+	off := t.Offsets[wcs]
+	if len(off) < 3 {
+		return SurfaceMapApplyZResult{}, fmt.Errorf("%s offset is unavailable in $# report", wcs)
+	}
+	existing := workspace.Vec3{off[0], off[1], off[2]}
+	rot := t.Rotations[wcs]
+
+	baseZ := existing[2]
+	if grid.BaseOriginZMM != nil && finite(*grid.BaseOriginZMM) {
+		baseZ = *grid.BaseOriginZMM
+	}
+	newZ := baseZ + grid.MaxZ
+	if !finite(newZ) || math.Abs(newZ) >= 1000 {
+		return SurfaceMapApplyZResult{}, fmt.Errorf("computed Z origin %.3f mm is out of range", newZ)
+	}
+	target := workspace.Vec3{existing[0], existing[1], newZ}
+
+	err = c.session.transaction(ctx, func(tx *transaction) error {
+		c.trackHalt(tx)
+		if tx.generation != t.Status.Generation {
+			return ErrDisconnected
+		}
+		var cmd string
+		if math.Abs(rot) < 0.0005 {
+			cmd = fmt.Sprintf("G10 L2 P%d X%.4f Y%.4f Z%.4f R0", wcsNum, target[0], target[1], target[2])
+		} else {
+			cmd = fmt.Sprintf("G10 L2 P%d X%.4f Y%.4f Z%.4f R%.4f", wcsNum, target[0], target[1], target[2], rot)
+		}
+		if err := c.ack(tx, generalProbe, cmd); err != nil {
+			return err
+		}
+		return c.ack(tx, generalProbe, wcs)
+	})
+	if err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+
+	check, err := c.inspectTools(ctx)
+	if err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+	if check.Status.Generation != t.Status.Generation {
+		return SurfaceMapApplyZResult{}, ErrDisconnected
+	}
+	if check.CoordinateSystem != wcs {
+		return SurfaceMapApplyZResult{}, fmt.Errorf("machine did not select %s", wcs)
+	}
+	if err := verifyWCS(check, wcs, target, rot); err != nil {
+		return SurfaceMapApplyZResult{}, err
+	}
+	c.setActiveWCS(wcs)
+	if c.store != nil {
+		var tlo float64
+		if check.CoordinateTLO != nil {
+			tlo = *check.CoordinateTLO
+		}
+		probeRecResult := GeneralProbeResult{
+			Plan: GeneralProbeReview{
+				Spec:       GeneralProbeSpec{Routine: "surface_map_max_z", WCS: wcs, SetOrigin: true},
+				Generation: check.Status.Generation,
+				Session:    c.machiningSession,
+				TLO:        tlo,
+			},
+			WCS:           wcs,
+			AppliedOrigin: &target,
+		}
+		if rec, recErr := c.beginMachiningRecord(newID(), "general-probe", "apply surface map max Z", probeRecResult); recErr == nil {
+			_, _ = c.finishMachiningRecord(rec, nil, probeRecResult)
+		}
+	}
+	return SurfaceMapApplyZResult{
+		MapID:             grid.ID,
+		WCS:               wcs,
+		PreviousOriginZMM: existing[2],
+		NewOriginZMM:      target[2],
+		DeltaZMM:          target[2] - existing[2],
+		MaxZMM:            grid.MaxZ,
+		AppliedOrigin:     target,
+	}, nil
 }
 
 // WarpProgramWithSurfaceMap loads a stored surface map by ID and warps the

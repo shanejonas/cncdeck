@@ -158,6 +158,10 @@ func (s Server) Handler() http.Handler {
 		}
 		respond(w, v, e)
 	})
+	mux.HandleFunc("DELETE /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		e := s.Machine.DeleteJob(r.Context(), r.PathValue("id"))
+		respond(w, map[string]bool{"deleted": e == nil}, e)
+	})
 	mux.HandleFunc("POST /jobs/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("action") == "start" {
 			v, e := s.Machine.StartJob(r.Context(), r.PathValue("id"), r.Header.Get("Idempotency-Key"))

@@ -369,8 +369,8 @@ func (c *Controller) ContinuousJog(ctx context.Context, q ContinuousJogRequest) 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
 		defer close(session.done)
+		defer c.release()
 		defer func() {
 			c.mu.Lock()
 			if c.contJog == session {

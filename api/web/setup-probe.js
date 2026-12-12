@@ -46,6 +46,7 @@ export function mountSetupProbeInspector(host, ctx) {
   const initWcs = WCS_OPTIONS.includes(ctx.initialWcs) ? ctx.initialWcs : 'G54';
   let probeForm = { ...defaultProbeForm(), wcs: initWcs };
   let probeAutoStageTouched = false;
+  let bossDimsTouched = false;
   let angleAutoStage = null;
   let angleForm = {
     wcs: initWcs,
@@ -67,6 +68,7 @@ export function mountSetupProbeInspector(host, ctx) {
   let busy = false;
   let busyLabel = '';
   const cardError = { probe: '', angle: '', surface: '' };
+  let surfaceApplyNotice = '';
   let mapBoundsDirty = false;
   let mapDraft = null;
   let panelActive = false;
@@ -96,12 +98,29 @@ export function mountSetupProbeInspector(host, ctx) {
     const wcs = WCS_OPTIONS.includes(wcsOverride)
       ? wcsOverride
       : (WCS_OPTIONS.includes(mapDraft?.wcs) ? mapDraft.wcs : initWcs);
+    const widthX = Number(Math.max(6, sx - insetX * 2).toFixed(1));
+    const heightY = Number(Math.max(6, sy - insetY * 2).toFixed(1));
+    const stockPos = ctx.getSetup?.()?.stock?.pose?.position;
+    const activeWcs = machiningSetup?.active_wcs || 'G54';
+    const wo = wcs === activeWcs ? machiningSetup?.resolved_work_origin?.position : null;
+    let ox, oy;
+    if (Array.isArray(wo) && wo.length >= 2 && Array.isArray(stockPos) && stockPos.length >= 2) {
+      ox = Number(((stockPos[0] - sx / 2 + insetX) - wo[0]).toFixed(1));
+      oy = Number(((stockPos[1] - sy / 2 + insetY) - wo[1]).toFixed(1));
+    } else {
+      const po = machiningSetup?.probed_origins?.[wcs];
+      const centered = probeResult?.routine === 'boss_center'
+        || probeForm.routine === 'boss_center'
+        || (Array.isArray(po?.routines) && po.routines.includes('boss_center'));
+      ox = centered ? Number((-widthX / 2).toFixed(1)) : Number(insetX.toFixed(1));
+      oy = centered ? Number((-heightY / 2).toFixed(1)) : Number(insetY.toFixed(1));
+    }
     return {
       wcs,
-      origin_x_mm: Number(insetX.toFixed(1)),
-      origin_y_mm: Number(insetY.toFixed(1)),
-      width_x_mm: Number(Math.max(6, sx - insetX * 2).toFixed(1)),
-      height_y_mm: Number(Math.max(6, sy - insetY * 2).toFixed(1)),
+      origin_x_mm: ox,
+      origin_y_mm: oy,
+      width_x_mm: widthX,
+      height_y_mm: heightY,
       nx: 3,
       ny: 3,
       clearance_z_mm: 5,
@@ -289,7 +308,7 @@ export function mountSetupProbeInspector(host, ctx) {
         </label>
         ${routineFields ? `<div class="ws-fields ${routineGridClass}">${routineFields}</div>` : ''}
         <details class="sp-adv-details">
-          <summary>Advanced options (search, depth, feed, ball Ø ${fmt(pf.ball_diameter_mm, 3)} mm)</summary>
+          <summary>Advanced options</summary>
           <div class="ws-fields two">
             <div><label for="sp-search">Search (mm)</label><input id="sp-search" name="search_distance_mm" type="number" min="1" max="50" step="any" value="${esc(pf.search_distance_mm)}" required></div>
             <div><label for="sp-clearance">Clearance (mm)</label><input id="sp-clearance" name="clearance_mm" type="number" min="1" max="50" step="any" value="${esc(pf.clearance_mm)}" required></div>
@@ -390,12 +409,18 @@ export function mountSetupProbeInspector(host, ctx) {
         </div>`
       : '';
 
+    const maxZLabel = cur && Number.isFinite(cur.max_z_mm)
+      ? `${cur.max_z_mm >= 0 ? '+' : ''}${cur.max_z_mm.toFixed(3)} mm`
+      : '';
+    const mapWcs = cur?.wcs || d.wcs || 'G54';
     const heatmapHtml = cur
       ? `<div class="section-space">
           ${surfaceHeatmapSVG(cur, { idPrefix: 'setup-hm', programBounds: programXYBounds() })}
           <div class="actions section-space">
-            <button type="button" data-sp-action="carry-surface-map">Use for Z-Warp in Prepare →</button>
+            <button type="button" class="secondary" data-sp-action="apply-surface-max-z" ${!isIdle || busy ? 'disabled' : ''} title="Set ${esc(mapWcs)} Z=0 to the highest probed point (${esc(maxZLabel)}) so facing passes do not exceed planned depth of cut">Use Max Z as ${esc(mapWcs)} Z=0</button>
+            <button type="button" class="secondary" data-sp-action="carry-surface-map">Use for Z-Warp in Prepare →</button>
           </div>
+          ${surfaceApplyNotice ? `<p class="ws-note good" role="status">${esc(surfaceApplyNotice)}</p>` : ''}
         </div>`
       : '<p class="fine">Planned grid points are previewed on the 3D stock (red points fall outside modeled stock).</p>';
 
@@ -410,10 +435,14 @@ export function mountSetupProbeInspector(host, ctx) {
       <div class="panel-head">
         <h3 id="sp-map-title">3. Z Surface Map &amp; Height Heatmap</h3>
       </div>
-      ${mapPicker}
-      ${heatmapHtml}
       <form id="sp-surface-form" class="section-space">
-        <div class="ws-fields two">
+        <div class="actions">
+          <button type="submit" id="sp-surface-submit" ${isIdle && !busy ? '' : 'disabled'}>Probe Z surface map</button>
+          <button type="button" class="secondary" data-sp-action="fill-stock-bounds">Fill from stock</button>
+        </div>
+        ${staleWcsWarning}
+        ${renderCardError('surface')}
+        <div class="ws-fields two section-space">
           <div><label for="sp-surf-ox">Origin X (mm)</label><input id="sp-surf-ox" name="origin_x_mm" type="number" step="any" value="${esc(d.origin_x_mm)}" required></div>
           <div><label for="sp-surf-oy">Origin Y (mm)</label><input id="sp-surf-oy" name="origin_y_mm" type="number" step="any" value="${esc(d.origin_y_mm)}" required></div>
           <div><label for="sp-surf-w">Width X (mm)</label><input id="sp-surf-w" name="width_x_mm" type="number" min="2" max="280" step="any" value="${esc(d.width_x_mm)}" required></div>
@@ -422,22 +451,18 @@ export function mountSetupProbeInspector(host, ctx) {
           <div><label for="sp-surf-ny">Points Y</label><input id="sp-surf-ny" name="ny" type="number" min="2" max="25" step="1" value="${esc(d.ny)}" required></div>
         </div>
         <details class="sp-adv-details">
-          <summary>Grid options (${esc(d.wcs)} · clearance ${d.clearance_z_mm} mm · feed ${d.feed_mm_min})</summary>
+          <summary>Grid options</summary>
           <div class="ws-fields two">
             <div><label for="sp-surf-wcs">WCS</label><select id="sp-surf-wcs" name="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${d.wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
-            <div><label for="sp-surf-ref">Reference Z</label><select id="sp-surf-ref" name="reference_z_mode"><option value="origin" ${d.reference_z_mode === 'origin' ? 'selected' : ''}>Origin (0,0)</option><option value="mean" ${d.reference_z_mode === 'mean' ? 'selected' : ''}>Grid mean</option></select></div>
+            <div><label for="sp-surf-ref">Reference Z</label><select id="sp-surf-ref" name="reference_z_mode"><option value="origin" ${d.reference_z_mode === 'origin' ? 'selected' : ''}>Origin (0,0)</option><option value="max" ${d.reference_z_mode === 'max' ? 'selected' : ''}>Grid max (highest point)</option><option value="mean" ${d.reference_z_mode === 'mean' ? 'selected' : ''}>Grid mean</option></select></div>
             <div><label for="sp-surf-clear">Clearance Z (mm)</label><input id="sp-surf-clear" name="clearance_z_mm" type="number" min="1" max="50" step="any" value="${esc(d.clearance_z_mm)}" required></div>
             <div><label for="sp-surf-depth">Search depth (mm)</label><input id="sp-surf-depth" name="search_depth_mm" type="number" min="1" max="30" step="any" value="${esc(d.search_depth_mm)}" required></div>
             <div><label for="sp-surf-feed">Feed (mm/min)</label><input id="sp-surf-feed" name="feed_mm_min" type="number" min="10" max="200" step="any" value="${esc(d.feed_mm_min)}" required></div>
           </div>
         </details>
-        ${staleWcsWarning}
-        ${renderCardError('surface')}
-        <div class="actions">
-          <button type="submit" id="sp-surface-submit" class="${cur ? 'secondary' : ''}" ${isIdle && !busy ? '' : 'disabled'}>Probe Z surface map</button>
-          <button type="button" class="${cur ? 'quiet' : 'secondary'}" data-sp-action="fill-stock-bounds">Fill from stock</button>
-        </div>
       </form>
+      ${mapPicker}
+      ${heatmapHtml}
     </section>`;
   }
 
@@ -468,7 +493,13 @@ export function mountSetupProbeInspector(host, ctx) {
     if (angle && Number.isFinite(angle.angle_degrees)) {
       stockAngle = angle;
     }
-    if (mSetup) machiningSetup = mSetup;
+    if (mSetup) {
+      machiningSetup = mSetup;
+      ctx.onMachiningSetupChanged?.(mSetup);
+      if (!mapBoundsDirty) {
+        mapDraft = stockDefaults(mapDraft?.wcs);
+      }
+    }
     surfaceMaps = Array.isArray(maps) ? maps : [];
     if (!selectedMapId && surfaceMaps.length) selectedMapId = surfaceMaps[0].id;
     if (!isEditingForm()) render();
@@ -554,6 +585,7 @@ export function mountSetupProbeInspector(host, ctx) {
   host.addEventListener('input', event => {
     const t = event.target;
     if (t.closest('#sp-probe-form')) {
+      if (t.name === 'expected_width_mm' || t.name === 'expected_length_mm') bossDimsTouched = true;
       const form = host.querySelector('#sp-probe-form');
       if (form) probeForm = { ...probeForm, ...buildProbeSpec(form) };
       return;
@@ -576,6 +608,12 @@ export function mountSetupProbeInspector(host, ctx) {
       const form = host.querySelector('#sp-probe-form');
       if (form) probeForm = { ...probeForm, ...buildProbeSpec(form), routine: t.value };
       else probeForm.routine = t.value;
+      if (t.value === 'boss_center' && !bossDimsTouched) {
+        const [sx, sy] = stockFootprintXY();
+        probeForm.expected_width_mm = Number(sx.toFixed(2));
+        probeForm.expected_length_mm = Number(sy.toFixed(2));
+      }
+      if (!mapBoundsDirty) mapDraft = stockDefaults();
       cardError.probe = '';
       render();
       return;
@@ -714,6 +752,29 @@ export function mountSetupProbeInspector(host, ctx) {
       ctx.carrySkewToPrepare?.(stockAngle.angle_degrees);
       return;
     }
+    if (act === 'apply-surface-max-z') {
+      const cur = selectedMap();
+      if (!cur?.id) return;
+      const targetWcs = cur.wcs || ensureMapDraft().wcs || 'G54';
+      cardError.surface = '';
+      surfaceApplyNotice = '';
+      runBusy(`Setting ${targetWcs} Z=0 to map max Z…`, async () => {
+        const res = await ctx.api(`/metrology/surface-maps/${encodeURIComponent(cur.id)}/apply-max-z`, 'POST', { wcs: targetWcs });
+        const [st, ms] = await Promise.all([
+          ctx.api('/status').catch(() => status),
+          ctx.api('/machining/setup').catch(() => machiningSetup),
+        ]);
+        status = st;
+        if (ms) {
+          machiningSetup = ms;
+          ctx.onMachiningSetupChanged?.(ms);
+        }
+        const deltaStr = Number.isFinite(res?.delta_z_mm) ? `${res.delta_z_mm >= 0 ? '+' : ''}${res.delta_z_mm.toFixed(3)} mm` : '';
+        const newZStr = Number.isFinite(res?.new_origin_z_mm) ? `${res.new_origin_z_mm.toFixed(3)} mm` : '';
+        surfaceApplyNotice = `${res?.wcs || targetWcs} Z=0 updated to highest probed point (Δ${deltaStr}, machine Z ${newZStr}).`;
+      }, 'surface');
+      return;
+    }
     if (act === 'carry-surface-map') {
       const cur = selectedMap();
       if (cur?.id) ctx.carrySurfaceMapToPrepare?.(cur.id);
@@ -727,7 +788,10 @@ export function mountSetupProbeInspector(host, ctx) {
           ctx.api('/machining/setup').catch(() => machiningSetup),
         ]);
         status = st;
-        if (ms) machiningSetup = ms;
+        if (ms) {
+          machiningSetup = ms;
+          ctx.onMachiningSetupChanged?.(ms);
+        }
       });
       return;
     }
@@ -739,7 +803,10 @@ export function mountSetupProbeInspector(host, ctx) {
           ctx.api('/machining/setup').catch(() => machiningSetup),
         ]);
         status = st;
-        if (ms) machiningSetup = ms;
+        if (ms) {
+          machiningSetup = ms;
+          ctx.onMachiningSetupChanged?.(ms);
+        }
         cardError.probe = '';
         cardError.angle = '';
         cardError.surface = '';

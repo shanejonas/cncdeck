@@ -602,6 +602,30 @@ func TestPillarsMetrologyEndpoints(t *testing.T) {
 	if warpResp.Program == "" || warpResp.Report.WarpedPoints == 0 || warpResp.Report.SubdividedMoves == 0 {
 		t.Fatalf("expected warped points and subdivided moves, got %+v", warpResp.Report)
 	}
+
+	// Apply Max Z from surface map to WCS Z=0 and verify idempotency on repeat call.
+	w = doJSON(t, h3, http.MethodPost, "/metrology/surface-maps/"+smRev.ID+"/apply-max-z", map[string]any{"wcs": "G54"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /metrology/surface-maps/{id}/apply-max-z: %d %s", w.Code, w.Body.String())
+	}
+	var apply1 carvera.SurfaceMapApplyZResult
+	if err := json.Unmarshal(w.Body.Bytes(), &apply1); err != nil {
+		t.Fatal(err)
+	}
+	if apply1.WCS != "G54" || apply1.MapID != smRev.ID {
+		t.Fatalf("unexpected apply-max-z result: %+v", apply1)
+	}
+	w = doJSON(t, h3, http.MethodPost, "/metrology/surface-maps/"+smRev.ID+"/apply-max-z", map[string]any{"wcs": "G54"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("second POST /metrology/surface-maps/{id}/apply-max-z: %d %s", w.Code, w.Body.String())
+	}
+	var apply2 carvera.SurfaceMapApplyZResult
+	if err := json.Unmarshal(w.Body.Bytes(), &apply2); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(apply2.NewOriginZMM-apply1.NewOriginZMM) > 0.001 || math.Abs(apply2.DeltaZMM) > 0.001 {
+		t.Fatalf("expected idempotent repeat apply-max-z, got first=%+v second=%+v", apply1, apply2)
+	}
 }
 
 func TestPillarsWorkholdingPresetsAndMeshClearance(t *testing.T) {

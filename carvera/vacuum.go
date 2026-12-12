@@ -54,6 +54,7 @@ type vacuumRuntime struct {
 	cooldownStop   chan struct{}
 	cooldownSeq    uint64
 	lastEXT        *bool
+	lastEXTGen     uint64
 }
 
 var vacuumRuntimes sync.Map // map[*Controller]*vacuumRuntime
@@ -112,15 +113,23 @@ func (rt *vacuumRuntime) snapshotCooldown() (bool, *time.Time) {
 	return true, &t
 }
 
-func (rt *vacuumRuntime) setLastEXT(ext *bool) {
+func (rt *vacuumRuntime) setLastEXT(ext *bool, generation uint64) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if ext == nil {
 		rt.lastEXT = nil
+		rt.lastEXTGen = 0
 		return
 	}
 	v := *ext
 	rt.lastEXT = &v
+	rt.lastEXTGen = generation
+}
+
+func (rt *vacuumRuntime) getLastEXTWithGen() (*bool, uint64) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return cloneBoolPtr(rt.lastEXT), rt.lastEXTGen
 }
 
 func (rt *vacuumRuntime) getLastEXT() *bool {
@@ -264,6 +273,17 @@ func (c *Controller) VacuumStatus(ctx context.Context) (VacuumStatus, error) {
 		Note:            vacuumNote(policy, fwAuto, fwEnabled),
 	}
 
+	cachedEXT, cachedGen := rt.getLastEXTWithGen()
+	snap := c.session.snapshot()
+	machineBusy := len(c.owner) > 0 || (snap.Report != nil && snap.Report.State != "Idle" && snap.Report.State != "Alarm")
+	// Never poll console "diagnose" while a job/operation is active, and reuse
+	// the cached EXT state for the current connection generation (SetEXTLive
+	// keeps the cache current whenever CNCdeck toggles EXT).
+	if !snap.Connected || machineBusy || (cachedEXT != nil && cachedGen == snap.Generation) {
+		status.EXTOn = cachedEXT
+		return status, nil
+	}
+
 	raw, err := c.Diagnostic(ctx)
 	if err != nil {
 		return status, err
@@ -273,7 +293,7 @@ func (c *Controller) VacuumStatus(ctx context.Context) (VacuumStatus, error) {
 		return status, err
 	}
 	status.EXTOn = cloneBoolPtr(diag.EXT)
-	rt.setLastEXT(diag.EXT)
+	rt.setLastEXT(diag.EXT, snap.Generation)
 	return status, nil
 }
 
@@ -300,8 +320,9 @@ func (c *Controller) queryDiagnosticInTx(t *transaction) (protocol.DiagnosticRep
 }
 
 // SetEXTLive toggles the Carvera EXT output (M851 S100 or M852) during Idle,
-// Run, Pause, or Hold under Machining or Simulation without requiring the
-// exclusive controller owner token, then verifies the diagnostic EXT state.
+// Run, Pause, Hold, or Tool (M6 tool-change wait) under Machining or Simulation
+// without requiring the exclusive controller owner token, then verifies the
+// diagnostic EXT state.
 func (c *Controller) SetEXTLive(ctx context.Context, enabled bool) (VacuumStatus, error) {
 	if err := c.authorize(manualCommand); err != nil {
 		return VacuumStatus{}, err
@@ -333,9 +354,9 @@ func (c *Controller) SetEXTLive(ctx context.Context, enabled bool) (VacuumStatus
 			return err
 		}
 		switch before.State {
-		case "Idle", "Run", "Pause", "Hold":
+		case "Idle", "Run", "Pause", "Hold", "Tool":
 		default:
-			return fmt.Errorf("EXT toggle requires Idle, Run, Pause, or Hold state (got %s)", before.State)
+			return fmt.Errorf("EXT toggle requires Idle, Run, Pause, Hold, or Tool state (got %s)", before.State)
 		}
 		if err := c.ack(t, manualCommand, cmd); err != nil {
 			return err
@@ -354,7 +375,7 @@ func (c *Controller) SetEXTLive(ctx context.Context, enabled bool) (VacuumStatus
 		return VacuumStatus{}, err
 	}
 
-	rt.setLastEXT(verifiedEXT)
+	rt.setLastEXT(verifiedEXT, c.session.snapshot().Generation)
 	fwAuto, fwEnabled, fwPin := c.firmwareEXTSettings()
 	active, endsAt := rt.snapshotCooldown()
 	status := VacuumStatus{

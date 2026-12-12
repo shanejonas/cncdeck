@@ -15,6 +15,16 @@ const labels = {
 
 export const jobName = job => job?.name || job?.file?.split('/').at(-1) || 'Program';
 export const isActiveJobState = state => running.includes(state);
+export const jobStateLabel = state => labels[state] || String(state || '').replaceAll('_', ' ');
+
+function jobTimestampMs(job, rec = null) {
+  return (
+    (Date.parse(job?.updated_at || '') || 0) ||
+    (Date.parse(job?.created_at || '') || 0) ||
+    (Date.parse(rec?.ended_at || '') || 0) ||
+    (Date.parse(rec?.started_at || '') || 0)
+  );
+}
 
 function fileSize(bytes) {
   if (!Number.isFinite(bytes)) return '';
@@ -33,13 +43,112 @@ function formatRuntime(seconds) {
 }
 
 export function resolveWaitingTool(job, setup, status) {
-  const cutterTool = setup?.cutter?.result?.tool;
-  if (cutterTool != null) return cutterTool;
+  const activeTool = status?.report?.tool?.[0];
   const targetTool = status?.report?.tool?.[2];
+  const reportState = status?.report?.state;
+  const req = Array.isArray(job?.required_tools) ? job.required_tools : [];
+  const jobExpectsProbe = req.includes(999990);
+  const targetAllowedForJob = n =>
+    Number.isFinite(n) && n >= 0 && !(job?.state === 'tool_change_wait' && n === 999990 && !jobExpectsProbe);
+
+  // During a live M6 tool change (state === 'Tool' or job.state === 'tool_change_wait'),
+  // the controller reports the requested next tool in tool[2], while tool[0] (and any prior
+  // completed cutter record in setup.cutter) still holds the previously installed tool.
+  if (reportState === 'Tool' && targetAllowedForJob(targetTool)) {
+    return targetTool;
+  }
+  if (job?.state === 'tool_change_wait') {
+    if (targetAllowedForJob(targetTool) && targetTool !== activeTool) {
+      return targetTool;
+    }
+    if (setup?.cutter?.state === 'tool_change_wait' && targetAllowedForJob(setup?.cutter?.result?.tool)) {
+      return setup.cutter.result.tool;
+    }
+    if (req.length === 1 && targetAllowedForJob(req[0]) && req[0] !== activeTool) {
+      return req[0];
+    }
+    return null;
+  }
+  const cutterWait = setup?.cutter?.state === 'tool_change_wait';
+  if (cutterWait && setup?.cutter?.result?.tool != null) {
+    return setup.cutter.result.tool;
+  }
   if (Number.isFinite(targetTool) && targetTool >= 0) return targetTool;
-  const req = job?.required_tools;
-  if (Array.isArray(req) && req.length) return req[0];
   return null;
+}
+
+const lastJobProgress = new Map();
+
+function formatCount(n) {
+  return Number.isFinite(n) ? Math.round(n).toLocaleString() : '—';
+}
+
+function estimateJobMetrics(job, line, percent, elapsedSec) {
+  const totalLines = Number.isFinite(job?.total_lines) && job.total_lines > 0 ? job.total_lines : 0;
+  const estTotalSec = Number.isFinite(job?.estimated_seconds) && job.estimated_seconds > 0 ? job.estimated_seconds : 0;
+  let cleanLine = Number.isFinite(line) && line >= 0 ? Math.round(line) : null;
+  if (totalLines > 0 && cleanLine != null && cleanLine > totalLines && Number.isFinite(percent)) {
+    cleanLine = Math.max(0, Math.min(totalLines, Math.round((percent / 100) * totalLines)));
+  }
+  const remainingLines = totalLines > 0 && cleanLine != null ? Math.max(0, totalLines - cleanLine) : null;
+
+  let remSec = null;
+  if (estTotalSec > 0 && Number.isFinite(elapsedSec) && elapsedSec > 0) {
+    if (Number.isFinite(percent) && percent >= 3) {
+      const rateRem = elapsedSec * (100 - percent) / percent;
+      const modelRem = Math.max(0, estTotalSec * (1 - percent / 100));
+      // Blend model estimate with observed pace as progress climbs.
+      const weight = Math.min(0.85, percent / 25);
+      remSec = rateRem * weight + modelRem * (1 - weight);
+    } else {
+      remSec = Math.max(0, estTotalSec - elapsedSec);
+    }
+  } else if (Number.isFinite(elapsedSec) && elapsedSec > 10 && Number.isFinite(percent) && percent >= 2) {
+    remSec = elapsedSec * (100 - percent) / percent;
+  } else if (estTotalSec > 0 && Number.isFinite(percent)) {
+    remSec = Math.max(0, estTotalSec * (1 - percent / 100));
+  }
+
+  let nextTool = null;
+  const schedule = Array.isArray(job?.tool_schedule) ? job.tool_schedule : [];
+  if (cleanLine != null && schedule.length > 1) {
+    let curIdx = -1;
+    for (let i = 0; i < schedule.length; i++) {
+      if (cleanLine <= schedule[i].end_line) {
+        curIdx = i;
+        break;
+      }
+    }
+    if (curIdx >= 0 && curIdx + 1 < schedule.length) {
+      const curSeg = schedule[curIdx];
+      const nextSeg = schedule[curIdx + 1];
+      let nextToolSec = null;
+      const segSpan = Math.max(1, (curSeg.end_line || 0) - (curSeg.start_line || 0));
+      const fracLeft = Math.max(0, Math.min(1, ((curSeg.end_line || 0) - cleanLine) / segSpan));
+      if (Number.isFinite(curSeg.estimated_seconds) && curSeg.estimated_seconds > 0) {
+        nextToolSec = curSeg.estimated_seconds * fracLeft;
+      } else if (remSec != null && remainingLines != null && remainingLines > 0) {
+        const linesToNext = Math.max(0, (nextSeg.start_line || 0) - cleanLine);
+        nextToolSec = remSec * Math.min(1, linesToNext / remainingLines);
+      }
+      nextTool = {
+        tool: nextSeg.tool,
+        startLine: nextSeg.start_line,
+        seconds: nextToolSec,
+      };
+    }
+  }
+  return { cleanLine, totalLines, remainingLines, elapsedSec, remSec, nextTool };
+}
+
+function verifyStageLabel(vp) {
+  if (!vp) return 'Verifying program on SD card…';
+  if (vp.stage === 'checking_setup') return 'Checking machine state & safety…';
+  if (vp.stage === 'starting_firmware') return 'Starting firmware playback…';
+  if (vp.total_bytes > 0) {
+    return `Verifying SD card copy (${fileSize(vp.bytes)} / ${fileSize(vp.total_bytes)})…`;
+  }
+  return 'Verifying program on SD card…';
 }
 
 function jobActions(job, waitingToolLabel) {
@@ -52,22 +161,111 @@ function jobActions(job, waitingToolLabel) {
   return `<div class="actions">${primary}<button class="danger" data-action="halt-machining">Halt</button>${cancel}</div>`;
 }
 
-export function updateJobProgress(status) {
-  const report=status?.report;
-  const percent=report?.progress?.[1];
+export function updateJobProgress(status, jobs = null) {
+  const report = status?.report;
+  const rawLine = report?.progress?.[0];
+  const rawPercent = report?.progress?.[1];
+  const rawElapsed = report?.progress?.[2];
+  const jobMap = new Map((Array.isArray(jobs) ? jobs : []).map(j => [j.id, j]));
+  if (Array.isArray(jobs)) {
+    for (const cachedId of [...lastJobProgress.keys()]) {
+      const matched = jobMap.get(cachedId);
+      if (!matched || !isActiveJobState(matched.state)) {
+        lastJobProgress.delete(cachedId);
+      }
+    }
+  }
+
   for (const section of document.querySelectorAll('[data-current-job]')) {
-    const jobState=section.dataset.currentJob;
-    const valid=status?.connected && !status.stale &&
-      ['running','paused','tool_change_wait'].includes(jobState) &&
-      ['Run','Pause','Hold','Wait','Tool'].includes(report?.state) && Number.isFinite(percent) && percent>=0 && percent<=100;
-    const progress=section.querySelector('.job-progress');
-    if (!progress) continue;
-    progress.hidden=!valid;
-    if (!valid) continue;
-    const bar = progress.querySelector('progress');
-    const txt = progress.querySelector('span');
-    if (bar) bar.value=percent;
-    if (txt) txt.textContent=Math.round(percent)+'%';
+    const jobState = section.dataset.currentJob;
+    const jobId = section.dataset.jobId || '';
+    const job = jobId ? jobMap.get(jobId) : null;
+
+    if (jobState === 'starting') {
+      const vp = job?.verify_progress;
+      const progress = section.querySelector('.job-progress');
+      if (progress) {
+        progress.hidden = false;
+        const bar = progress.querySelector('progress');
+        const txt = progress.querySelector('span');
+        const pct = Number.isFinite(vp?.percent) ? Math.max(0, Math.min(100, vp.percent)) : 0;
+        if (bar) bar.value = pct;
+        if (txt) txt.textContent = `${Math.round(pct)}%`;
+      }
+      const meta = section.querySelector('.job-progress-meta');
+      if (meta) {
+        meta.hidden = false;
+        meta.textContent = verifyStageLabel(vp);
+      }
+      continue;
+    }
+
+    const activeState = ['running', 'paused', 'tool_change_wait'].includes(jobState);
+    const liveValid = status?.connected && !status.stale && activeState &&
+      ['Run', 'Pause', 'Hold', 'Wait', 'Tool'].includes(report?.state) &&
+      Number.isFinite(rawPercent) && rawPercent >= 0 && rawPercent <= 100;
+
+    if (liveValid && jobId) {
+      const prev = lastJobProgress.get(jobId);
+      // Hold monotonic line/percent across brief 0-value inter-op transitions.
+      const line = Number.isFinite(rawLine) && rawLine > 0 ? rawLine : (prev?.line ?? rawLine ?? 0);
+      const percent = rawPercent > 0 ? rawPercent : (prev?.percent ?? 0);
+      const elapsedSec = Number.isFinite(rawElapsed) && rawElapsed > 0 ? rawElapsed : (prev?.elapsedSec ?? 0);
+      lastJobProgress.set(jobId, { line, percent, elapsedSec });
+    } else if (!activeState && jobId) {
+      lastJobProgress.delete(jobId);
+    }
+
+    const cached = jobId ? lastJobProgress.get(jobId) : null;
+    const displayPercent = liveValid
+      ? (cached?.percent ?? rawPercent)
+      : (activeState && cached ? cached.percent : null);
+    const displayLine = liveValid
+      ? (cached?.line ?? rawLine)
+      : (activeState && cached ? cached.line : null);
+    const displayElapsed = liveValid
+      ? (cached?.elapsedSec ?? rawElapsed)
+      : (activeState && cached ? cached.elapsedSec : null);
+
+    const showBar = activeState && Number.isFinite(displayPercent);
+    const progress = section.querySelector('.job-progress');
+    if (progress) {
+      progress.hidden = !showBar;
+      if (showBar) {
+        const bar = progress.querySelector('progress');
+        const txt = progress.querySelector('span');
+        if (bar) bar.value = displayPercent;
+        if (txt) txt.textContent = `${Math.round(displayPercent)}%`;
+      }
+    }
+    const meta = section.querySelector('.job-progress-meta');
+    if (meta) {
+      if (!showBar) {
+        meta.hidden = true;
+      } else {
+        const m = estimateJobMetrics(job, displayLine, displayPercent, displayElapsed);
+        const parts = [];
+        if (m.cleanLine != null) {
+          parts.push(m.totalLines > 0
+            ? `Line ${formatCount(m.cleanLine)} / ${formatCount(m.totalLines)} (${formatCount(m.remainingLines)} left)`
+            : `Line ${formatCount(m.cleanLine)}`);
+        }
+        if (Number.isFinite(m.elapsedSec) && m.elapsedSec > 0) {
+          parts.push(`Elapsed ${formatRuntime(m.elapsedSec)}`);
+        }
+        if (Number.isFinite(m.remSec) && m.remSec > 0) {
+          parts.push(`Est. ${formatRuntime(m.remSec)} left`);
+        }
+        if (m.nextTool) {
+          const eta = Number.isFinite(m.nextTool.seconds) && m.nextTool.seconds > 0
+            ? ` in ~${formatRuntime(m.nextTool.seconds)}`
+            : '';
+          parts.push(`Next tool: T${m.nextTool.tool}${eta}`);
+        }
+        meta.hidden = parts.length === 0;
+        meta.textContent = parts.join(' · ');
+      }
+    }
   }
 }
 
@@ -77,10 +275,16 @@ export function activeJobCard(job, setup = null, status = null, toolLibrary = nu
   const toolWaitNote = job.state === 'tool_change_wait'
     ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then confirm below or press the button on the mill to probe TLO and continue.</p>`
     : '';
-  return `<section class="panel job-active" data-current-job="${esc(job.state)}">
+  const isStarting = job.state === 'starting';
+  const vp = job.verify_progress;
+  const initPct = isStarting ? Math.max(0, Math.min(100, vp?.percent ?? 0)) : (lastJobProgress.get(job.id)?.percent ?? null);
+  const showInitBar = isStarting || Number.isFinite(initPct);
+  const initMeta = isStarting ? verifyStageLabel(vp) : '';
+  return `<section class="panel job-active" data-current-job="${esc(job.state)}" data-job-id="${esc(job.id)}">
     <header class="job-panel-heading"><div><h2>Current job</h2><p>${esc(jobName(job))}</p></div><span class="job-state">${esc(labels[job.state])}</span></header>
     ${toolWaitNote}
-    <div class="job-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
+    <div class="job-progress"${showInitBar ? '' : ' hidden'}><progress max="100" value="${showInitBar ? Math.round(initPct) : 0}" aria-label="${isStarting ? 'Pre-start verification progress' : 'Program progress'}"></progress><span>${showInitBar ? Math.round(initPct) + '%' : ''}</span></div>
+    <p class="job-progress-meta mono fine"${initMeta ? '' : ' hidden'}>${esc(initMeta)}</p>
     ${jobActions(job, waitingTool != null ? `T${waitingTool}` : '')}
   </section>`;
 }
@@ -114,15 +318,34 @@ function formatCutterError(msg) {
   return text[0].toUpperCase() + text.slice(1);
 }
 
+function activeCutterError(cutter, status) {
+  const text = formatCutterError(cutter?.error);
+  if (!text) return '';
+  if (cutter?.state === 'completed') return '';
+  const r = status?.report;
+  const liveTool = r?.tool?.[0];
+  const hasValidTlo = Number.isFinite(r?.tool?.[1]);
+  const isIdle = status?.connected && !status?.stale && r?.state === 'Idle';
+  if (isIdle && hasValidTlo) {
+    // If the target tool from that record is now loaded with a valid TLO, or
+    // the error is from an older session (>10 min ago), suppress the stale alert.
+    if (cutter?.result?.tool != null && Number(cutter.result.tool) === Number(liveTool)) return '';
+    const updatedMs = Date.parse(cutter?.updated_at || '');
+    if (Number.isFinite(updatedMs) && Date.now() - updatedMs > 10 * 60 * 1000) return '';
+  }
+  return text;
+}
+
 export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null) {
   const measurement=setup?.measurement;
   const probed = !origin ? probedOriginInfo(setup) : null;
   const saved=!!origin || !!probed;
   const connected = !!status?.connected && !status?.stale;
   const tool=status?.report?.tool?.[0];
-  const needs=prepared?.required_tools?.length===1 ? prepared.required_tools[0] : null;
+  const reqTools=Array.isArray(prepared?.required_tools)?prepared.required_tools:[];
+  const needs=reqTools.length?reqTools[0]:null;
   const cutterReady=tool>=1 && tool<=99 && Number.isFinite(status?.report?.tool?.[1]);
-  const shouldPrepare=needs>=1 && needs<=99 && needs!==tool;
+  const shouldPrepare=needs>=1 && needs<=99 && needs!==tool && (reqTools.length===1 || !cutterReady || !reqTools.includes(tool));
   const toolAction=shouldPrepare?`Prepare T${needs}`:'Change tool';
   const toolAttr=shouldPrepare?`data-tool-number="${needs}"`:'';
   const toolState=toolProgress(setup?.cutter, true, toolLibrary);
@@ -139,7 +362,7 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
   const stock=origin&&spans.length?`<span class="job-subline">Stock ${spans.join(' · ')} mm</span>`:'';
   const skewBadge = setup?.stock_angle?.angle_degrees != null
     ? `<span class="job-subline">Skew: ${Number(setup.stock_angle.angle_degrees).toFixed(3)}°</span>` : '';
-  const cutterErr = formatCutterError(setup?.cutter?.error);
+  const cutterErr = activeCutterError(setup?.cutter, status);
   return `<section class="panel job-setup"><h2>Setup readiness</h2>
     <div class="job-setup-row"><div><h3>Work origin (${esc(probed?.wcs || 'G54')})</h3>${frame}${stock}${skewBadge}</div>
       <a class="button ${saved?'secondary':''}" href="${saved?'#setup':'#setup?tab=probe'}">${saved?'Setup &amp; stock':'Locate stock'}</a>
@@ -162,30 +385,103 @@ function uploadForm(file, unavailable, favorite) {
     <div class="job-file-pick">
       <input type="file" id="job-program" accept=".nc,.gcode,.tap,.cnc,.txt" ${unavailable?'disabled':''}>
       <label class="button ${file||favorite?'secondary':''}" for="job-program">${file?'Choose another file':'Choose G-code file'}</label>
-      <span>${file?esc(file.name):unavailable?'':'or drop a file here'}</span>
+      <span>${file?esc(file.name):unavailable?'Unavailable while busy':'or drop a file here'}</span>
     </div>
     <button type="submit" class="${emphasis}" ${unavailable||!file?'disabled':''}>Upload program</button>
   </form>`;
 }
 
+function programToolBadge(n, toolLibrary) {
+  const lib = Array.isArray(toolLibrary) ? toolLibrary : [];
+  const def = lib.find(t => Number(t.number) === Number(n));
+  if (def) {
+    const dNum = Number(def.diameter_mm || 0);
+    const d3 = dNum.toFixed(3);
+    const dStr = d3.endsWith('0') ? dNum.toFixed(2) : d3;
+    const dia = dNum > 0 ? ` (Ø${dStr})` : '';
+    return `<span class="badge">T${esc(n)} · ${esc(def.name)}${esc(dia)}</span>`;
+  }
+  return `<a class="badge warn" href="#tools">T${esc(n)} · Not in Tool Library</a>`;
+}
+
 function programRow(job, highlight, unavailable, toolLibrary) {
   const id=esc(job.id);
   const filename=esc(jobName(job));
-  const toolBadges=(job.required_tools??[]).map(n=>toolShortLabel(n, toolLibrary));
-  const metadata=[...toolBadges, fileSize(job.result?.bytes)].filter(Boolean);
+  const reqTools = Array.isArray(job.required_tools) ? job.required_tools : [];
+  const sizeLabel = fileSize(job.result?.bytes);
+  const toolsHtml = reqTools.length
+    ? `<div class="job-tool-badges">${reqTools.map(n => programToolBadge(n, toolLibrary)).join('')}</div>`
+    : '';
   const review=job.state==='ready'? `<button class="${highlight?'':'secondary'}" data-action="review-job" data-id="${id}" ${unavailable?'disabled':''}>Review start</button>`:
     `<span class="job-state">${esc(labels[job.state]??job.state)}</span>`;
   const prepare=job.file&&job.state==='ready'? `<button class="quiet" data-action="open-job-in-prepare" data-id="${id}" data-path="${esc(job.file)}" data-name="${filename}">Prepare &amp; sim</button>`:'';
   const restart=job.file&&job.state==='ready'? `<button class="secondary" data-action="open-restart-job" data-id="${id}">Restart from line…</button>`:'';
   const download=job.file&&job.state==='ready'? `<button class="quiet job-download" data-action="download-file" data-path="${esc(job.file)}" data-name="${filename}" ${unavailable?'disabled':''} aria-label="Download ${filename}">Download</button>`:'';
-  return `<tr><td><strong>${filename}</strong>${metadata.length?`<span class="job-subline">${esc(metadata.join(' · '))}</span>`:''}</td><td><div class="job-row-actions">${review}${prepare}${restart}${download}</div></td></tr>`;
+  const remove=job.state==='ready'? `<button class="quiet" data-action="delete-job" data-id="${id}" data-name="${filename}" ${unavailable?'disabled':''} aria-label="Delete ${filename}">Delete</button>`:'';
+  return `<tr><td class="job-queue-cell"><div class="job-queue-summary"><div class="job-prog-head"><strong>${filename}</strong>${sizeLabel?`<span class="mono fine nowrap">${esc(sizeLabel)}</span>`:''}</div>${toolsHtml}</div><div class="job-row-actions">${review}${prepare}${restart}${download}${remove}</div></td></tr>`;
 }
 
-export function jobHistory(jobs, date) {
-  if(!jobs.length)return '';
-  const canRestart = job => !!job.file && ['halted','canceled','failed','ready','completed'].includes(job.state);
-  return `<section class="panel job-history"><h2>Job history</h2><table aria-label="Job history"><tbody>${jobs.map(job=>
-    `<tr><td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(date(job.updated_at))}</span>${job.error?`<span class="job-error">${esc(job.error)}</span>`:''}</td><td><div class="job-row-actions"><span class="job-state">${esc(labels[job.state]??job.state)}</span>${canRestart(job)?`<button class="quiet" data-action="open-restart-job" data-id="${esc(job.id)}">Restart from line…</button>`:''}</div></td></tr>`).join('')}</tbody></table></section>`;
+export function jobHistory(jobs, date, recordings = [], replayMarkup = '') {
+  const recList = Array.isArray(recordings) ? recordings : [];
+  const recByJob = new Map(recList.map(r => [r.job_id, r]));
+  const seenJobIds = new Set();
+  const rows = [];
+  for (const job of (Array.isArray(jobs) ? jobs : [])) {
+    seenJobIds.add(job.id);
+    rows.push({ job, rec: recByJob.get(job.id) || null });
+  }
+  for (const rec of recList) {
+    if (!seenJobIds.has(rec.job_id)) {
+      rows.push({
+        job: {
+          id: rec.job_id,
+          name: rec.job_name || rec.job_id,
+          state: 'completed',
+          updated_at: rec.ended_at || rec.started_at,
+        },
+        rec,
+      });
+    }
+  }
+  rows.sort((a, b) => jobTimestampMs(b.job, b.rec) - jobTimestampMs(a.job, a.rec));
+  if (!rows.length && !replayMarkup) return '';
+  const canRestart = job => !!job.file && ['halted', 'canceled', 'failed', 'ready', 'completed'].includes(job.state);
+  const formatTelemetrySummary = rec => {
+    if (!rec) return '<span class="fine">—</span>';
+    const parts = [];
+    if (Number.isFinite(rec.peak_rpm) && rec.peak_rpm > 0) parts.push(`${Math.round(rec.peak_rpm)} RPM`);
+    if (Number.isFinite(rec.peak_temp_c) && rec.peak_temp_c > 0) parts.push(`${rec.peak_temp_c.toFixed(1)}°C`);
+    if (Number.isFinite(rec.peak_load_pct) && rec.peak_load_pct > 0) parts.push(`Peak load ${Math.round(rec.peak_load_pct)}%`);
+    else if (Number.isFinite(rec.peak_delta_pwm) && rec.peak_delta_pwm > 0) parts.push(`ΔPWM +${(rec.peak_delta_pwm * 100).toFixed(0)}%`);
+    const sampleNote = Number.isFinite(rec.sample_count) && rec.sample_count > 0 ? `${rec.sample_count} pts` : '';
+    return `<span class="mono nowrap">${esc(parts.join(' · ') || 'Recorded')}</span>${sampleNote ? `<span class="job-subline mono">${esc(sampleNote)}</span>` : ''}`;
+  };
+  return `<section class="panel job-history" id="job-history-panel" aria-labelledby="job-history-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="job-history-title">Job history &amp; flight recordings</h2>
+        <p class="tele-sub">Completed and interrupted runs paired with saved spindle telemetry replays.</p>
+      </div>
+      <span class="badge neutral">${rows.length} run${rows.length === 1 ? '' : 's'}</span>
+    </div>
+    <div class="table-wrap"><table aria-label="Job history" class="job-history-table">
+      <thead><tr><th>Program</th><th>Status</th><th>Telemetry</th><th>Alerts</th><th class="col-actions">Actions</th></tr></thead>
+      <tbody>${rows.map(({ job, rec }) => {
+        const alertCount = rec ? (Array.isArray(rec.alerts) ? rec.alerts.length : (rec.alerts ?? 0)) : 0;
+        const ts = date(job.updated_at || rec?.ended_at || rec?.started_at);
+        const stateText = labels[job.state] ?? job.state;
+        const stateCls = job.state === 'completed' ? 'good' : (job.state === 'failed' || job.state === 'halted' ? 'bad' : 'neutral');
+        return `<tr>
+          <td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(ts)}</span>${job.error ? `<span class="job-error">${esc(job.error)}</span>` : ''}</td>
+          <td class="nowrap"><span class="badge ${stateCls}">${esc(stateText)}</span></td>
+          <td>${formatTelemetrySummary(rec)}</td>
+          <td class="mono nowrap">${rec ? (alertCount > 0 ? `<span class="badge warn">${alertCount}</span>` : '0') : '—'}</td>
+          <td class="col-actions"><div class="job-row-actions">${rec ? `<button type="button" class="quiet" data-action="inspect-flight-recording" data-job-id="${esc(rec.job_id)}">Replay</button>` : ''}${canRestart(job) ? `<button type="button" class="quiet" data-action="open-restart-job" data-id="${esc(job.id)}">Restart from line…</button>` : ''}</div></td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table></div>
+    ${replayMarkup}
+  </section>`;
 }
 
 export function restartPlanSummary(plan, fmt) {
@@ -211,28 +507,40 @@ export function restartPlanSummary(plan, fmt) {
   return `<dl class="job-review-summary">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${warnings}${leadIn}`;
 }
 
-export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null) {
-  const recent=jobs.toReversed();
+export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null, selectedJobId = '') {
+  const recent=[...(Array.isArray(jobs) ? jobs : [])].sort((a, b) => jobTimestampMs(b) - jobTimestampMs(a));
   const active=recent.find(job=>running.includes(job.state));
   const transferring=recent.some(job=>transfers.includes(job.state));
   const programs=recent.filter(job=>job.state==='ready'||transfers.includes(job.state));
-  const history=recent.filter(job=>job.state!=='ready'&&!running.includes(job.state)&&!transfers.includes(job.state));
-  const newest=programs.find(job=>job.state==='ready');
+  const newest=programs.find(job=>job.state==='ready') || programs[0] || null;
+  const displayedProgram = programs.find(job => job.id === selectedJobId) || newest;
   const tool=status?.report?.tool?.[0];
   const origin=currentOrigin(setup);
   const probed=!origin ? probedOriginInfo(setup) : null;
   const originReady=!!origin || !!probed;
-  const reviewReady=originReady && tool>=1 && tool<=99 && (!newest?.required_tools?.length || newest.required_tools.length===1 && newest.required_tools[0]===tool);
+  const reviewReady=originReady && tool>=1 && tool<=99 && (!displayedProgram?.required_tools?.length || displayedProgram.required_tools.length===1 && displayedProgram.required_tools[0]===tool);
   const unavailable=!status?.connected || status.stale || status.report?.state!=='Idle' ||
     active || transferring || ['running','tool_change_wait'].includes(setup?.cutter?.state);
+  const queuePicker = programs.length > 1
+    ? `<div class="job-queue-picker">
+        <label for="job-queue-select" class="fine">Loaded (${programs.length})</label>
+        <select id="job-queue-select" aria-label="Select loaded program">${programs.map((job, idx) => {
+          const sz = fileSize(job.result?.bytes);
+          const tag = idx === 0 ? ' (Latest)' : '';
+          return `<option value="${esc(job.id)}"${displayedProgram && job.id === displayedProgram.id ? ' selected' : ''}>${esc(jobName(job))}${sz ? ' · ' + esc(sz) : ''}${tag}</option>`;
+        }).join('')}</select>
+      </div>`
+    : '';
+  const headerActions = displayedProgram
+    ? (queuePicker ? `<div class="actions">${queuePicker}</div>` : '')
+    : `<div class="actions"><a class="button quiet" href="#prepare">Open Prepare &amp; simulate</a><button type="button" class="quiet" data-action="open-restart-program">Restart from line…</button></div>`;
   return `<div class="jobs-console">
     ${active?activeJobCard(active, setup, status, toolLibrary):''}
-    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs &amp; queue</h2><div class="actions"><a class="button quiet" href="#prepare">Open Prepare &amp; simulate</a><button type="button" class="quiet" data-action="open-restart-program">Restart from line…</button></div></div>
-      ${active?'':uploadForm(file,unavailable,newest||!originReady)}
-      ${programs.length?`<table aria-label="Programs"><tbody>${programs.map(job=>programRow(job,job===newest&&reviewReady&&!file,unavailable,toolLibrary)).join('')}</tbody></table>`:'<p class="fine">Upload a G-code file here or queue an inspected/optimized program from Prepare &amp; simulate.</p>'}
+    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs on mill</h2>${headerActions}</div>
+      ${active?'':uploadForm(file,unavailable,displayedProgram||!originReady)}
+      ${displayedProgram?`<div class="table-wrap"><table aria-label="Programs" class="jobs-queue-table"><tbody>${programRow(displayedProgram,reviewReady&&!file,unavailable,toolLibrary)}</tbody></table></div>`:'<p class="fine">Upload a G-code file here or send a prepared program from Prepare &amp; simulate.</p>'}
     </section>`:''}
-    ${setupPanel(setup,status,newest,unavailable,origin,fmt,toolLibrary)}
-    ${jobHistory(history,date)}
+    ${setupPanel(setup,status,displayedProgram,unavailable,origin,fmt,toolLibrary)}
   </div>`;
 }
 
@@ -264,7 +572,11 @@ export function jobReviewSummary(review, fmt, toolLibrary = null) {
   if(runtime)rows.push(['Estimated runtime',runtime]);
   if(review.multi_tool && Array.isArray(review.tools) && review.tools.length>1)rows.push(['Tool sequence',review.tools.map(t=>toolShortLabel(t, toolLibrary)).join(' → ')]);
   if(review.tool_library_used)rows.push(['Envelopes','Tool library envelopes active']);
-  const skipped=review.unchecked_moves?`<p>${review.unchecked_moves} moves are outside the straight tool-tip fixture check. Review those paths in CAM.</p>`:'';
+  const skipped = review.unchecked_moves
+    ? (review.multi_tool
+      ? `<p class="fine">${review.unchecked_moves} post-tool-change positioning moves start from runtime M490.2 coordinates at clearance Z.</p>`
+      : `<p class="fine">${review.unchecked_moves} moves had unknown start coordinates; review those paths in CAM.</p>`)
+    : '';
   const issues=clearanceIssuesList(review.clearance_issues);
   return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${issues}${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
 }

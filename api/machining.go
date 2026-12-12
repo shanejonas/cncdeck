@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"cncdeck/carvera"
+	"cncdeck/workspace"
 )
 
 func (s Server) machiningRoutes(mux *http.ServeMux) {
@@ -68,15 +69,40 @@ func (s Server) machiningRoutes(mux *http.ServeMux) {
 				activeWCS = "G54"
 			}
 		}
+		hasProbedOrigin := (records["origin"] != nil && records["origin"].State == "completed") ||
+			(records["measurement"] != nil && records["measurement"].State == "completed")
+		if !hasProbedOrigin && activeWCS != "" {
+			if _, ok := probedOrigins[activeWCS]; ok {
+				hasProbedOrigin = true
+			}
+		}
+		if !hasProbedOrigin {
+			if _, ok := probedOrigins["G54"]; ok {
+				hasProbedOrigin = true
+			}
+		}
+		var resolvedPlate *carvera.ResolvedPlateTransform
+		var resolvedWorkOrigin *workspace.Pose
+		if pt, ok := s.Machine.ResolvedPlateTransform(); ok {
+			resolvedPlate = &pt
+			if hasProbedOrigin {
+				if simSetup, simErr := s.Machine.WorkspaceForSimulation(); simErr == nil && simSetup.WorkOrigin != (workspace.Pose{}) {
+					wo := simSetup.WorkOrigin
+					resolvedWorkOrigin = &wo
+				}
+			}
+		}
 		respond(w, map[string]any{
-			"workspace_revision": setup.Revision,
-			"measurement":        records["measurement"],
-			"origin":             records["origin"],
-			"cutter":             records["cutter"],
-			"can_apply_origin":   s.Machine.CanApplyStockOrigin(records["measurement"]),
-			"active_wcs":         activeWCS,
-			"probed_origins":     probedOrigins,
-			"stock_angle":        stockAngle,
+			"workspace_revision":       setup.Revision,
+			"measurement":              records["measurement"],
+			"origin":                   records["origin"],
+			"cutter":                   records["cutter"],
+			"can_apply_origin":         s.Machine.CanApplyStockOrigin(records["measurement"]),
+			"active_wcs":               activeWCS,
+			"probed_origins":           probedOrigins,
+			"stock_angle":              stockAngle,
+			"resolved_plate_transform": resolvedPlate,
+			"resolved_work_origin":     resolvedWorkOrigin,
 		}, nil)
 	})
 	mux.HandleFunc("POST /machining/stock/replace", func(w http.ResponseWriter, r *http.Request) {

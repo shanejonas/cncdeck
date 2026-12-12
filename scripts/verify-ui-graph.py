@@ -450,6 +450,7 @@ def _audit_page_dom(page) -> dict:
             }
         }
         const wrappedButtons = [];
+        const contentButtonIds = {};
         for (const b of document.querySelectorAll('button')) {
             if (b.closest('[hidden]') || b.offsetParent === null) continue;
             const r = b.getBoundingClientRect();
@@ -457,8 +458,11 @@ def _audit_page_dom(page) -> dict:
             if (r.height > 54 && txt.length > 0 && txt.length < 28 && !b.closest('#pendant-cockpit') && !b.classList.contains('run-halt-btn')) {
                 wrappedButtons.push({text: txt, h: Math.round(r.height), w: Math.round(r.width)});
             }
+            if (b.id && b.closest('#content')) {
+                contentButtonIds[b.id] = txt;
+            }
         }
-        return {docOverflow, unlabeled, wrappedButtons};
+        return {docOverflow, unlabeled, wrappedButtons, contentButtonIds};
     }""")
 
 
@@ -530,16 +534,19 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
                 if chrome:
                     launch_kwargs["executable_path"] = chrome
                 browser = pw.chromium.launch(**launch_kwargs)
+                shared_btn_ids = set(graph.get("global_shared_button_ids", []))
                 for width, height in [(1440, 900), (1024, 768)]:
                     page = browser.new_page(viewport={"width": width, "height": height})
                     page_errors: list[str] = []
                     page.on("pageerror", lambda e: page_errors.append(str(e)))
                     page.goto(base, wait_until="domcontentloaded")
                     page.wait_for_selector("#pendant-cockpit")
+                    button_views: dict[str, dict[str, str]] = collections.defaultdict(dict)
                     for nid, node in graph["nodes"].items():
                         route = node.get("route", "")
                         if not route.startswith("#"):
                             continue
+                        top_view = nid.split(".")[0]
                         page.goto(f"{base}/{route}", wait_until="domcontentloaded")
                         page.wait_for_timeout(350)
                         if node.get("panel_click"):
@@ -553,7 +560,7 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
                             if loc.count() == 0 or not loc.first.is_visible():
                                 errors.append(f"[Live-DOM {width}x{height}] node {nid!r} selector {sel!r} not visible on {route}")
 
-                        def record_audit(label: str) -> None:
+                        def record_audit(label: str, record_buttons: bool = False) -> None:
                             audit = _audit_page_dom(page)
                             if audit["docOverflow"] > 2:
                                 errors.append(
@@ -567,8 +574,11 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
                                 errors.append(
                                     f"[Live-Wrap {width}x{height}] {label} tall/wrapped button {wb['text']!r} ({wb['w']}x{wb['h']}px)"
                                 )
+                            if record_buttons:
+                                for bid, btxt in audit.get("contentButtonIds", {}).items():
+                                    button_views[bid][top_view] = btxt
 
-                        record_audit(f"{nid} ({route})")
+                        record_audit(f"{nid} ({route})", record_buttons=(width == 1440))
 
                         for trig_name, trig_sel in node_open_triggers.get(nid, []):
                             tbtn = page.locator(trig_sel)
@@ -577,9 +587,22 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
                                 page.wait_for_timeout(250)
                                 record_audit(f"{nid}+{trig_name} ({route})")
 
+                    if width == 1440:
+                        for bid, views_map in sorted(button_views.items()):
+                            if len(views_map) > 1 and bid not in shared_btn_ids:
+                                sample_txt = next(iter(views_map.values()), "")
+                                errors.append(
+                                    f"[T2:Cross-View-Duplicate-Button] button #{bid} ({sample_txt!r}) appears visible on multiple top-level views: {sorted(views_map.keys())}"
+                                )
+
                     if page_errors:
                         errors.append(f"[Live-JS {width}x{height}] uncaught errors: {page_errors}")
                     page.close()
+
+                # Live-state #run audit (Tenets 9 & 10): exercise active job, M6 tool_change_wait,
+                # compact multi-job queue picker, temporal panel order, and merged history + replay.
+                live_errors = _audit_live_run_states(browser, base, graph)
+                errors.extend(live_errors)
                 browser.close()
         finally:
             proc.terminate()
@@ -588,6 +611,183 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
             except subprocess.TimeoutExpired:
                 proc.kill()
     return errors, warnings
+
+
+def _wait_job_state(req, base: str, job_id: str, wanted: set[str], timeout: float = 15.0) -> dict | None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = req.get(f"{base}/jobs/{job_id}")
+        if r.ok:
+            data = r.json()
+            if data.get("state") in wanted:
+                return data
+        time.sleep(0.15)
+    return None
+
+
+def _audit_live_run_states(browser, base: str, graph: dict) -> list[str]:
+    """Verify #run invariants under populated active-cut, tool-change, and completed-history states."""
+    errors: list[str] = []
+    page = browser.new_page(viewport={"width": 1440, "height": 900})
+    page_errors: list[str] = []
+    page.on("pageerror", lambda e: page_errors.append(str(e)))
+    try:
+        req = page.request
+        # Prepare two queued jobs so the compact queue dropdown is exercised too.
+        mt_prog = (
+            "G21 G90 G54 G17\n"
+            "M6 T1\nM3 S12000\nG0 Z10\nG0 X10 Y10\nG1 Z-1 F120\nG1 X25 Y10 F400\nG0 Z10\nM5\n"
+            "M6 T11\nM3 S12000\nG0 Z10\nG1 Z-1 F120\nG1 X25 Y20 F400\nG0 Z10\nM5\nM30\n"
+        ).encode("utf-8")
+        simple_prog = b"G21 G90 G54\nM3 S10000\nG0 Z10\nG1 Z-1 F120\nG1 X15 Y15 F300\nG0 Z10\nM5\nM30\n"
+
+        p1 = req.post(
+            f"{base}/jobs?name=audit-multitool.nc",
+            headers={"Idempotency-Key": "ui-audit-mt-1", "Content-Type": "application/octet-stream"},
+            data=mt_prog,
+        ).json()
+        job_mt = p1.get("job_id") or p1.get("id")
+        if job_mt:
+            _wait_job_state(req, base, job_mt, {"ready"})
+
+        p2 = req.post(
+            f"{base}/jobs?name=audit-queued-a.nc",
+            headers={"Idempotency-Key": "ui-audit-q-1", "Content-Type": "application/octet-stream"},
+            data=simple_prog,
+        ).json()
+        if p2.get("job_id"):
+            _wait_job_state(req, base, p2["job_id"], {"ready"})
+
+        p3 = req.post(
+            f"{base}/jobs?name=audit-queued-b.nc",
+            headers={"Idempotency-Key": "ui-audit-q-2", "Content-Type": "application/octet-stream"},
+            data=simple_prog,
+        ).json()
+        if p3.get("job_id"):
+            _wait_job_state(req, base, p3["job_id"], {"ready"})
+
+        # Start multi-tool job -> enters tool_change_wait for T11 while T1 is installed.
+        req.post(f"{base}/jobs/{job_mt}/start", headers={"Idempotency-Key": "ui-audit-mt-start"})
+        st = _wait_job_state(req, base, job_mt, {"tool_change_wait", "completed", "failed"})
+        if not st or st.get("state") != "tool_change_wait":
+            errors.append(f"[T10:Live-Run] expected multi-tool job to enter tool_change_wait, got {st}")
+            return errors
+
+        # Check #run while paused at M6 T11 at both desktop and shop-tablet viewports.
+        for width, height in [(1440, 900), (1024, 768)]:
+            page.set_viewport_size({"width": width, "height": height})
+            page.goto(f"{base}/#run", wait_until="domcontentloaded")
+            page.wait_for_selector('.job-active[data-current-job="tool_change_wait"]', timeout=10000)
+            page.wait_for_timeout(300)
+
+            res = page.evaluate("""() => {
+                const bar = document.getElementById('global-run-bar');
+                const barHidden = !bar || bar.hidden || getComputedStyle(bar).display === 'none';
+                const confirmBtn = document.querySelector('.job-active [data-action="finish-cutter"]');
+                const confirmText = confirmBtn ? confirmBtn.textContent.trim() : '';
+                const vacText = document.getElementById('machine-vacuum-panel')?.textContent || '';
+                const autoStart = document.getElementById('chatter-auto-start');
+                return { barHidden, confirmText, hasUnknownFw: vacText.includes('Firmware auto_ext_out: Unknown'), hasAutoStart: !!autoStart };
+            }""")
+            if graph.get("nodes", {}).get("run", {}).get("suppress_global_run_bar") and not res["barHidden"]:
+                errors.append(f"[T9:Global-Bar-Dup {width}x{height}] #global-run-bar must be hidden on #run while job is active")
+            if "T11" not in res["confirmText"] or res["confirmText"] == "Confirm T1":
+                errors.append(f"[T10:Tool-Change-Target {width}x{height}] active job confirm button must name target T11, got {res['confirmText']!r}")
+            if res["hasUnknownFw"]:
+                errors.append(f"[T9:Signal-Noise {width}x{height}] #machine-vacuum-panel must omit 'Firmware auto_ext_out: Unknown' badge")
+            if not res["hasAutoStart"]:
+                errors.append(f"[T9:Chatter-AutoStart {width}x{height}] missing #chatter-auto-start checkbox in Acoustic Chatter FFT Monitor")
+
+            audit = _audit_page_dom(page)
+            if audit["docOverflow"] > 2:
+                errors.append(f"[Live-Overflow {width}x{height}] #run(tool_change_wait) horizontal overflow by {audit['docOverflow']}px")
+            for item in audit["unlabeled"]:
+                errors.append(f"[Live-A11y {width}x{height}] #run(tool_change_wait) unlabeled control: {item}")
+
+        # Verify #global-run-bar IS visible on #pendant during the same active job, names T11,
+        # and #pendant does not render a duplicate .pendant-job-strip beneath it.
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{base}/#pendant", wait_until="domcontentloaded")
+        page.wait_for_selector("#pendant-cockpit")
+        page.wait_for_timeout(350)
+        bar_info = page.evaluate("""() => {
+            const bar = document.getElementById('global-run-bar');
+            const dupStrip = document.querySelector('.pendant-job-strip');
+            return { hidden: !bar || bar.hidden, text: bar ? bar.textContent : '', hasDupStrip: !!dupStrip };
+        }""")
+        if bar_info["hidden"] or "T11" not in bar_info["text"]:
+            errors.append(f"[T10:Global-Bar-Pendant] expected visible #global-run-bar naming T11 on #pendant, got {bar_info}")
+        if bar_info["hasDupStrip"]:
+            errors.append("[T2:Pendant-Dup-Banner] duplicate .pendant-job-strip must not render beneath #global-run-bar")
+
+        # Navigate back to #run, click Confirm T11 installed via UI, and verify auto-refresh of flight recording Replay.
+        page.goto(f"{base}/#run", wait_until="domcontentloaded")
+        page.wait_for_selector('.job-active [data-action="finish-cutter"]', timeout=10000)
+        page.locator('.job-active [data-action="finish-cutter"]').click()
+        page.wait_for_selector('#job-history-panel [data-action="inspect-flight-recording"]', timeout=20000)
+
+        temporal_order = graph.get("nodes", {}).get("run", {}).get("temporal_order", [])
+        for width, height in [(1440, 900), (1024, 768)]:
+            page.set_viewport_size({"width": width, "height": height})
+            page.goto(f"{base}/#run", wait_until="domcontentloaded")
+            page.wait_for_selector("#job-history-panel", timeout=10000)
+            page.wait_for_timeout(350)
+
+            check = page.evaluate("""(orderSelectors) => {
+                const queueRows = document.querySelectorAll('.jobs-programs tbody tr').length;
+                const queueSelect = document.getElementById('job-queue-select');
+                const selectedOptText = queueSelect ? (queueSelect.selectedOptions[0]?.textContent || '') : '';
+                const displayedName = document.querySelector('.jobs-programs tbody strong')?.textContent?.trim() || '';
+                const selectSynced = !queueSelect || (displayedName && selectedOptText.includes(displayedName));
+                const positions = orderSelectors.map(sel => {
+                    const el = document.querySelector(sel);
+                    return el ? { sel, top: Math.round(el.getBoundingClientRect().top) } : { sel, top: null };
+                });
+                const replayBtn = document.querySelector('#job-history-panel [data-action="inspect-flight-recording"]');
+                const teleHasFlightTable = !!document.querySelector('#machine-telemetry-panel [data-action="inspect-flight-recording"]');
+                return { queueRows, hasQueueSelect: !!queueSelect, selectSynced, selectedOptText, displayedName, positions, hasReplayBtn: !!replayBtn, teleHasFlightTable };
+            }""", temporal_order)
+
+            if not check["hasQueueSelect"] or check["queueRows"] != 1:
+                errors.append(
+                    f"[T9:Compact-Queue {width}x{height}] expected #job-queue-select with 1 compact program row when 2 jobs queued, got rows={check['queueRows']} select={check['hasQueueSelect']}"
+                )
+            if not check["selectSynced"]:
+                errors.append(
+                    f"[T10:Queue-Desync {width}x{height}] #job-queue-select ({check['selectedOptText']!r}) disagrees with displayed program ({check['displayedName']!r})"
+                )
+            if check["teleHasFlightTable"]:
+                errors.append(f"[T9:Merged-History {width}x{height}] duplicate flight recordings table found inside #machine-telemetry-panel")
+            tops = [p["top"] for p in check["positions"]]
+            if any(t is None for t in tops) or tops != sorted(tops):
+                errors.append(f"[T9:Temporal-Order {width}x{height}] #run panels out of temporal order: {check['positions']}")
+            if not check["hasReplayBtn"]:
+                errors.append(f"[T9:Merged-History {width}x{height}] completed job flight recording Replay button missing from #job-history-panel")
+            if not page.locator('#machine-telemetry-panel .tele-chart-card').count() == 4:
+                errors.append(f"[T9:Load-Chart {width}x{height}] expected 4 telemetry cards (RPM, Spindle Load, Temp, Feed Override), got {page.locator('#machine-telemetry-panel .tele-chart-card').count()}")
+
+            audit = _audit_page_dom(page)
+            if audit["docOverflow"] > 2:
+                errors.append(f"[Live-Overflow {width}x{height}] #run(populated-history) horizontal overflow by {audit['docOverflow']}px")
+            for wb in audit["wrappedButtons"]:
+                errors.append(f"[Live-Wrap {width}x{height}] #run(populated-history) wrapped button {wb['text']!r} ({wb['w']}x{wb['h']}px)")
+            for item in audit["unlabeled"]:
+                errors.append(f"[Live-A11y {width}x{height}] #run(populated-history) unlabeled control: {item}")
+
+        # Exercise Delete on one of the 2 loaded programs via UI confirmation modal.
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{base}/#run", wait_until="domcontentloaded")
+        page.wait_for_selector('.jobs-programs [data-action="delete-job"]', timeout=10000)
+        page.locator('.jobs-programs [data-action="delete-job"]').first.click()
+        page.wait_for_selector("#confirm-dialog[open]", timeout=5000)
+        page.locator("#confirm-yes").click()
+        page.wait_for_function("() => !document.getElementById('job-queue-select')", timeout=8000)
+
+        if page_errors:
+            errors.append(f"[Live-JS #run-states] uncaught errors: {page_errors}")
+    finally:
+        page.close()
+    return errors
 
 
 def main() -> int:

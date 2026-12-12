@@ -374,3 +374,117 @@ func TestVacuumLifecycleAndCooldown(t *testing.T) {
 		t.Fatalf("expected immediate EXT off with CooldownSeconds=0: %+v err=%v", st, err)
 	}
 }
+
+func TestVacuumStatusSkipsDiagnosticWhileJobRunning(t *testing.T) {
+	ctx := context.Background()
+	c := machine(t, simulator.Faults{JobDuration: 1200 * time.Millisecond})
+
+	// Initial idle VacuumStatus populates cached EXT state.
+	if _, err := c.VacuumStatus(ctx); err != nil {
+		t.Fatalf("initial VacuumStatus: %v", err)
+	}
+	countDiag := func() int {
+		n := 0
+		for _, cmd := range c.sim.Commands() {
+			if cmd == "diagnose" {
+				n++
+			}
+		}
+		return n
+	}
+	beforeRun := countDiag()
+	if beforeRun == 0 {
+		t.Fatal("expected initial idle VacuumStatus to query diagnose")
+	}
+	// Repeated idle VacuumStatus calls on the same connection generation must
+	// reuse the cached EXT state without polling diagnose again.
+	for i := 0; i < 3; i++ {
+		if _, err := c.VacuumStatus(ctx); err != nil {
+			t.Fatalf("cached idle VacuumStatus #%d: %v", i, err)
+		}
+	}
+	if afterIdle := countDiag(); afterIdle != beforeRun {
+		t.Fatalf("idle VacuumStatus sent %d extra diagnose command(s); expected 0", afterIdle-beforeRun)
+	}
+
+	// Start a job and call VacuumStatus repeatedly while it is running.
+	job := prepared(t, c)
+	op, err := c.StartJob(ctx, job.ID, "vac-no-diag-during-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, c, job.ID, "running")
+	for i := 0; i < 5; i++ {
+		st, err := c.VacuumStatus(ctx)
+		if err != nil {
+			t.Fatalf("VacuumStatus during run #%d failed: %v", i, err)
+		}
+		if st.EXTOn == nil {
+			t.Fatalf("expected cached EXTOn during run, got nil")
+		}
+	}
+	if afterRun := countDiag(); afterRun != beforeRun {
+		t.Fatalf("VacuumStatus sent %d diagnose command(s) during an active job; must send 0", afterRun-beforeRun)
+	}
+	until(t, c, op.ID, "completed")
+}
+
+func TestVacuumPausesDuringLiveMidJobToolChangeWait(t *testing.T) {
+	ctx := context.Background()
+	tool, target, tlo := 11, -1, -10.0
+	c := machine(t, simulator.Faults{
+		Version:      "2.2.0c",
+		MotionDelay:  10 * time.Millisecond,
+		ToolNumber:   &tool,
+		TargetTool:   &target,
+		ToolOffset:   &tlo,
+		StockFixture: &simulator.StockFixture{},
+	})
+
+	if _, err := c.SetVacuumPolicy(VacuumPolicy{
+		AutoEXT:               true,
+		CooldownSeconds:       0,
+		PauseDuringToolChange: true,
+		PowerPercent:          100,
+	}); err != nil {
+		t.Fatalf("SetVacuumPolicy: %v", err)
+	}
+
+	prog := "G21 G90 G54 G17\nM6 T11\nM3 S12000\nG0 Z10\nG0 X10 Y10\nG1 Z-1 F120\nG1 X20 Y10 F400\nG0 Z10\nM5\nM6 T1\nM3 S12000\nG0 Z10\nG1 Z-1 F120\nG0 Z10\nM5\nM30\n"
+	prep, err := c.Prepare(ctx, "vac-multitool.nc", []byte(prog), "vac-mt-prep")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	until(t, c, prep.ID, "completed")
+
+	startOp, err := c.StartJob(ctx, prep.JobID, "vac-mt-start")
+	if err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	until(t, c, prep.JobID, "tool_change_wait")
+
+	// Machine is in firmware State: "Tool" — Auto-EXT must have turned EXT off.
+	st, err := c.VacuumStatus(ctx)
+	if err != nil {
+		t.Fatalf("VacuumStatus during tool_change_wait: %v", err)
+	}
+	if st.EXTOn == nil || *st.EXTOn {
+		t.Fatalf("expected EXT vacuum OFF during M6 tool_change_wait (State: Tool), got %+v", st)
+	}
+
+	// Manual toggle in Tool state must also succeed.
+	if st, err = c.SetEXTLive(ctx, true); err != nil || st.EXTOn == nil || !*st.EXTOn {
+		t.Fatalf("SetEXTLive(true) in Tool state failed: %+v err=%v", st, err)
+	}
+	if st, err = c.SetEXTLive(ctx, false); err != nil || st.EXTOn == nil || *st.EXTOn {
+		t.Fatalf("SetEXTLive(false) in Tool state failed: %+v err=%v", st, err)
+	}
+
+	// ConfirmCutter (UI "Confirm T1 installed") must also work during tool_change_wait
+	// even when the job was started via StartJob (POST /jobs/{id}/start).
+	if _, err := c.ConfirmCutter(ctx, true); err != nil {
+		t.Fatalf("ConfirmCutter during tool_change_wait: %v", err)
+	}
+	until(t, c, prep.JobID, "completed")
+	until(t, c, startOp.ID, "completed")
+}

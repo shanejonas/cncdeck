@@ -19,6 +19,124 @@ type modeledStockBounds struct {
 	HasJawCal   bool
 }
 
+// ResolvedPlateTransform describes the active plate-to-machine coordinate
+// mapping resolved from saved MachineFromPlate or machine anchor settings plus
+// the latest matching fixed-jaw indication.
+type ResolvedPlateTransform struct {
+	Pose           workspace.Pose `json:"pose"`
+	ReferenceTLOMM float64        `json:"reference_tlo_mm"`
+	HasJawCal      bool           `json:"has_jaw_cal"`
+}
+
+// ResolvedPlateTransform computes the active plate-to-machine transform for
+// live 3D spindle display and simulation alignment without mutating workspace
+// state. Returns (zero, false) when no explicit MachineFromPlate or valid
+// machine profile anchor is available.
+func (c *Controller) ResolvedPlateTransform() (ResolvedPlateTransform, bool) {
+	s, err := c.Workspace()
+	if err != nil {
+		return ResolvedPlateTransform{}, false
+	}
+	tlo := 0.0
+	if snap := c.session.snapshot(); snap.Report != nil && len(snap.Report.Tool) >= 2 && finite(snap.Report.Tool[1]) {
+		tlo = snap.Report.Tool[1]
+	}
+	if s.MachineFromPlate != nil {
+		return ResolvedPlateTransform{
+			Pose:           *s.MachineFromPlate,
+			ReferenceTLOMM: tlo,
+			HasJawCal:      true,
+		}, true
+	}
+	prof, err := c.Profile()
+	if err != nil {
+		if c.cfg.Capability == Simulation {
+			prof = defaultSimulatorProfile(nil)
+		} else {
+			return ResolvedPlateTransform{}, false
+		}
+	}
+	settings, err := c.anchorSettings(prof)
+	if err != nil {
+		return ResolvedPlateTransform{}, false
+	}
+	ax, err := jawSetting(settings, "coordinate.anchor1_x")
+	if err != nil {
+		return ResolvedPlateTransform{}, false
+	}
+	ay, err := jawSetting(settings, "coordinate.anchor1_y")
+	if err != nil {
+		return ResolvedPlateTransform{}, false
+	}
+	aw, err := jawSetting(settings, "coordinate.anchor_width")
+	if err != nil || math.Abs(aw-15) > .001 || s.Plate.HoleMapID != workspace.Fixtures().ID {
+		return ResolvedPlateTransform{}, false
+	}
+	plate := workspace.Pose{Position: workspace.Vec3{ax - 7.5 - aw/2, ay - 7.5 - aw/2, 0}}
+
+	viseID := s.Stock.Holding.ViseID
+	if viseID == "" {
+		for _, v := range s.Vises {
+			if v.Jaws.Fixed.Mounted {
+				viseID = v.ID
+				break
+			}
+		}
+	}
+	hasJawCal := false
+	if viseID != "" {
+		if v, vErr := jawVise(s, viseID); vErr == nil {
+			if latest, err := c.LatestJawReading(v.ID); err == nil {
+				record, _ := latest["record"].(*Record)
+				if record != nil && latest["matches_fixed_setup"] == true {
+					var jaw JawReading
+					if json.Unmarshal(record.Result, &jaw) == nil && jaw.TopContact != nil && jaw.Fit != nil {
+						face := plate.Apply(v.Jaws.Fixed.Pose.Apply(workspace.Vec3{0, workspace.SmoothInsert().Inset, 0}))
+						faceYaw := (plate.Yaw + v.Jaws.Fixed.Pose.Yaw) * math.Pi / 180
+						nx, ny := -math.Sin(faceYaw), math.Cos(faceYaw)
+						shift := (jaw.Fit.FaceMidXY[0]-face[0])*nx + (jaw.Fit.FaceMidXY[1]-face[1])*ny
+						if math.Abs(shift) <= 4 {
+							plate.Position[0] += shift * nx
+							plate.Position[1] += shift * ny
+							jawTopPlateZ := v.Jaws.Fixed.Pose.Position[2] + workspace.SmoothInsert().TopHeight
+							refTLO := tlo
+							if refTLO == 0 && jaw.Plan.TLO != 0 {
+								refTLO = jaw.Plan.TLO
+							}
+							jawTopMachZ := (*jaw.TopContact)[2] + (refTLO - jaw.Plan.TLO)
+							plate.Position[2] = jawTopMachZ - jawTopPlateZ
+							tlo = refTLO
+							hasJawCal = true
+						}
+					}
+				}
+			}
+		}
+	}
+	if !hasJawCal && c.cfg.Capability == Simulation {
+		plate.Position[2] = -87.35
+	}
+	if !hasJawCal && c.cfg.Capability != Simulation {
+		// Still valid in XY from anchors; estimate Z from latest probed G54 if available.
+		if probed, err := c.ProbedOrigins(); err == nil {
+			if po, ok := probed["G54"]; ok && po.ProbedAxes[2] {
+				_, hi := workspace.StockBox(s.Stock).Bounds()
+				refTLO := po.ProbeTLO
+				if tlo != 0 {
+					refTLO = tlo
+				}
+				plate.Position[2] = (po.Origin[2] + refTLO) - hi[2]
+				tlo = refTLO
+			}
+		}
+	}
+	return ResolvedPlateTransform{
+		Pose:           plate,
+		ReferenceTLOMM: tlo,
+		HasJawCal:      hasJawCal,
+	}, true
+}
+
 func (c *Controller) modeledStockMachineBounds(start workspace.Vec3, tlo, radius float64, profile *MachineProfile) (modeledStockBounds, error) {
 	var out modeledStockBounds
 	s, err := c.Workspace()

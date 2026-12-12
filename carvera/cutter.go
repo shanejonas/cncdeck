@@ -65,8 +65,19 @@ func (c *Controller) prepareTool(ctx context.Context, tool int, confirmed, calib
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
-		defer func() { c.mu.Lock(); c.toolChangeRunning = false; c.toolChangeTarget = 0; c.mu.Unlock() }()
+		released := false
+		release := func() {
+			if released {
+				return
+			}
+			released = true
+			c.mu.Lock()
+			c.toolChangeRunning = false
+			c.toolChangeTarget = 0
+			c.mu.Unlock()
+			c.release()
+		}
+		defer release()
 		run, cancel := context.WithTimeout(c.ctx, 6*time.Minute)
 		defer cancel()
 		result, err := c.changeCutter(run, t, tool, epoch, rec.ID)
@@ -74,6 +85,7 @@ func (c *Controller) prepareTool(ctx context.Context, tool int, confirmed, calib
 			_ = c.RecordToolCalibration(tool, *result)
 		}
 		measurement.TLO = result
+		release()
 		_, _ = c.finishMachiningRecord(rec, err, measurement)
 	}()
 	return rec, nil

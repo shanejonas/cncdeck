@@ -274,6 +274,19 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			"report":  report,
 		}, nil)
 	})
+	mux.HandleFunc("POST /metrology/surface-maps/{id}/apply-max-z", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			WCS string `json:"wcs"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := decode(w, r, &q); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		v, err := s.Machine.ApplySurfaceMapMaxZ(r.Context(), r.PathValue("id"), q.WCS)
+		respond(w, v, err)
+	})
 
 	// -------------------------------------------------------------------------
 	// Pillar 4: Workholding Presets & BVH Mesh Clearance

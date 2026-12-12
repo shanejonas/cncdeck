@@ -58,13 +58,23 @@ CNCdeck's web UI is embedded in a single static Go binary with a strict Content-
 - **Legibility**: High-contrast dark industrial palette, monospace tabular numerals (`font-variant-numeric: tabular-nums`) for all coordinates/TLOs/metrics, zero mid-word wrapping (`Uncalibrate / d`), zero horizontal page overflow at desktop (`1440×900`) and shop-tablet (`1024×768`) viewports.
 - **Motion discipline**: Animate only compositor properties (`transform`, `opacity`), respect `prefers-reduced-motion`, and never let 2-second status polling clobber active form input or focus.
 
+### 9. Temporal Hierarchy & Signal-to-Noise
+Order panels on operational views by time horizon from top to bottom: **Immediate Actions & Active Job → Real-Time Readouts (Telemetry, Acoustic FFT, Camera, Vacuum) → Historical Logs (Job History & Flight Recordings)**.
+- **Do**: Merge overlapping historical tables (e.g., pair past jobs with their flight recordings in one `Job history & flight recordings` table at the bottom of `#run`); keep growing alert/log feeds inside a fixed-height scrollable area (`max-height <= 220px`, newest first, sentence-case messages); show only the active/selected queued job with a dropdown when multiple jobs are queued; hide the global run banner on `#run` where the active job card is already the primary surface.
+- **Don't**: Sandwich historical tables between two real-time monitors; display `"Unknown"` hardware badges when the machine has not reported a value; let watchdog alerts push live panels off-screen indefinitely; draw overlapping canvas frequency labels on the same horizontal baseline.
+
+### 10. Live-State & Wire Discipline
+Audit and visually verify every operational screen in **populated, active-motion, pause/tool-change, and populated-history states**—never solely in empty Idle state.
+- **Do**: Test `#run` with active progress bars, `M6` tool-change prompts naming the target tool (`tool[2]`), multiple queued jobs, populated watchdog alerts, and completed flight recordings at both `1440×900` and `1024×768`; keep live cutting wire traffic quiet (zero blocking console commands such as `diagnose`, `model`, or `version` on background timers while a job is running).
+- **Don't**: Treat a passing empty-Idle screenshot or empty-state DOM check as proof that an active cutting cockpit is bug-free; allow transient `0`/empty inter-op firmware status frames to hide the active job progress bar.
+
 ---
 
 ## Required UI/UX Engineering Process
 
 For any new screen, workflow, or non-trivial UI refactor:
 1. **Storyboard first**: Sketch the end-to-end operator journey (*Trigger → Preconditions → Visible context → Clicks → 3D/machine feedback → Next state*) and check the click budget before writing code.
-2. **Update the interaction graph**: Declare screens, capabilities, actions, and invariants in [docs/ui-graph.json](./ui-graph.json).
-3. **Implement with `.agents/skills/cncdeck-ui/SKILL.md`**: Apply CNCdeck craft, strict CSP, and accessibility checks.
-4. **Run automated verification**: Execute `./scripts/validate-offline.sh` (which runs `scripts/verify-ui-graph.py --live` + Playwright E2E) and `tests/ux_storyboard.py`.
-5. **Comprehensive 4-lens review (iterate until clean)**: For any substantial UI change (new views, multi-panel refactors, or workflow restructuring), run all four review lenses — (1) `verify-ui-graph.py --live`, (2) independent Interaction Architect audit, (3) independent Cold-Start Operator Playwright audit on a fresh simulator database with no pre-seeded profile, and (4) independent Visual Craft & Shop-Tablet inspection of all storyboard PNGs (`1440×900` and `1024×768`). Fix all P0 and P1 findings and re-run until the review comes back clean before shipping or hardware testing.
+2. **Update the interaction graph**: Declare screens, capabilities, actions, temporal ordering, and invariants in [docs/ui-graph.json](./ui-graph.json).
+3. **Implement with `.agents/skills/cncdeck-ui/SKILL.md`**: Apply CNCdeck craft, strict CSP, temporal hierarchy, and accessibility checks.
+4. **Run automated verification**: Execute `./scripts/validate-offline.sh` (which runs `scripts/verify-ui-graph.py --live` including active-job and tool-change live-state checks + Playwright E2E) and `tests/ux_storyboard.py`.
+5. **Comprehensive 4-lens review (iterate until clean)**: For any substantial UI change (new views, multi-panel refactors, or workflow restructuring), run all four review lenses — (1) `verify-ui-graph.py --live`, (2) independent Interaction Architect audit, (3) independent Cold-Start Operator Playwright audit on a fresh simulator database with no pre-seeded profile, and (4) independent Visual Craft & Shop-Tablet inspection of all storyboard PNGs (`1440×900` and `1024×768`, including active-job, tool-change, and populated-history frames). Fix all P0 and P1 findings and re-run until the review comes back clean before shipping or hardware testing.

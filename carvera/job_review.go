@@ -64,9 +64,15 @@ func (c *Controller) ReviewJob(ctx context.Context, jobID string) (JobReview, er
 	if job.Kind != "job" || job.State != "ready" {
 		return JobReview{}, errors.New("upload the program first")
 	}
-	data, err := c.download(ctx, job.File)
-	if err != nil {
-		return JobReview{}, err
+	data, ok := c.cachedFileContent(job.SHA256)
+	if !ok {
+		data, err = c.download(ctx, job.File)
+		if err != nil {
+			return JobReview{}, err
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(data)) == job.SHA256 {
+			c.cacheFileContent(job.SHA256, data)
+		}
 	}
 	p, err := c.inspectJob(ctx, job, data)
 	if err != nil || len(p.Problems) != 0 {
@@ -123,21 +129,19 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		json.Unmarshal(originRec.Result, &applied) == nil && applied.Revision == s.Revision &&
 		hasMeasuredStock && measurementRec.ID == applied.MeasurementID
 
-	snap := c.session.snapshot()
-	sessionProbes, err := c.probedOriginsForGeneration(snap.Generation)
+	t, profile, err := c.machiningState(ctx)
 	if err != nil {
 		return p, err
 	}
-	if !smwOriginValid && len(sessionProbes) == 0 {
+	probedByWCS, err := c.probedOriginsForGeneration(t.Status.Generation)
+	if err != nil {
+		return p, err
+	}
+	if !smwOriginValid && len(probedByWCS) == 0 {
 		if !smwContactValid {
 			return p, errors.New("place stock and fit the adjustable jaw before running a job")
 		}
 		return p, errors.New("locate stock and set G54 for the current setup")
-	}
-
-	t, profile, err := c.machiningState(ctx)
-	if err != nil {
-		return p, err
 	}
 	if t.Diagnostic.CoverInput == nil {
 		return p, errors.New("cover input is unavailable")
@@ -149,10 +153,6 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	p.position = workspace.Vec3(t.Status.Report.Machine[:3])
 	p.cover, p.profile = *t.Diagnostic.CoverInput, profile.Fingerprint
 
-	probedByWCS, err := c.probedOriginsForGeneration(t.Status.Generation)
-	if err != nil {
-		return p, err
-	}
 	activeWCS := t.CoordinateSystem
 	probed, hasProbed := probedByWCS[activeWCS]
 	useSMW := smwOriginValid && (!hasProbed || (activeWCS == "G54" && originRec.UpdatedAt.After(probed.UpdatedAt)))
@@ -405,8 +405,11 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		}
 	}
 	clearanceOpts := workspace.ClearanceOptions{
-		Tool:          c.ToolEnvelopeFor(p.Tool),
-		ToolEnvelopes: c.AllToolEnvelopes(),
+		Tool:                 c.ToolEnvelopeFor(p.Tool),
+		ToolEnvelopes:        c.AllToolEnvelopes(),
+		CutTools:             c.AllCutTools(),
+		SimulateStockRemoval: true,
+		ProbedStockTop:       useSMW || (hasProbed && probed.ProbedAxes[2]),
 	}
 	p.ToolLibraryUsed = clearanceOpts.Tool != nil || len(clearanceOpts.ToolEnvelopes) > 0
 
@@ -427,6 +430,15 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		zero := p.Origin
 		zero[2] += probed.ProbeTLO
 		s.WorkOrigin = workspace.Pose{Position: s.MachineFromPlate.Inverse(zero), Yaw: -s.MachineFromPlate.Yaw + wcsRotation}
+		hasPlatePose = true
+	} else if pt, ok := c.ResolvedPlateTransform(); ok && pt.HasJawCal && !s.Stock.Removed {
+		zero := p.Origin
+		refTLO := pt.ReferenceTLOMM
+		if refTLO == 0 {
+			refTLO = probed.ProbeTLO
+		}
+		zero[2] += refTLO
+		s.WorkOrigin = workspace.Pose{Position: pt.Pose.Inverse(zero), Yaw: -pt.Pose.Yaw + wcsRotation}
 		hasPlatePose = true
 	}
 
