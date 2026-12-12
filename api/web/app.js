@@ -57,7 +57,7 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],selectedRecording:null,postRunReport:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='';
@@ -535,7 +535,7 @@ function runView() {
     ${vacuumPolicyView(state, {time})}
   </div>`;
   const historyJobs=(state.jobs||[]).toReversed().filter(j=>!isActiveJobState(j.state)&&j.state!=='ready'&&!['created','uploading','verifying','deleting'].includes(j.state));
-  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time});
+  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport});
   const mergedHistory=jobHistory(historyJobs, date, state.recordings, replay);
   if (activeJob) {
     return `<div class="run-cockpit is-cutting">
@@ -1421,7 +1421,7 @@ document.addEventListener('click',event=>{
   }
   if(action==='show-config') {state.selectedConfig=state.configurations.find(c=>c.id===b.dataset.id);render();return;}
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
-  if(action==='close-flight-recording') {state.selectedRecording=null;render();return;}
+  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;render();return;}
   if(action==='export-fai-csv'||action==='export-fai-md') {
     const rep=(state.faiReports||[]).find(r=>r.id===b.dataset.reportId);
     if(!rep) return;
@@ -1525,17 +1525,26 @@ document.addEventListener('click',event=>{
     if(action==='input-sample') {try {state.input=await api(`/input-checks/${state.input.id}/samples`,'POST',{state:b.dataset.state});} catch(e) {state.input=await api(`/input-checks/${state.input.id}`);throw e;}state.profile=await optionalProfile();}
     if(action==='inspect'||action==='preflight') {state.program=null;if(!state.programText.trim())throw new Error('Choose a G-code file or paste a program first.');if(new Blob([state.programText]).size>33554432)throw new Error('Programs must be no larger than 32 MiB.');state.program=await api(`/gcode/${action}`,'POST',state.programText,true);}
     if(action==='open-job-in-prepare'){
-      const res=await fetch(`/files/content?path=${encodeURIComponent(b.dataset.path)}`,{headers:headers(),credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
-      if(!res.ok){const error=await res.json().catch(()=>({}));throw new Error(error.error||`Failed to load job (${res.status})`);}
+      const url=b.dataset.id ? `/jobs/${encodeURIComponent(b.dataset.id)}/program` : `/files/content?path=${encodeURIComponent(b.dataset.path)}`;
+      const res=await fetch(url,{headers:headers(),credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
+      if(!res.ok){const error=await res.json().catch(()=>({}));throw new Error(error.error||`Failed to load program (${res.status})`);}
       const gcode=await res.text();
       state.programText=gcode;
-      state.programName=b.dataset.name||b.dataset.path.split('/').pop()||'program.nc';
+      state.programName=b.dataset.name||b.dataset.path?.split('/').pop()||'program.nc';
       state.pendingSimProgram=gcode;
       state.subtabs.prepare='sim';
       location.hash='#prepare?tab=sim';
       return;
     }
-    if(action==='download-file') await downloadFile(b.dataset.path,b.dataset.name);
+    if(action==='download-file'){
+      if(b.dataset.id){
+        const res=await fetch(`/jobs/${encodeURIComponent(b.dataset.id)}/program`,{headers:headers(),credentials:'omit',redirect:'error',signal:AbortSignal.timeout(120000)});
+        if(!res.ok){const error=await res.json().catch(()=>({}));throw new Error(error.error||`Download failed (${res.status})`);}
+        saveFile(b.dataset.name||'program.nc',await res.blob(),'application/octet-stream');
+      }else{
+        await downloadFile(b.dataset.path,b.dataset.name);
+      }
+    }
     if(action==='delete-file' && await confirmAction('Delete the uploaded file?',b.dataset.path)) {await api(`/files?path=${encodeURIComponent(b.dataset.path)}`,'DELETE');state.upload=null;state.files=await api('/files');notify('Owned file deleted.');}
     if(action==='delete-job'){
       const id=b.dataset.id, name=b.dataset.name||'this program';
@@ -1725,6 +1734,13 @@ document.addEventListener('click',event=>{
       const jobId=b.dataset.jobId;
       if(!jobId) return;
       state.selectedRecording=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}`);
+      if(state.postRunReport?.job_id!==jobId) state.postRunReport=null;
+    }
+    if(action==='analyze-flight-recording'){
+      const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
+      if(!jobId) return;
+      state.postRunReport=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}/analysis`);
+      notify('Post-run physics analysis updated.');
     }
     if(action==='apply-fai-wear-comp'){
       const selEl=b.dataset.toolSelect ? document.getElementById(b.dataset.toolSelect) : null;

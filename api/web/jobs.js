@@ -142,7 +142,8 @@ function estimateJobMetrics(job, line, percent, elapsedSec) {
 }
 
 function verifyStageLabel(vp) {
-  if (!vp) return 'Verifying program on SD card…';
+  if (!vp) return 'Staging & verifying program…';
+  if (vp.stage === 'uploading_sd') return 'Staging program to mill SD card…';
   if (vp.stage === 'checking_setup') return 'Checking machine state & safety…';
   if (vp.stage === 'starting_firmware') return 'Starting firmware playback…';
   if (vp.total_bytes > 0) {
@@ -414,10 +415,10 @@ function programRow(job, highlight, unavailable, toolLibrary) {
     : '';
   const review=job.state==='ready'? `<button class="${highlight?'':'secondary'}" data-action="review-job" data-id="${id}" ${unavailable?'disabled':''}>Review start</button>`:
     `<span class="job-state">${esc(labels[job.state]??job.state)}</span>`;
-  const prepare=job.file&&job.state==='ready'? `<button class="quiet" data-action="open-job-in-prepare" data-id="${id}" data-path="${esc(job.file)}" data-name="${filename}">Prepare &amp; sim</button>`:'';
-  const restart=job.file&&job.state==='ready'? `<button class="secondary" data-action="open-restart-job" data-id="${id}">Restart from line…</button>`:'';
-  const download=job.file&&job.state==='ready'? `<button class="quiet job-download" data-action="download-file" data-path="${esc(job.file)}" data-name="${filename}" ${unavailable?'disabled':''} aria-label="Download ${filename}">Download</button>`:'';
-  const remove=job.state==='ready'? `<button class="quiet" data-action="delete-job" data-id="${id}" data-name="${filename}" ${unavailable?'disabled':''} aria-label="Delete ${filename}">Delete</button>`:'';
+  const prepare=job.state==='ready'? `<button class="quiet" data-action="open-job-in-prepare" data-id="${id}" data-path="${esc(job.file||'')}" data-name="${filename}">Prepare &amp; sim</button>`:'';
+  const restart=job.state==='ready'? `<button class="secondary" data-action="open-restart-job" data-id="${id}">Restart from line…</button>`:'';
+  const download=job.state==='ready'? `<button class="quiet job-download" data-action="download-file" data-id="${id}" data-path="${esc(job.file||'')}" data-name="${filename}" aria-label="Download ${filename}">Download</button>`:'';
+  const remove=job.state==='ready'? `<button class="quiet" data-action="delete-job" data-id="${id}" data-name="${filename}" aria-label="Delete ${filename}">Delete</button>`:'';
   return `<tr><td class="job-queue-cell"><div class="job-queue-summary"><div class="job-prog-head"><strong>${filename}</strong>${sizeLabel?`<span class="mono fine nowrap">${esc(sizeLabel)}</span>`:''}</div>${toolsHtml}</div><div class="job-row-actions">${review}${prepare}${restart}${download}${remove}</div></td></tr>`;
 }
 
@@ -536,9 +537,9 @@ export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary 
     : `<div class="actions"><a class="button quiet" href="#prepare">Open Prepare &amp; simulate</a><button type="button" class="quiet" data-action="open-restart-program">Restart from line…</button></div>`;
   return `<div class="jobs-console">
     ${active?activeJobCard(active, setup, status, toolLibrary):''}
-    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs on mill</h2>${headerActions}</div>
-      ${active?'':uploadForm(file,unavailable,displayedProgram||!originReady)}
-      ${displayedProgram?`<div class="table-wrap"><table aria-label="Programs" class="jobs-queue-table"><tbody>${programRow(displayedProgram,reviewReady&&!file,unavailable,toolLibrary)}</tbody></table></div>`:'<p class="fine">Upload a G-code file here or send a prepared program from Prepare &amp; simulate.</p>'}
+    ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs</h2>${headerActions}</div>
+      ${active?'':uploadForm(file,!!active||transferring,displayedProgram||!originReady)}
+      ${displayedProgram?`<div class="table-wrap"><table aria-label="Programs" class="jobs-queue-table"><tbody>${programRow(displayedProgram,reviewReady&&!file,unavailable,toolLibrary)}</tbody></table></div>`:'<p class="fine">Upload a G-code file here or send a prepared program from Prepare &amp; simulate. Stored locally in CNCdeck; staged to the mill SD card when started.</p>'}
     </section>`:''}
     ${setupPanel(setup,status,displayedProgram,unavailable,origin,fmt,toolLibrary)}
   </div>`;

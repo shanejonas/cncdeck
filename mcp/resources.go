@@ -106,6 +106,12 @@ func resourceDefinitions() []resourceDefinition {
 			Description: "Recent captured camera visual checkpoints with timestamps, stage, machine state, and image metadata.",
 			MimeType:    "application/json",
 		},
+		{
+			URI:         "cncdeck://calibrations",
+			Name:        "Learned Cutting Calibrations",
+			Description: "Empirical Kienzle cutting force, spindle load, and chatter-envelope calibrations learned from real runs, keyed by workpiece material and physical tool geometry signature.",
+			MimeType:    "application/json",
+		},
 	}
 }
 
@@ -182,6 +188,8 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest) *rpcRe
 		}
 	case "cncdeck://vision/checkpoints":
 		data, err = s.ctrl.ListVisualCheckpoints("")
+	case "cncdeck://calibrations":
+		data, err = s.ctrl.CuttingCalibrations()
 	default:
 		return &rpcResponse{
 			JSONRPC: "2.0",

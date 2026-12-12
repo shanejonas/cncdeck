@@ -64,15 +64,9 @@ func (c *Controller) ReviewJob(ctx context.Context, jobID string) (JobReview, er
 	if job.Kind != "job" || job.State != "ready" {
 		return JobReview{}, errors.New("upload the program first")
 	}
-	data, ok := c.cachedFileContent(job.SHA256)
-	if !ok {
-		data, err = c.download(ctx, job.File)
-		if err != nil {
-			return JobReview{}, err
-		}
-		if fmt.Sprintf("%x", sha256.Sum256(data)) == job.SHA256 {
-			c.cacheFileContent(job.SHA256, data)
-		}
+	data, err := c.programBytesForRecord(ctx, job)
+	if err != nil {
+		return JobReview{}, err
 	}
 	p, err := c.inspectJob(ctx, job, data)
 	if err != nil || len(p.Problems) != 0 {

@@ -101,7 +101,8 @@ func openStore(name, target string) (*store, error) {
 	CREATE TABLE IF NOT EXISTS settings (target TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,key));
  CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, target TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS requests (target TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(target,scope,key));
-	CREATE TABLE IF NOT EXISTS files (target TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,path));`)
+	CREATE TABLE IF NOT EXISTS files (target TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,path));
+	CREATE TABLE IF NOT EXISTS program_blobs (sha256 TEXT PRIMARY KEY, data BLOB NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL);`)
 	if err != nil {
 		db.Close()
 		if dbLock != nil {
@@ -240,6 +241,50 @@ func (s *store) file(name string) (File, error) {
 func (s *store) forgetFile(name string) error {
 	_, err := s.db.Exec(`DELETE FROM files WHERE target=? AND path=?`, s.target, name)
 	return err
+}
+
+func (s *store) listFiles() ([]File, error) {
+	rows, err := s.db.Query(`SELECT data FROM files WHERE target=?`, s.target)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []File{}
+	for rows.Next() {
+		var b string
+		var f File
+		if err = rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(b), &f); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *store) saveProgramBlob(sum string, data []byte) error {
+	if sum == "" || len(data) == 0 {
+		return errors.New("program blob requires non-empty sha256 and data")
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO program_blobs(sha256,data,bytes,created_at) VALUES(?,?,?,?) ON CONFLICT(sha256) DO NOTHING`,
+		sum, data, len(data), time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *store) programBlob(sum string) ([]byte, error) {
+	if sum == "" {
+		return nil, sql.ErrNoRows
+	}
+	var data []byte
+	err := s.db.QueryRow(`SELECT data FROM program_blobs WHERE sha256=?`, sum).Scan(&data)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func (s *store) setting(key string, value any) error {

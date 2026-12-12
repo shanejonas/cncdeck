@@ -1068,6 +1068,17 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 		StatusText:    statusText,
 	}
 	d.am.publishFrame(frame)
+	if d.am.ctrl != nil {
+		d.am.ctrl.RecordAcousticSample(AcousticSample{
+			At:            now,
+			RMSdB:         rmsDB,
+			ChatterIndex:  chatterIndex,
+			PeakChatterHz: peakHz,
+			ChatterActive: chatterActive,
+			ToothFreqHz:   toothHz,
+			NudgeCount:    nudgeCount,
+		})
+	}
 }
 
 func (am *audioManager) executeAutoNudge(ctx context.Context, chatterIndex, peakHz, threshold, toothHz, rpm float64, flutes int) {

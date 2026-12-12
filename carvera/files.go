@@ -142,6 +142,127 @@ func transferTimeout(sizeBytes int) time.Duration {
 	return scaled
 }
 
+func (c *Controller) stagedSDPath(sumHex, name string) (string, error) {
+	if !isHexSHA256(sumHex) {
+		return "", errors.New("invalid program sha256")
+	}
+	if path.Base(name) != name {
+		return "", errors.New("supply a filename, not a path")
+	}
+	if err := c.validatePath(c.cfg.Directory+"/"+name, false); err != nil {
+		return "", err
+	}
+	extension := path.Ext(name)
+	if len(extension) > 8 {
+		return "", errors.New("filename extension exceeds 8 characters")
+	}
+	remote := c.cfg.Directory + "/" + sumHex[:24] + extension
+	if c.wireProtocol() == "legacy" && len(remote) > 63 {
+		return "", errors.New("legacy file paths must fit in 63 characters; choose a shorter dedicated directory")
+	}
+	if err := c.validatePath(remote, false); err != nil {
+		return "", err
+	}
+	return remote, nil
+}
+
+// stageProgramToSD uploads data to the deterministic SD execution cache path if
+// not already present and verified on SD, returning the verified readback bytes.
+func (c *Controller) stageProgramToSD(ctx context.Context, remote string, data []byte, onStage func(stage string, bytesDone, totalBytes int, pct float64)) ([]byte, error) {
+	if len(data) == 0 || len(data) > MaxFileBytes {
+		return nil, fmt.Errorf("file must contain 1–%d bytes", MaxFileBytes)
+	}
+	if err := c.validatePath(remote, false); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	sumHex := fmt.Sprintf("%x", sum)
+	file := File{Path: remote, SHA256: sumHex, Bytes: len(data)}
+
+	alreadyOnSD := false
+	uploadCtx, cancelUpload := context.WithTimeout(ctx, transferTimeout(len(data)))
+	err := c.session.transaction(uploadCtx, func(t *transaction) error {
+		if err := c.fresh(t); err != nil {
+			return err
+		}
+		entries, err := c.listing(t)
+		if errors.Is(err, errDirectory) {
+			if err = c.simpleFile(t, makeDirectory, c.cfg.Directory); err != nil {
+				return err
+			}
+			entries, err = c.listing(t)
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.EqualFold(entry.Name, path.Base(remote)) {
+				alreadyOnSD = true
+				break
+			}
+		}
+		if alreadyOnSD {
+			return nil
+		}
+		if onStage != nil {
+			onStage("uploading_sd", 0, len(data), 10)
+		}
+		if err = c.store.saveFile(file); err != nil {
+			return err
+		}
+		if err = c.fresh(t); err != nil {
+			return err
+		}
+		return c.uploadWire(t, remote, data)
+	})
+	cancelUpload()
+	if err != nil {
+		return nil, err
+	}
+
+	// Read back from SD and verify byte-for-byte against the DB system of record.
+	var lastReportedPct float64 = -10
+	var lastReportedAt time.Time
+	basePct := 0.0
+	spanPct := 90.0
+	if !alreadyOnSD {
+		basePct = 50.0
+		spanPct = 40.0
+		if onStage != nil {
+			onStage("verifying_sd", 0, len(data), basePct)
+		}
+	} else if onStage != nil {
+		onStage("verifying_sd", 0, len(data), 0)
+	}
+	readback, err := c.downloadWithProgress(ctx, remote, func(received, total int) {
+		if total <= 0 || onStage == nil {
+			return
+		}
+		pct := basePct + (float64(received)/float64(total))*spanPct
+		if pct > 90 {
+			pct = 90
+		}
+		now := time.Now()
+		if pct-lastReportedPct >= 4 || now.Sub(lastReportedAt) >= 400*time.Millisecond || received >= total {
+			lastReportedPct = pct
+			lastReportedAt = now
+			onStage("verifying_sd", received, total, pct)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(data, readback) {
+		return nil, errors.New("job content changed since preparation")
+	}
+	file.Verified = true
+	c.mu.Lock()
+	_ = c.store.saveFile(file)
+	c.mu.Unlock()
+	c.cacheFileContent(sumHex, data)
+	return readback, nil
+}
+
 func (c *Controller) upload(ctx context.Context, name string, data []byte) (File, error) {
 	if len(data) == 0 || len(data) > MaxFileBytes {
 		return File{}, fmt.Errorf("file must contain 1–%d bytes", MaxFileBytes)

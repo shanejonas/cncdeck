@@ -2,7 +2,6 @@ package api
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,17 +23,19 @@ const (
 )
 
 type cutSimRequest struct {
-	Program        string                    `json:"program"`
-	Material       string                    `json:"material"`
-	ResolutionMM   float64                   `json:"resolution_mm"`
-	UseToolLibrary *bool                     `json:"use_tool_library"`
-	DefaultTool    *workspace.CutTool        `json:"default_tool"`
-	Tools          map[int]workspace.CutTool `json:"tools"`
-	MaxSnapshots   int                       `json:"max_snapshots"`
-	TargetModelID  string                    `json:"target_model_id"`
-	TargetMesh     *workspace.Mesh           `json:"target_mesh"`
-	TargetPose     *workspace.Pose           `json:"target_pose"`
-	ToleranceMM    float64                   `json:"tolerance_mm"`
+	Program               string                    `json:"program"`
+	ProgramID             string                    `json:"program_id"`
+	Material              string                    `json:"material"`
+	ResolutionMM          float64                   `json:"resolution_mm"`
+	UseToolLibrary        *bool                     `json:"use_tool_library"`
+	UseLearnedCalibration *bool                     `json:"use_learned_calibration"`
+	DefaultTool           *workspace.CutTool        `json:"default_tool"`
+	Tools                 map[int]workspace.CutTool `json:"tools"`
+	MaxSnapshots          int                       `json:"max_snapshots"`
+	TargetModelID         string                    `json:"target_model_id"`
+	TargetMesh            *workspace.Mesh           `json:"target_mesh"`
+	TargetPose            *workspace.Pose           `json:"target_pose"`
+	ToleranceMM           float64                   `json:"tolerance_mm"`
 }
 
 func (s Server) pillarRoutes(mux *http.ServeMux) {
@@ -110,6 +111,37 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		v, err := s.Machine.GetFlightRecording(r.PathValue("jobId"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/analysis", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.AnalyzeFlightRecording(r.Context(), r.PathValue("jobId"))
+		respond(w, v, err)
+	})
+
+	// -------------------------------------------------------------------------
+	// Learned Cutting Physics Calibrations (keyed by material + tool signature)
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("GET /calibrations", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.CuttingCalibrations()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /calibrations", func(w http.ResponseWriter, r *http.Request) {
+		var q workspace.CuttingCalibration
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.UpsertCuttingCalibration(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /calibrations", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		err := s.Machine.DeleteCuttingCalibration(id)
+		respond(w, map[string]any{"deleted": id}, err)
+	})
+	mux.HandleFunc("DELETE /calibrations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		err := s.Machine.DeleteCuttingCalibration(id)
+		respond(w, map[string]any{"deleted": id}, err)
+	})
 
 	// -------------------------------------------------------------------------
 	// Pillar 2: 3D Dexel Cut Simulation & CAD-vs-Cut Diff
@@ -167,7 +199,22 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			opts.TargetPart = mergeMeshData(meshData)
 		}
 
-		res, err := workspace.SimulateCut(setup, []byte(q.Program), opts)
+		program := q.Program
+		if program == "" && strings.TrimSpace(q.ProgramID) != "" {
+			_, data, err := s.Machine.JobProgram(r.Context(), strings.TrimSpace(q.ProgramID))
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			program = string(data)
+		}
+		if q.UseLearnedCalibration == nil || *q.UseLearnedCalibration {
+			if cals, err := s.Machine.CuttingCalibrations(); err == nil && len(cals) > 0 {
+				opts.Calibrations = cals
+			}
+		}
+
+		res, err := workspace.SimulateCut(setup, []byte(program), opts)
 		respond(w, res, err)
 	})
 
@@ -374,19 +421,7 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
-		job, err := s.Machine.Record(r.PathValue("id"))
-		if err == nil && job.Kind != "job" {
-			err = sql.ErrNoRows
-		}
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if strings.TrimSpace(job.File) == "" {
-			respond(w, nil, errors.New("job record does not reference a controller file"))
-			return
-		}
-		data, err := s.Machine.Download(r.Context(), job.File)
+		_, data, err := s.Machine.JobProgram(r.Context(), r.PathValue("id"))
 		if err != nil {
 			respond(w, nil, err)
 			return

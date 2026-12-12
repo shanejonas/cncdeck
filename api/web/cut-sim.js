@@ -527,6 +527,11 @@ export function mountCutSimInspector(root, ctx) {
           </div>
         </div>
 
+        <label class="inline-check ws-opti-cal-row">
+          <input id="ws-opti-use-cal" type="checkbox" checked>
+          <span>Use learned cutting calibrations <span id="ws-opti-cal-count" class="badge neutral">0 saved</span></span>
+        </label>
+
         <div class="actions ws-sim-primary-actions">
           <button type="button" id="ws-cutsim-optimize">OptiPath Optimize Feeds</button>
           <button type="button" class="secondary" id="ws-cutsim-export-stl">Machined STL</button>
@@ -933,6 +938,15 @@ export function mountCutSimInspector(root, ctx) {
     const slowed = r.slowed_lines ?? r.moves_slowed ?? 0;
     const accel = r.accelerated_lines ?? r.moves_accelerated ?? 0;
 
+    const appliedCals = Array.isArray(r.applied_calibrations) ? r.applied_calibrations : [];
+    const chatterAdvisories = Array.isArray(r.chatter_advisories) ? r.chatter_advisories : [];
+    const calSummary = appliedCals.length
+      ? `<div class="ws-opti-cal-note"><span class="badge good">Calibrated physics (${appliedCals.length})</span> <span class="fine mono">${appliedCals.map(c => `${esc(c.tool_signature)} (${Number(c.kc11_scale || 1).toFixed(2)}×)`).join(' · ')}</span></div>`
+      : '';
+    const chatterWarn = chatterAdvisories.length
+      ? `<ul class="ws-cutsim-warn-list section-space">${chatterAdvisories.map(msg => `<li class="is-warn"><span class="badge warn">chatter_rpm</span> ${esc(msg)}</li>`).join('')}</ul>`
+      : '';
+
     box.hidden = false;
     box.innerHTML = `
       <div class="ws-optipath-card">
@@ -948,6 +962,7 @@ export function mountCutSimInspector(root, ctx) {
             <button type="button" class="quiet" id="ws-opti-apply">Load into Editor</button>
           </div>
         </div>
+        ${calSummary}
         <div class="ws-optipath-compare">
           <div class="ws-optipath-metric">
             <small>Peak Cutting Force</small>
@@ -970,6 +985,7 @@ export function mountCutSimInspector(root, ctx) {
             <span>${tDelta >= 0 ? '+' : ''}${tDelta.toFixed(1)}%</span>
           </div>
         </div>
+        ${chatterWarn}
       </div>
     `;
   }
@@ -1164,6 +1180,7 @@ export function mountCutSimInspector(root, ctx) {
       material,
       resolution_mm,
       use_tool_library: true,
+      use_learned_calibration: !!$('#ws-opti-use-cal')?.checked,
       default_tool: currentDefaultTool(),
       max_snapshots: 80,
       tolerance_mm,
@@ -1221,6 +1238,7 @@ export function mountCutSimInspector(root, ctx) {
         max_deflection_mm: maxDeflUm / 1000,
         max_spindle_power_w: maxPower,
         use_tool_library: true,
+        use_learned_calibration: !!$('#ws-opti-use-cal')?.checked,
         default_tool: currentDefaultTool(),
       });
       optiResult = res;
@@ -1571,16 +1589,19 @@ export function mountCutSimInspector(root, ctx) {
     ctx.onProgramChanged?.(activeProgramName, activeProgramText);
   }
 
-  async function loadQueuedJobFile(path, name, { intoOp2 = false } = {}) {
+  async function loadQueuedJobFile(jobIdOrPath, name, { intoOp2 = false, isJobId = false } = {}) {
     const metaEl = !intoOp2 ? $('#ws-cutsim-prog-meta') : null;
-    if (metaEl) metaEl.innerHTML = `<span class="fine">Loading ${esc(name || 'queued job')}…</span>`;
-    const res = await fetch(`/files/content?path=${encodeURIComponent(path)}`, {
+    if (metaEl) metaEl.innerHTML = `<span class="fine">Loading ${esc(name || 'program')}…</span>`;
+    const url = isJobId
+      ? `/jobs/${encodeURIComponent(jobIdOrPath)}/program`
+      : `/files/content?path=${encodeURIComponent(jobIdOrPath)}`;
+    const res = await fetch(url, {
       headers: ctx.headers(),
       credentials: 'omit',
       redirect: 'error',
       signal: AbortSignal.timeout(120000),
     });
-    if (!res.ok) throw new Error(`Could not load queued job (${res.status})`);
+    if (!res.ok) throw new Error(`Could not load program (${res.status})`);
     const txt = await res.text();
     if (disposed) return;
     if (intoOp2) {
@@ -1600,11 +1621,11 @@ export function mountCutSimInspector(root, ctx) {
     if (!match) return false;
     if (!opts.intoOp2) {
       const jobSel = $('#ws-cutsim-queued-job');
-      if (jobSel) jobSel.value = match.file;
+      if (jobSel) jobSel.value = match.id || match.file;
     }
-    const name = match.name || match.file.split('/').at(-1) || 'queued.nc';
+    const name = match.name || match.file?.split('/').at(-1) || 'program.nc';
     try {
-      await loadQueuedJobFile(match.file, name, opts);
+      await loadQueuedJobFile(match.id || match.file, name, { ...opts, isJobId: !!match.id });
       return true;
     } catch (e) {
       if (!disposed) {
@@ -1616,17 +1637,24 @@ export function mountCutSimInspector(root, ctx) {
   }
 
   async function loadPrepareDependencies() {
-    const [jobs, maps, angle] = await Promise.all([
+    const [jobs, maps, angle, cals] = await Promise.all([
       ctx.api('/jobs').catch(() => []),
       ctx.api('/metrology/surface-maps').catch(() => []),
       ctx.api('/metrology/stock-angle').catch(() => null),
+      ctx.api('/calibrations').catch(() => []),
     ]);
     if (disposed) return;
-    queuedJobs = Array.isArray(jobs) ? jobs.filter(j => j.file && ['ready', 'completed', 'halted', 'canceled'].includes(j.state)).toReversed() : [];
+    const calCountEl = $('#ws-opti-cal-count');
+    if (calCountEl) {
+      const n = Array.isArray(cals) ? cals.length : 0;
+      calCountEl.textContent = n === 1 ? '1 saved' : `${n} saved`;
+      calCountEl.className = `badge ${n > 0 ? 'good' : 'neutral'}`;
+    }
+    queuedJobs = Array.isArray(jobs) ? jobs.filter(j => (j.id || j.file) && ['ready', 'completed', 'halted', 'canceled'].includes(j.state)).toReversed() : [];
     const jobSel = $('#ws-cutsim-queued-job');
     if (jobSel) {
-      jobSel.innerHTML = `<option value="">Pick program on mill (${queuedJobs.length})…</option>` +
-        queuedJobs.slice(0, 25).map(j => `<option value="${esc(j.file)}" data-job-id="${esc(j.id || '')}" data-name="${esc(j.name || j.file.split('/').at(-1))}">${esc(j.name || j.file.split('/').at(-1))} (${esc(j.state)})</option>`).join('');
+      jobSel.innerHTML = `<option value="">Pick program (${queuedJobs.length})…</option>` +
+        queuedJobs.slice(0, 25).map(j => `<option value="${esc(j.id || j.file)}" data-job-id="${esc(j.id || '')}" data-name="${esc(j.name || j.file?.split('/').at(-1) || 'program.nc')}">${esc(j.name || j.file?.split('/').at(-1) || 'program.nc')} (${esc(j.state)})</option>`).join('');
     }
     if (pendingJobId) {
       const targetJob = pendingJobId;
@@ -1817,11 +1845,12 @@ export function mountCutSimInspector(root, ctx) {
       return;
     }
     if (t.id === 'ws-cutsim-queued-job' && t.value) {
-      const path = t.value;
       const opt = t.options[t.selectedIndex];
-      const name = opt?.dataset?.name || path.split('/').at(-1) || 'queued.nc';
+      const jobId = opt?.dataset?.jobId || '';
+      const target = jobId || t.value;
+      const name = opt?.dataset?.name || target.split('/').at(-1) || 'program.nc';
       try {
-        await loadQueuedJobFile(path, name);
+        await loadQueuedJobFile(target, name, { isJobId: !!jobId });
       } catch (e) {
         $('#ws-cutsim-error').textContent = e.message || String(e);
         $('#ws-cutsim-error').hidden = false;

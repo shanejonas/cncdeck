@@ -408,8 +408,8 @@ func TestMCPStdioAndEdgeCases(t *testing.T) {
 	if err := json.Unmarshal(resListResp.Result, &resList); err != nil {
 		t.Fatal(err)
 	}
-	if len(resList.Resources) != 14 {
-		t.Fatalf("expected 14 MCP resources, got %d", len(resList.Resources))
+	if len(resList.Resources) != 15 {
+		t.Fatalf("expected 15 MCP resources, got %d", len(resList.Resources))
 	}
 	for i, res := range resList.Resources {
 		readResp := sendAndRecv(t, fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"resources/read","params":{"uri":%q}}`, 100+i, res.URI))

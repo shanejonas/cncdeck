@@ -36,7 +36,7 @@ func TestHTTPAcceptanceIdempotencyAndPlanning(t *testing.T) {
 		return res.StatusCode, r
 	}
 	code, r := submit("http-once", []byte("G1 X1\n"))
-	if code != http.StatusAccepted || r.State != "accepted" {
+	if code != http.StatusAccepted || (r.State != "accepted" && r.State != "completed") {
 		t.Fatal(code, r)
 	}
 	code, again := submit("http-once", []byte("G1 X1\n"))

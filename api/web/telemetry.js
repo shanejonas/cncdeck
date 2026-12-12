@@ -376,7 +376,64 @@ export function vacuumPolicyView(state, { time }) {
   </section>`;
 }
 
-export function flightReplayMarkup(selectedRec, wd, { date, time }) {
+function bottleneckBadge(kind) {
+  const map = {
+    headroom_abundant: ['Headroom abundant', 'good'],
+    balanced: ['Balanced', 'good'],
+    chatter_limited: ['Chatter limited', 'warn'],
+    spindle_load_limited: ['Spindle load limited', 'bad'],
+    engagement_spike: ['Corner engagement', 'warn'],
+    insufficient_telemetry: ['Insufficient telemetry', 'neutral'],
+  };
+  const [label, cls] = map[kind] || [String(kind || 'Observed').replaceAll('_', ' '), 'neutral'];
+  return `<span class="badge ${cls} no-wrap">${esc(label)}</span>`;
+}
+
+function postRunScorecardMarkup(report) {
+  if (!report) return '';
+  const sum = report.summary || {};
+  const ops = Array.isArray(report.operations) ? report.operations : [];
+  const props = Array.isArray(report.proposed_calibrations) ? report.proposed_calibrations : [];
+  const kpis = [
+    ['P95 / Peak load', `${Math.round(sum.p95_load_pct || 0)}% / ${Math.round(sum.peak_load_pct || 0)}%`],
+    ['Max RPM droop', `${Number(sum.max_rpm_droop_pct || 0).toFixed(1)}%`],
+    ['Matched cut samples', `${sum.matched_cut_samples || 0}`],
+  ];
+  if (Number(sum.temp_rise_c) > 0) {
+    kpis.push(['Spindle temp rise', `+${Number(sum.temp_rise_c).toFixed(1)} °C`]);
+  }
+  if (Number(sum.peak_chatter_index) > 0) {
+    kpis.push(['Peak chatter', `${Math.round(sum.peak_chatter_index)}${sum.dominant_chatter_hz ? ` @ ${Math.round(sum.dominant_chatter_hz)} Hz` : ''}`]);
+  }
+  const opRows = ops.map(op => `<tr>
+    <td class="no-wrap"><strong>${esc(op.name || 'Operation')}</strong></td>
+    <td class="mono no-wrap">${op.tool ? `T${esc(op.tool)}` : '—'}<div class="fine mono">${esc(op.tool_signature || '')}</div></td>
+    <td class="mono no-wrap">${op.predicted_peak_power_w ? `${Math.round(op.predicted_peak_power_w)} W` : '—'}</td>
+    <td class="mono no-wrap">${op.matched_samples ? `${Math.round(op.measured_p95_load_pct || 0)}%` : '—'}</td>
+    <td class="mono no-wrap">${op.measured_peak_chatter_index ? Math.round(op.measured_peak_chatter_index) : '—'}</td>
+    <td>${bottleneckBadge(op.bottleneck)}</td>
+    <td>${esc(op.recommendation || '')}</td>
+  </tr>`).join('');
+  const propSummary = props.length
+    ? `<p class="fine section-space"><strong>Calibration proposals (${props.length}):</strong> ${props.map(p => `${esc(p.tool_signature)} → Kc11 ${Number(p.proposed?.kc11_scale || 1).toFixed(2)}× (${esc(p.bottleneck.replaceAll('_', ' '))})`).join(' · ')}</p>`
+    : '';
+  return `<div class="postrun-scorecard section-space" id="postrun-scorecard">
+    <div class="postrun-head">
+      <div>
+        <h4>Post-Run Physics Scorecard</h4>
+        <span class="fine">Material: <strong class="mono">${esc(report.material || 'aluminum_6061')}</strong>${report.simulation_available ? ' · Line-aligned against CutSim' : ' · Telemetry-only (program unavailable)'}</span>
+      </div>
+    </div>
+    <div class="postrun-kpi-strip">
+      ${kpis.map(([k, v]) => `<div class="postrun-kpi"><span class="fine">${esc(k)}</span><strong class="mono">${esc(v)}</strong></div>`).join('')}
+    </div>
+    ${ops.length ? `<div class="table-wrap section-space"><table class="compact-table postrun-table"><thead><tr><th>Operation</th><th>Tool / Signature</th><th>Pred. Power</th><th>Meas. P95</th><th>Chatter</th><th>Bottleneck</th><th>Guidance</th></tr></thead><tbody>${opRows}</tbody></table></div>` : '<p class="fine section-space">No cut operations were matched in this flight recording.</p>'}
+    ${propSummary}
+    <p class="fine">Ask your agent to review this run and update learned cutting calibrations or re-optimize feeds.</p>
+  </div>`;
+}
+
+export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null }) {
   if (!selectedRec) return '';
   const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
   const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
@@ -386,15 +443,20 @@ export function flightReplayMarkup(selectedRec, wd, { date, time }) {
     : (Number.isFinite(selectedRec.peak_delta_pwm) && selectedRec.peak_delta_pwm > 0
       ? ` · Peak ΔPWM +${(selectedRec.peak_delta_pwm * 100).toFixed(0)}%`
       : '');
+  const activeReport = postRunReport && postRunReport.job_id === selectedRec.job_id ? postRunReport : null;
   return `<div class="tele-replay-box section-space" id="tele-replay-panel">
     <div class="panel-head">
       <div>
         <h3>Flight Replay · ${esc(selectedRec.job_name || selectedRec.job_id)}</h3>
         <span class="fine">${recSamples.length} recorded samples · ${esc(date(selectedRec.started_at))} → ${esc(date(selectedRec.ended_at))}${esc(loadSummary)}</span>
       </div>
-      <button type="button" class="quiet" data-action="close-flight-recording">Close replay</button>
+      <div class="actions">
+        <button type="button" class="secondary" data-action="analyze-flight-recording" data-job-id="${esc(selectedRec.job_id)}">${activeReport ? 'Refresh analysis' : 'Analyze run'}</button>
+        <button type="button" class="quiet" data-action="close-flight-recording">Close replay</button>
+      </div>
     </div>
     ${recSamples.length ? telemetryChartsMarkup(replayState, 'replay') : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
+    ${activeReport ? postRunScorecardMarkup(activeReport) : ''}
     ${recAlerts.length ? `<div class="section-space">${telemetryAlertsMarkup(replayState, time, 'Recorded flight watchdog alerts')}</div>` : ''}
   </div>`;
 }

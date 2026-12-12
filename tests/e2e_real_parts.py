@@ -520,24 +520,20 @@ def main() -> int:
                             sorted(job_rec.get("required_tools") or []) == [1, 11],
                             f"multitool required_tools={job_rec.get('required_tools')}, want [1, 11]",
                         )
-                        remote_path = job_rec.get("file") or ""
-                        if remote_path:
-                            st_f, remote_bytes, _ = http_req(
-                                base, "GET", f"/files/content?path={urllib.parse.quote(remote_path)}"
-                            )
-                            remote_txt = remote_bytes.decode("utf-8", errors="replace") if isinstance(remote_bytes, bytes) else str(remote_bytes)
-                            active_m6_t11 = [
-                                ln.strip() for ln in remote_txt.splitlines()
-                                if "M6 T11" in ln and not ln.strip().startswith("(")
-                            ]
-                            active_m6_t1 = [
-                                ln.strip() for ln in remote_txt.splitlines()
-                                if "M6 T1" in ln and "M6 T11" not in ln and not ln.strip().startswith("(")
-                            ]
-                            check(
-                                st_f == 200 and len(active_m6_t11) == 0 and len(active_m6_t1) == 1,
-                                f"multitool M6 preparation unexpected: HTTP {st_f} m6_t11={active_m6_t11} m6_t1={active_m6_t1}",
-                            )
+                        st_p, prog_bytes, _ = http_req(base, "GET", f"/jobs/{mt_job_id}/program")
+                        prog_txt = prog_bytes.decode("utf-8", errors="replace") if isinstance(prog_bytes, bytes) else str(prog_bytes)
+                        active_m6_t11 = [
+                            ln.strip() for ln in prog_txt.splitlines()
+                            if "M6 T11" in ln and not ln.strip().startswith("(")
+                        ]
+                        active_m6_t1 = [
+                            ln.strip() for ln in prog_txt.splitlines()
+                            if "M6 T1" in ln and "M6 T11" not in ln and not ln.strip().startswith("(")
+                        ]
+                        check(
+                            st_p == 200 and len(active_m6_t11) == 0 and len(active_m6_t1) == 1,
+                            f"multitool M6 DB program preparation unexpected: HTTP {st_p} m6_t11={active_m6_t11} m6_t1={active_m6_t1}",
+                        )
                     st_s, start_resp, _ = http_req(
                         base,
                         "POST",
@@ -565,7 +561,45 @@ def main() -> int:
                         check(start_state == "completed", f"multitool start op_state={start_state}, want completed")
                     check(tool_pauses >= 1, f"multitool expected >=1 tool_change_wait pause, got {tool_pauses}")
                     check(final_job_state == "completed", f"multitool final_job_state={final_job_state}, want completed")
-                    print(f"  PASS multitool_live_run ({time.time() - t_mt:.2f}s) · M6 pauses resumed={tool_pauses} · state={final_job_state}")
+                    remote_path = (job_rec.get("file") or "") if isinstance(job_rec, dict) else ""
+                    if remote_path:
+                        st_f, remote_bytes, _ = http_req(
+                            base, "GET", f"/files/content?path={urllib.parse.quote(remote_path)}"
+                        )
+                        check(
+                            st_f == 200 and len(remote_bytes) > 0,
+                            f"multitool JIT SD staging unexpected: HTTP {st_f} bytes={len(remote_bytes)}",
+                        )
+                    # Post-run analysis & learned calibration loop against live compiled daemon.
+                    st_an, analysis, _ = http_req(base, "GET", f"/telemetry/recordings/{mt_job_id}/analysis")
+                    check(
+                        st_an == 200 and isinstance(analysis, dict) and analysis.get("simulation_available") is True,
+                        f"post-run analysis unexpected: HTTP {st_an} body={analysis}",
+                    )
+                    cal_payload = {
+                        "material": "aluminum_6061",
+                        "tool_signature": "endmill:d6.35:f1:carbide",
+                        "tool_label": "1/4 in 1F Carbide",
+                        "reference_stickout_mm": 22.0,
+                        "kc11_scale": 0.78,
+                        "sample_count": 30,
+                        "notes": "Live E2E calibration verification",
+                    }
+                    st_put, saved_cal, _ = http_req(base, "PUT", "/calibrations", cal_payload)
+                    check(st_put == 200 and isinstance(saved_cal, dict) and saved_cal.get("id") == "aluminum_6061|endmill:d6.35:f1:carbide", f"PUT /calibrations HTTP {st_put}: {saved_cal}")
+                    st_cs, cal_sim, _ = http_req(base, "POST", "/workspace/simulate-cut", {
+                        "program_id": mt_job_id,
+                        "material": "aluminum_6061",
+                        "resolution_mm": 1.0,
+                        "use_learned_calibration": True,
+                    })
+                    check(
+                        st_cs == 200 and isinstance(cal_sim, dict) and len(cal_sim.get("applied_calibrations") or []) >= 1,
+                        f"calibrated simulate-cut by program_id HTTP {st_cs}: {cal_sim.get('applied_calibrations') if isinstance(cal_sim, dict) else cal_sim}",
+                    )
+                    st_del, _, _ = http_req(base, "DELETE", "/calibrations?id=" + urllib.parse.quote("aluminum_6061|endmill:d6.35:f1:carbide"))
+                    check(st_del == 200, f"DELETE /calibrations HTTP {st_del}")
+                    print(f"  PASS multitool_live_run ({time.time() - t_mt:.2f}s) · M6 pauses resumed={tool_pauses} · JIT SD + post-run analysis + calibration verified")
 
         finally:
             proc.terminate()

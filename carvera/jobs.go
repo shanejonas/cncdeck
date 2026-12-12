@@ -161,78 +161,124 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 		}
 	}
 	checksum := sha256.Sum256(data)
-	fp := fmt.Sprintf("%s:%x", name, checksum)
+	sumHex := fmt.Sprintf("%x", checksum)
+	remotePath, err := c.stagedSDPath(sumHex, name)
+	if err != nil {
+		return Record{}, err
+	}
+	fp := fmt.Sprintf("%s:%s", name, sumHex)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r, ok, err := c.store.request("prepare", key, fp); ok || err != nil {
 		return r, err
 	}
-	if err := c.acquire(); err != nil {
+	// System of record: persist exact program bytes in SQLite immediately (works offline and while cutting).
+	if err := c.store.saveProgramBlob(sumHex, data); err != nil {
 		return Record{}, err
 	}
+	c.cacheFileContent(sumHex, data)
+	resultJSON, _ := json.Marshal(File{Path: remotePath, SHA256: sumHex, Bytes: len(data), Verified: true})
 	job := Record{
 		ID:               newID(),
 		Kind:             "job",
-		State:            "created",
+		State:            "ready",
 		Name:             name,
+		File:             remotePath,
 		RequiredTools:    requiredTools,
 		TotalLines:       totalLines,
 		EstimatedSeconds: estimatedSeconds,
 		ToolSchedule:     toolSchedule,
-		SHA256:           fmt.Sprintf("%x", checksum),
+		SHA256:           sumHex,
+		Result:           resultJSON,
 		RequestedAction:  "prepare",
+		Observations:     []Observation{{At: time.Now().UTC(), State: "ready", Detail: "stored in CNCdeck database"}},
 	}
-	op := Record{ID: newID(), Kind: "operation", State: "accepted", JobID: job.ID, RequestedAction: "prepare"}
+	op := Record{
+		ID:              newID(),
+		Kind:            "operation",
+		State:           "completed",
+		JobID:           job.ID,
+		File:            remotePath,
+		Name:            name,
+		SHA256:          sumHex,
+		Result:          resultJSON,
+		RequestedAction: "prepare",
+		Observations:    []Observation{{At: time.Now().UTC(), State: "completed", Detail: "stored in CNCdeck database"}},
+	}
 	if err := c.persist(&job); err != nil {
-		c.release()
 		return Record{}, err
 	}
 	if err := c.persist(&op); err != nil {
-		c.release()
 		return Record{}, err
 	}
 	if err := c.store.remember("prepare", key, fp, op.ID); err != nil {
-		c.release()
 		return Record{}, err
 	}
-	content := append([]byte(nil), data...)
-	c.wg.Add(1)
-	go func() {
-		defer c.wg.Done()
-		released := false
-		release := func() {
-			if !released {
-				released = true
-				c.release()
-			}
-		}
-		defer release()
-		if c.transition(job.ID, "uploading", "upload requested", nil) != nil {
-			return
-		}
-		_ = c.transition(op.ID, "running", "uploading", nil)
-		file, err := c.upload(c.ctx, name, content)
-		if err != nil {
-			release()
-			_ = c.transition(job.ID, outcome(err), err.Error(), file)
-			_ = c.transition(op.ID, outcome(err), err.Error(), file)
-			return
-		}
-		c.mu.Lock()
-		j, e := c.store.get(job.ID)
-		if e == nil {
-			j.File = file.Path
-			e = c.persist(&j)
-		}
-		c.mu.Unlock()
-		if e != nil {
-			return
-		}
-		release()
-		_ = c.transition(job.ID, "ready", "remote content verified by byte readback", file)
-		_ = c.transition(op.ID, "completed", "job prepared; execution not requested", file)
-	}()
 	return op, nil
+}
+
+// JobProgram returns the canonical G-code bytes for jobID from CNCdeck's SQLite
+// program store (falling back to SD download for legacy pre-migration records).
+func (c *Controller) JobProgram(ctx context.Context, jobID string) (Record, []byte, error) {
+	job, err := c.Record(jobID)
+	if err != nil {
+		return Record{}, nil, err
+	}
+	if job.Kind != "job" {
+		return Record{}, nil, sql.ErrNoRows
+	}
+	data, err := c.programBytesForRecord(ctx, job)
+	if err != nil {
+		return Record{}, nil, err
+	}
+	return job, data, nil
+}
+
+// ProgramBlobBySHA256 returns raw G-code bytes from the content-addressed SQLite store.
+func (c *Controller) ProgramBlobBySHA256(sumHex string) ([]byte, error) {
+	c.mu.Lock()
+	data, err := c.store.programBlob(sumHex)
+	c.mu.Unlock()
+	if err == nil {
+		return data, nil
+	}
+	if cached, ok := c.cachedFileContent(sumHex); ok {
+		return cached, nil
+	}
+	return nil, err
+}
+
+func (c *Controller) programBytesForRecord(ctx context.Context, job Record) ([]byte, error) {
+	if job.SHA256 != "" {
+		c.mu.Lock()
+		data, err := c.store.programBlob(job.SHA256)
+		c.mu.Unlock()
+		if err == nil && len(data) > 0 {
+			return data, nil
+		}
+		if cached, ok := c.cachedFileContent(job.SHA256); ok {
+			c.mu.Lock()
+			_ = c.store.saveProgramBlob(job.SHA256, cached)
+			c.mu.Unlock()
+			return cached, nil
+		}
+	}
+	if job.File == "" {
+		return nil, errors.New("program bytes not found in database")
+	}
+	data, err := c.download(ctx, job.File)
+	if err != nil {
+		return nil, err
+	}
+	sumHex := fmt.Sprintf("%x", sha256.Sum256(data))
+	if job.SHA256 != "" && sumHex != job.SHA256 {
+		return nil, errors.New("program changed on SD card")
+	}
+	c.mu.Lock()
+	_ = c.store.saveProgramBlob(sumHex, data)
+	c.mu.Unlock()
+	c.cacheFileContent(sumHex, data)
+	return data, nil
 }
 func (c *Controller) StartJob(ctx context.Context, id, key string) (Record, error) {
 	return c.startJob(id, key, "", false, c.cfg.Capability == Machining)
@@ -337,28 +383,19 @@ func (c *Controller) updateJobVerifyProgress(jobID string, vp *JobVerifyProgress
 }
 
 func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) error {
-	var lastReportedPct float64 = -10
-	var lastReportedAt time.Time
 	c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{Stage: "verifying_sd", Percent: 0})
-	data, err := c.downloadWithProgress(c.ctx, job.File, func(received, total int) {
-		if total <= 0 {
-			return
-		}
-		pct := float64(received) / float64(total) * 90.0 // 0–90% for SD readback, 90–100% for final checks + play
-		if pct > 90 {
-			pct = 90
-		}
-		now := time.Now()
-		if pct-lastReportedPct >= 4 || now.Sub(lastReportedAt) >= 400*time.Millisecond || received >= total {
-			lastReportedPct = pct
-			lastReportedAt = now
-			c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{
-				Stage:      "verifying_sd",
-				Bytes:      received,
-				TotalBytes: total,
-				Percent:    pct,
-			})
-		}
+	// Load canonical bytes from CNCdeck's DB system of record, then stage/verify on the mill SD execution cache.
+	sourceData, err := c.programBytesForRecord(c.ctx, job)
+	if err != nil {
+		return err
+	}
+	data, err := c.stageProgramToSD(c.ctx, job.File, sourceData, func(stage string, bytesDone, totalBytes int, pct float64) {
+		c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{
+			Stage:      stage,
+			Bytes:      bytesDone,
+			TotalBytes: totalBytes,
+			Percent:    pct,
+		})
 	})
 	if err != nil {
 		return err
@@ -417,7 +454,12 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	seenRunning := false
 	vacuumStarted := false
 	var postToolWaitUntil time.Time
-	c.BeginFlightRecording(job.ID, job.Name)
+	var runMaterial string
+	if setup, setupErr := c.Workspace(); setupErr == nil {
+		runMaterial = setup.Stock.Material
+	}
+	toolsSnap, _ := c.ListTools()
+	c.BeginFlightRecordingWithContext(job.ID, job.Name, job.SHA256, runMaterial, toolsSnap)
 	defer func() {
 		_, _ = c.FinishFlightRecording(job.ID)
 		if vacuumStarted {
@@ -477,10 +519,10 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			seenRunning = true
 			postToolWaitUntil = time.Now().Add(60 * time.Second)
 			if current.State != "tool_change_wait" {
-				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
 				if vacuumStarted {
 					c.VacuumOnToolWait(c.ctx)
 				}
+				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
 			}
 		case "Pause", "Hold", "Wait":
 			if current.State != "paused" && current.State != "cancel_requested" {

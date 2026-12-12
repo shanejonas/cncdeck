@@ -158,6 +158,18 @@ func (s Server) Handler() http.Handler {
 		}
 		respond(w, v, e)
 	})
+	mux.HandleFunc("GET /jobs/{id}/program", func(w http.ResponseWriter, r *http.Request) {
+		job, data, e := s.Machine.JobProgram(r.Context(), r.PathValue("id"))
+		if e != nil {
+			respond(w, nil, e)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if job.Name != "" {
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", job.Name))
+		}
+		w.Write(data)
+	})
 	mux.HandleFunc("DELETE /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		e := s.Machine.DeleteJob(r.Context(), r.PathValue("id"))
 		respond(w, map[string]bool{"deleted": e == nil}, e)
@@ -258,7 +270,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrProbeCalibrationNotFound),
 			errors.Is(err, carvera.ErrFAIReportNotFound),
 			errors.Is(err, carvera.ErrSurfaceMapNotFound),
-			errors.Is(err, carvera.ErrCheckpointNotFound):
+			errors.Is(err, carvera.ErrCheckpointNotFound),
+			errors.Is(err, carvera.ErrCalibrationNotFound):
 			code = http.StatusNotFound
 		case errors.Is(err, carvera.ErrDisconnected):
 			code = http.StatusServiceUnavailable

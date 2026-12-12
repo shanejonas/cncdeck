@@ -1629,3 +1629,58 @@ details.machine-chatter { margin-top: 0; }
     gap: 10px;
   }
 }
+
+.postrun-scorecard {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--bg-soft, rgba(255, 255, 255, 0.02));
+}
+.postrun-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.postrun-head h4 {
+  margin: 0 0 2px;
+  font-size: 14px;
+}
+.postrun-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.postrun-kpi {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.postrun-kpi strong {
+  font-size: 15px;
+}
+.postrun-table th,
+.postrun-table td {
+  vertical-align: top;
+}
+.postrun-table th:last-child,
+.postrun-table td:last-child {
+  text-align: left;
+}
+.no-wrap {
+  white-space: nowrap;
+}
+.ws-opti-cal-row {
+  margin: 10px 0 12px;
+}
+.ws-opti-cal-note {
+  margin-bottom: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}

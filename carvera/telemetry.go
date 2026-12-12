@@ -76,23 +76,44 @@ type WatchdogAlert struct {
 	Sample      TelemetrySample `json:"sample"`
 }
 
-// FlightRecording stores summary metrics, watchdog alerts, and up to 1,800
-// evenly decimated telemetry samples for a completed job.
+// AcousticSample captures one throttled (~2 Hz) FFT chatter observation recorded
+// alongside telemetry while a job is running.
+type AcousticSample struct {
+	At            time.Time `json:"at"`
+	LineNumber    int       `json:"line_number,omitempty"`
+	RMSdB         float64   `json:"rms_db"`
+	ChatterIndex  float64   `json:"chatter_index"`
+	PeakChatterHz float64   `json:"peak_chatter_hz,omitempty"`
+	ChatterActive bool      `json:"chatter_active,omitempty"`
+	ToothFreqHz   float64   `json:"tooth_freq_hz,omitempty"`
+	NudgeCount    int       `json:"nudge_count,omitempty"`
+}
+
+// FlightRecording stores summary metrics, watchdog alerts, acoustic chatter
+// snapshots, and up to 1,800 evenly decimated telemetry samples for a completed job.
 type FlightRecording struct {
-	JobID           string            `json:"job_id"`
-	JobName         string            `json:"job_name"`
-	StartedAt       time.Time         `json:"started_at"`
-	EndedAt         time.Time         `json:"ended_at"`
-	SampleCount     int               `json:"sample_count"`
-	PeakRPM         float64           `json:"peak_rpm"`
-	PeakTempC       float64           `json:"peak_temp_c"`
-	MinRPMUnderLoad float64           `json:"min_rpm_under_load"`
-	PeakPWM         float64           `json:"peak_pwm,omitempty"`
-	BaselinePWM     float64           `json:"baseline_pwm,omitempty"`
-	PeakDeltaPWM    float64           `json:"peak_delta_pwm,omitempty"`
-	PeakLoadPct     float64           `json:"peak_load_pct,omitempty"`
-	Alerts          []WatchdogAlert   `json:"alerts"`
-	Samples         []TelemetrySample `json:"samples"`
+	JobID             string            `json:"job_id"`
+	JobName           string            `json:"job_name"`
+	ProgramSHA256     string            `json:"program_sha256,omitempty"`
+	Material          string            `json:"material,omitempty"`
+	ToolsSnapshot     []ToolDefinition  `json:"tools_snapshot,omitempty"`
+	StartedAt         time.Time         `json:"started_at"`
+	EndedAt           time.Time         `json:"ended_at"`
+	SampleCount       int               `json:"sample_count"`
+	PeakRPM           float64           `json:"peak_rpm"`
+	PeakTempC         float64           `json:"peak_temp_c"`
+	MinRPMUnderLoad   float64           `json:"min_rpm_under_load"`
+	PeakPWM           float64           `json:"peak_pwm,omitempty"`
+	BaselinePWM       float64           `json:"baseline_pwm,omitempty"`
+	PeakDeltaPWM      float64           `json:"peak_delta_pwm,omitempty"`
+	PeakLoadPct       float64           `json:"peak_load_pct,omitempty"`
+	PeakChatterIndex  float64           `json:"peak_chatter_index,omitempty"`
+	DominantChatterHz float64           `json:"dominant_chatter_hz,omitempty"`
+	ChatterSeconds    float64           `json:"chatter_seconds,omitempty"`
+	AutoNudgeCount    int               `json:"auto_nudge_count,omitempty"`
+	Alerts            []WatchdogAlert   `json:"alerts"`
+	Samples           []TelemetrySample `json:"samples"`
+	AcousticSamples   []AcousticSample  `json:"acoustic_samples,omitempty"`
 }
 
 // DefaultWatchdogPolicy returns the default spindle stall and temperature
@@ -192,21 +213,30 @@ func cloneWatchdogAlert(a WatchdogAlert) WatchdogAlert {
 }
 
 type activeFlightRecording struct {
-	jobID           string
-	jobName         string
-	startedAt       time.Time
-	sampleCount     int
-	peakRPM         float64
-	peakTempC       float64
-	minRPMUnderLoad float64
-	hasLoadSample   bool
-	peakPWM         float64
-	baselinePWM     float64
-	hasBaselinePWM  bool
-	peakDeltaPWM    float64
-	peakLoadPct     float64
-	alerts          []WatchdogAlert
-	samples         []TelemetrySample
+	jobID             string
+	jobName           string
+	programSHA256     string
+	material          string
+	toolsSnapshot     []ToolDefinition
+	startedAt         time.Time
+	sampleCount       int
+	peakRPM           float64
+	peakTempC         float64
+	minRPMUnderLoad   float64
+	hasLoadSample     bool
+	peakPWM           float64
+	baselinePWM       float64
+	hasBaselinePWM    bool
+	peakDeltaPWM      float64
+	peakLoadPct       float64
+	peakChatterIndex  float64
+	dominantChatterHz float64
+	chatterSeconds    float64
+	autoNudgeCount    int
+	lastAcousticAt    time.Time
+	alerts            []WatchdogAlert
+	samples           []TelemetrySample
+	acoustics         []AcousticSample
 }
 
 // TelemetryHub holds the in-memory 1,800-sample ring buffer, active job flight
@@ -684,20 +714,81 @@ func (c *Controller) RecentWatchdogAlerts() []WatchdogAlert {
 // BeginFlightRecording starts accumulating telemetry samples and watchdog
 // alerts for jobID.
 func (c *Controller) BeginFlightRecording(jobID, jobName string) {
+	c.BeginFlightRecordingWithContext(jobID, jobName, "", "", nil)
+}
+
+// BeginFlightRecordingWithContext starts accumulating telemetry, acoustic FFT
+// chatter snapshots, and job provenance context (program hash, material, and
+// tool library snapshot) for jobID.
+func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA256, material string, tools []ToolDefinition) {
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
 		return
 	}
+	var toolsCopy []ToolDefinition
+	if len(tools) > 0 {
+		toolsCopy = make([]ToolDefinition, len(tools))
+		copy(toolsCopy, tools)
+	}
 	hub := telemetryHubFor(c)
 	hub.mu.Lock()
 	hub.active = &activeFlightRecording{
-		jobID:     jobID,
-		jobName:   jobName,
-		startedAt: time.Now().UTC(),
-		alerts:    []WatchdogAlert{},
-		samples:   []TelemetrySample{},
+		jobID:         jobID,
+		jobName:       jobName,
+		programSHA256: strings.TrimSpace(programSHA256),
+		material:      strings.TrimSpace(material),
+		toolsSnapshot: toolsCopy,
+		startedAt:     time.Now().UTC(),
+		alerts:        []WatchdogAlert{},
+		samples:       []TelemetrySample{},
+		acoustics:     []AcousticSample{},
 	}
 	hub.mu.Unlock()
+}
+
+// RecordAcousticSample attaches a throttled (~2 Hz) acoustic FFT observation to
+// the active flight recording, tagging it with the latest observed G-code line.
+func (c *Controller) RecordAcousticSample(sample AcousticSample) {
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	rec := hub.active
+	if rec == nil {
+		return
+	}
+	if sample.At.IsZero() {
+		sample.At = time.Now().UTC()
+	} else {
+		sample.At = sample.At.UTC()
+	}
+	// Record at most once every 450 ms unless chatter just became active or crossed a new peak.
+	if !rec.lastAcousticAt.IsZero() {
+		dt := sample.At.Sub(rec.lastAcousticAt)
+		if dt < 450*time.Millisecond && !(sample.ChatterActive && sample.ChatterIndex > rec.peakChatterIndex) {
+			return
+		}
+		if sample.ChatterActive && dt > 0 && dt < 5*time.Second {
+			rec.chatterSeconds += dt.Seconds()
+		}
+	}
+	rec.lastAcousticAt = sample.At
+	if sample.LineNumber <= 0 && hub.ringCount > 0 {
+		latestIdx := (hub.ringStart + hub.ringCount - 1) % telemetryRingCapacity
+		sample.LineNumber = hub.ring[latestIdx].LineNumber
+	}
+	if sample.ChatterIndex > rec.peakChatterIndex {
+		rec.peakChatterIndex = sample.ChatterIndex
+		if sample.PeakChatterHz > 0 {
+			rec.dominantChatterHz = sample.PeakChatterHz
+		}
+	}
+	if sample.NudgeCount > rec.autoNudgeCount {
+		rec.autoNudgeCount = sample.NudgeCount
+	}
+	rec.acoustics = append(rec.acoustics, sample)
+	if len(rec.acoustics) >= flightRecordingRawSoftCap {
+		rec.acoustics = decimateAcousticSamples(rec.acoustics, flightRecordingRawCompactLen)
+	}
 }
 
 // FinishFlightRecording finalizes the active recording for jobID, decimates
@@ -723,20 +814,28 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 		alerts[i] = cloneWatchdogAlert(a)
 	}
 	rec := FlightRecording{
-		JobID:           active.jobID,
-		JobName:         active.jobName,
-		StartedAt:       active.startedAt,
-		EndedAt:         time.Now().UTC(),
-		SampleCount:     active.sampleCount,
-		PeakRPM:         active.peakRPM,
-		PeakTempC:       active.peakTempC,
-		MinRPMUnderLoad: active.minRPMUnderLoad,
-		PeakPWM:         active.peakPWM,
-		BaselinePWM:     active.baselinePWM,
-		PeakDeltaPWM:    active.peakDeltaPWM,
-		PeakLoadPct:     active.peakLoadPct,
-		Alerts:          alerts,
-		Samples:         decimateSamples(active.samples, flightRecordingMaxSamples),
+		JobID:             active.jobID,
+		JobName:           active.jobName,
+		ProgramSHA256:     active.programSHA256,
+		Material:          active.material,
+		ToolsSnapshot:     active.toolsSnapshot,
+		StartedAt:         active.startedAt,
+		EndedAt:           time.Now().UTC(),
+		SampleCount:       active.sampleCount,
+		PeakRPM:           active.peakRPM,
+		PeakTempC:         active.peakTempC,
+		MinRPMUnderLoad:   active.minRPMUnderLoad,
+		PeakPWM:           active.peakPWM,
+		BaselinePWM:       active.baselinePWM,
+		PeakDeltaPWM:      active.peakDeltaPWM,
+		PeakLoadPct:       active.peakLoadPct,
+		PeakChatterIndex:  math.Round(active.peakChatterIndex*10) / 10,
+		DominantChatterHz: math.Round(active.dominantChatterHz*10) / 10,
+		ChatterSeconds:    math.Round(active.chatterSeconds*10) / 10,
+		AutoNudgeCount:    active.autoNudgeCount,
+		Alerts:            alerts,
+		Samples:           decimateSamples(active.samples, flightRecordingMaxSamples),
+		AcousticSamples:   decimateAcousticSamples(active.acoustics, flightRecordingMaxSamples),
 	}
 
 	payload, err := json.Marshal(rec)
@@ -875,6 +974,30 @@ func decimateSamples(samples []TelemetrySample, maxSamples int) []TelemetrySampl
 			idx = n - 1
 		}
 		out[i] = cloneTelemetrySample(samples[idx])
+	}
+	return out
+}
+
+func decimateAcousticSamples(samples []AcousticSample, maxSamples int) []AcousticSample {
+	if len(samples) == 0 {
+		return nil
+	}
+	if maxSamples <= 0 || len(samples) <= maxSamples {
+		out := make([]AcousticSample, len(samples))
+		copy(out, samples)
+		return out
+	}
+	if maxSamples == 1 {
+		return []AcousticSample{samples[len(samples)-1]}
+	}
+	out := make([]AcousticSample, maxSamples)
+	n := len(samples)
+	for i := 0; i < maxSamples; i++ {
+		idx := int(math.Round(float64(i) * float64(n-1) / float64(maxSamples-1)))
+		if idx >= n {
+			idx = n - 1
+		}
+		out[i] = samples[idx]
 	}
 	return out
 }
