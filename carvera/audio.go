@@ -58,42 +58,52 @@ type AudioConfig struct {
 
 // AudioFrame is one real-time FFT spectrum and chatter detection frame emitted over SSE.
 type AudioFrame struct {
-	Timestamp     time.Time `json:"ts"`
-	SampleRateHz  int       `json:"sample_rate_hz"`
-	MaxHz         float64   `json:"max_hz"`
-	Bins          []int     `json:"bins"`
-	RMSdB         float64   `json:"rms_db"`
-	RPM           float64   `json:"rpm"`
-	Flutes        int       `json:"flutes"`
-	ToothFreqHz   float64   `json:"tooth_freq_hz"`
-	ChatterIndex  float64   `json:"chatter_index"`
-	PeakChatterHz float64   `json:"peak_chatter_hz"`
-	ChatterActive bool      `json:"chatter_active"`
-	NudgeCount    int       `json:"nudge_count"`
-	StatusText    string    `json:"status_text"`
+	Timestamp           time.Time `json:"ts"`
+	SampleRateHz        int       `json:"sample_rate_hz"`
+	MaxHz               float64   `json:"max_hz"`
+	Bins                []int     `json:"bins"`
+	RMSdB               float64   `json:"rms_db"`
+	RPM                 float64   `json:"rpm"`
+	Flutes              int       `json:"flutes"`
+	ToothFreqHz         float64   `json:"tooth_freq_hz"`
+	ChatterIndex        float64   `json:"chatter_index"`
+	PeakChatterHz       float64   `json:"peak_chatter_hz"`
+	ChatterActive       bool      `json:"chatter_active"`
+	NudgeCount          int       `json:"nudge_count"`
+	StatusText          string    `json:"status_text"`
+	ClipPct             float64   `json:"clip_pct,omitempty"`
+	MicClipping         bool      `json:"mic_clipping,omitempty"`
+	AcousticRPM         float64   `json:"acoustic_rpm,omitempty"`
+	AcousticRPMDroopPct float64   `json:"acoustic_rpm_droop_pct,omitempty"`
+	AcousticOverload    bool      `json:"acoustic_overload,omitempty"`
 }
 
 // AudioStatus reports the current state of the daemon acoustic chatter FFT monitor.
 type AudioStatus struct {
-	Running          bool          `json:"running"`
-	ConfiguredInput  string        `json:"configured_input"`
-	ActiveInput      string        `json:"active_input"`
-	Backend          string        `json:"backend"`
-	SampleRateHz     int           `json:"sample_rate_hz"`
-	MaxHz            float64       `json:"max_hz"`
-	RPM              float64       `json:"rpm"`
-	Flutes           int           `json:"flutes"`
-	ToothFreqHz      float64       `json:"tooth_freq_hz"`
-	AutoNudge        bool          `json:"auto_nudge"`
-	ChatterThreshold float64       `json:"chatter_threshold"`
-	ChatterIndex     float64       `json:"chatter_index"`
-	PeakChatterHz    float64       `json:"peak_chatter_hz"`
-	ChatterActive    bool          `json:"chatter_active"`
-	NudgeCount       int           `json:"nudge_count"`
-	LastNudgeAt      string        `json:"last_nudge_at,omitempty"`
-	LastError        string        `json:"last_error,omitempty"`
-	StatusText       string        `json:"status_text"`
-	Devices          []AudioDevice `json:"devices"`
+	Running             bool          `json:"running"`
+	ConfiguredInput     string        `json:"configured_input"`
+	ActiveInput         string        `json:"active_input"`
+	Backend             string        `json:"backend"`
+	SampleRateHz        int           `json:"sample_rate_hz"`
+	MaxHz               float64       `json:"max_hz"`
+	RPM                 float64       `json:"rpm"`
+	Flutes              int           `json:"flutes"`
+	ToothFreqHz         float64       `json:"tooth_freq_hz"`
+	AutoNudge           bool          `json:"auto_nudge"`
+	ChatterThreshold    float64       `json:"chatter_threshold"`
+	ChatterIndex        float64       `json:"chatter_index"`
+	PeakChatterHz       float64       `json:"peak_chatter_hz"`
+	ChatterActive       bool          `json:"chatter_active"`
+	NudgeCount          int           `json:"nudge_count"`
+	LastNudgeAt         string        `json:"last_nudge_at,omitempty"`
+	LastError           string        `json:"last_error,omitempty"`
+	StatusText          string        `json:"status_text"`
+	ClipPct             float64       `json:"clip_pct,omitempty"`
+	MicClipping         bool          `json:"mic_clipping,omitempty"`
+	AcousticRPM         float64       `json:"acoustic_rpm,omitempty"`
+	AcousticRPMDroopPct float64       `json:"acoustic_rpm_droop_pct,omitempty"`
+	AcousticOverload    bool          `json:"acoustic_overload,omitempty"`
+	Devices             []AudioDevice `json:"devices"`
 }
 
 var (
@@ -199,6 +209,85 @@ func computeRMSdB(samples []float64) float64 {
 	return math.Round(db*100) / 100
 }
 
+// computeClipPct returns the percentage of normalized PCM samples hitting
+// full-scale saturation (|sample| >= 0.998, matching 16-bit |s| >= 32760).
+func computeClipPct(samples []float64) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	clipped := 0
+	for _, s := range samples {
+		if math.Abs(s) >= 0.998 {
+			clipped++
+		}
+	}
+	return math.Round((float64(clipped)/float64(len(samples)))*10000) / 100
+}
+
+// estimateAcousticRPM finds the dominant spindle fundamental peak in
+// [0.65 * f_spindle, 1.30 * f_spindle] using log-parabolic bin interpolation
+// and returns the estimated RPM and fundamental-band RMS level in dB.
+func estimateAcousticRPM(mags []float64, targetRPM float64) (acousticRPM float64, bandRMSdB float64, ok bool) {
+	if targetRPM < 3000 || len(mags) < 4 {
+		return 0, -120.0, false
+	}
+	binHz := float64(audioSampleRateHz) / float64(audioFFTSize)
+	fSpindle := targetRPM / 60.0
+	minBin := int(math.Floor(0.65 * fSpindle / binHz))
+	if minBin < 1 {
+		minBin = 1
+	}
+	maxBin := int(math.Ceil(1.30 * fSpindle / binHz))
+	if maxBin > len(mags)-2 {
+		maxBin = len(mags) - 2
+	}
+	if maxBin <= minBin {
+		return 0, -120.0, false
+	}
+
+	var sumSq, sumMag float64
+	peakBin := minBin
+	peakMag := -1.0
+	count := 0
+	for i := minBin; i <= maxBin; i++ {
+		m := mags[i]
+		sumSq += m * m
+		sumMag += m
+		count++
+		if m > peakMag {
+			peakMag = m
+			peakBin = i
+		}
+	}
+	bandRMS := math.Sqrt(sumSq)
+	bandRMSdB = math.Round(20.0*math.Log10(math.Max(bandRMS, 1e-9))*100) / 100
+	if count == 0 || peakMag < 1e-4 {
+		return 0, bandRMSdB, false
+	}
+	avgMag := sumMag / float64(count)
+	if peakMag < avgMag*1.4 {
+		return 0, bandRMSdB, false
+	}
+
+	delta := 0.0
+	if peakBin > minBin && peakBin < maxBin {
+		yL := math.Log(math.Max(mags[peakBin-1], 1e-12))
+		yC := math.Log(math.Max(mags[peakBin], 1e-12))
+		yR := math.Log(math.Max(mags[peakBin+1], 1e-12))
+		denom := yL - 2.0*yC + yR
+		if denom < -1e-12 {
+			delta = 0.5 * (yL - yR) / denom
+			if delta < -0.5 {
+				delta = -0.5
+			} else if delta > 0.5 {
+				delta = 0.5
+			}
+		}
+	}
+	peakHz := (float64(peakBin) + delta) * binHz
+	return math.Round(peakHz * 60.0), bandRMSdB, true
+}
+
 func analyzeChatterSpectrum(mags []float64, rpm float64, flutes int) (chatterIndex float64, peakHz float64, toothFreqHz float64) {
 	if rpm <= 0 {
 		rpm = audioDefaultRPM
@@ -295,10 +384,15 @@ type audioManager struct {
 	chatterIndex     float64
 	peakChatterHz    float64
 	chatterActive    bool
-	nudgeCount       int
-	lastNudgeAt      string
-	lastError        string
-	statusText       string
+	nudgeCount          int
+	lastNudgeAt         string
+	lastError           string
+	statusText          string
+	clipPct             float64
+	micClipping         bool
+	acousticRPM         float64
+	acousticRPMDroopPct float64
+	acousticOverload    bool
 
 	sustainDuration  time.Duration
 	cooldownDuration time.Duration
@@ -494,25 +588,30 @@ func (am *audioManager) status(ctx context.Context) AudioStatus {
 	am.mu.Lock()
 	defer am.mu.Unlock()
 	return AudioStatus{
-		Running:          am.running,
-		ConfiguredInput:  am.configuredInput,
-		ActiveInput:      am.activeInput,
-		Backend:          am.backend,
-		SampleRateHz:     audioSampleRateHz,
-		MaxHz:            audioMaxHz,
-		RPM:              rpm,
-		Flutes:           flutes,
-		ToothFreqHz:      toothHz,
-		AutoNudge:        autoNudge,
-		ChatterThreshold: threshold,
-		ChatterIndex:     am.chatterIndex,
-		PeakChatterHz:    am.peakChatterHz,
-		ChatterActive:    am.chatterActive,
-		NudgeCount:       am.nudgeCount,
-		LastNudgeAt:      am.lastNudgeAt,
-		LastError:        am.lastError,
-		StatusText:       am.statusText,
-		Devices:          devices,
+		Running:             am.running,
+		ConfiguredInput:     am.configuredInput,
+		ActiveInput:         am.activeInput,
+		Backend:             am.backend,
+		SampleRateHz:        audioSampleRateHz,
+		MaxHz:               audioMaxHz,
+		RPM:                 rpm,
+		Flutes:              flutes,
+		ToothFreqHz:         toothHz,
+		AutoNudge:           autoNudge,
+		ChatterThreshold:    threshold,
+		ChatterIndex:        am.chatterIndex,
+		PeakChatterHz:       am.peakChatterHz,
+		ChatterActive:       am.chatterActive,
+		NudgeCount:          am.nudgeCount,
+		LastNudgeAt:         am.lastNudgeAt,
+		LastError:           am.lastError,
+		StatusText:          am.statusText,
+		ClipPct:             am.clipPct,
+		MicClipping:         am.micClipping,
+		AcousticRPM:         am.acousticRPM,
+		AcousticRPMDroopPct: am.acousticRPMDroopPct,
+		AcousticOverload:    am.acousticOverload,
+		Devices:             devices,
 	}
 }
 
@@ -740,6 +839,11 @@ func (am *audioManager) stop() AudioStatus {
 	am.chatterIndex = 0
 	am.peakChatterHz = 0
 	am.chatterActive = false
+	am.clipPct = 0
+	am.micClipping = false
+	am.acousticRPM = 0
+	am.acousticRPMDroopPct = 0
+	am.acousticOverload = false
 	am.statusText = "Audio monitor stopped."
 	am.mu.Unlock()
 	am.runMu.Unlock()
@@ -844,6 +948,11 @@ func (am *audioManager) start(ctx context.Context, req AudioConfig, allowAnyFile
 	am.chatterIndex = 0
 	am.peakChatterHz = 0
 	am.chatterActive = false
+	am.clipPct = 0
+	am.micClipping = false
+	am.acousticRPM = 0
+	am.acousticRPMDroopPct = 0
+	am.acousticOverload = false
 	am.statusText = fmt.Sprintf("Daemon capture active (%s) · live FFT 0–4000 Hz.", input)
 	am.mu.Unlock()
 
@@ -1006,15 +1115,19 @@ func (am *audioManager) runFFmpegLoop(ctx context.Context, backend, spec string,
 }
 
 type dspState struct {
-	am            *audioManager
-	nudgeWG       *sync.WaitGroup
-	nudging       atomic.Bool
-	smoothed      [audioFFTSize/2 + 1]float64
-	hasSmoothed   bool
-	highSince     time.Time
-	lastNudgeTime time.Time
-	silentFrames  int
-	warnedSilent  bool
+	am                  *audioManager
+	nudgeWG             *sync.WaitGroup
+	nudging             atomic.Bool
+	smoothed            [audioFFTSize/2 + 1]float64
+	hasSmoothed         bool
+	highSince           time.Time
+	lastNudgeTime       time.Time
+	silentFrames        int
+	warnedSilent        bool
+	droopFrames         int
+	fundBandBaselineDB  float64
+	hasFundBandBaseline bool
+	overloadLatched     bool
 }
 
 const (
@@ -1046,19 +1159,33 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 
 	rpm, flutes, threshold, autoNudge := d.am.effectiveParams()
 	rmsDB := computeRMSdB(window)
+	clipPct := computeClipPct(window)
+	micClipping := clipPct > 1.0
 	chatterIndex, peakHz, toothHz := analyzeChatterSpectrum(d.smoothed[:], rpm, flutes)
 	chatterIndex = applyChatterRMSFloor(chatterIndex, rmsDB)
+
+	d.am.mu.Lock()
+	backend := d.am.backend
+	d.am.mu.Unlock()
 
 	// On live microphone capture connected to a machine, suppress chatter
 	// alerts and auto-nudge whenever the spindle is not actively cutting
 	// (e.g. Idle, Tool change wait, or M490.2 tool-setter probing with RPM=0).
 	cuttingActive := true
-	if d.am.backend != "file" && d.am.ctrl != nil {
+	targetRPM := rpm
+	if backend != "file" && d.am.ctrl != nil {
 		st := d.am.ctrl.Status()
 		if st.Connected && st.Report != nil {
 			liveRPM := 0.0
 			if len(st.Report.Spindle) > 0 && finite(st.Report.Spindle[0]) {
 				liveRPM = st.Report.Spindle[0]
+			}
+			if len(st.Report.Spindle) >= 2 && finite(st.Report.Spindle[1]) && st.Report.Spindle[1] >= 3000 {
+				tRPM := st.Report.Spindle[1]
+				if len(st.Report.Spindle) >= 3 && finite(st.Report.Spindle[2]) && st.Report.Spindle[2] > 0 {
+					tRPM = tRPM * (st.Report.Spindle[2] / 100.0)
+				}
+				targetRPM = tRPM
 			}
 			liveFeed := 0.0
 			if len(st.Report.Feed) > 0 && finite(st.Report.Feed[0]) {
@@ -1072,13 +1199,88 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 		peakHz = 0
 	}
 	chatterActive := cuttingActive && chatterIndex >= threshold
+
+	// Track acoustic spindle fundamental RPM and overload precursors
+	// (fast 64 ms response without the Carvera Air firmware's 2.5 s LPF lag).
+	var acousticRPM, acousticRPMDroopPct float64
+	var acousticOverload bool
+	var overloadMsg string
+	if cuttingActive && targetRPM >= 3000 {
+		estRPM, bandRMSdB, hasEst := estimateAcousticRPM(mags[:], targetRPM)
+		if hasEst {
+			acousticRPM = estRPM
+			if acousticRPM < targetRPM {
+				acousticRPMDroopPct = math.Round(((targetRPM-acousticRPM)/targetRPM)*1000) / 10
+			}
+		}
+		if hasEst && acousticRPMDroopPct >= 10.0 {
+			d.droopFrames++
+		} else {
+			d.droopFrames = 0
+		}
+
+		// Track rolling cutting baseline in the spindle fundamental band during non-clipping frames.
+		if bandRMSdB > -80.0 && clipPct < 5.0 {
+			if !d.hasFundBandBaseline {
+				d.fundBandBaselineDB = bandRMSdB
+				d.hasFundBandBaseline = true
+			} else {
+				d.fundBandBaselineDB = 0.95*d.fundBandBaselineDB + 0.05*bandRMSdB
+			}
+		}
+
+		droopOverload := d.droopFrames >= 2
+		bandSurgeDB := 0.0
+		if d.hasFundBandBaseline {
+			bandSurgeDB = bandRMSdB - d.fundBandBaselineDB
+		}
+		clipSurgeOverload := clipPct >= 10.0 && d.hasFundBandBaseline && bandSurgeDB >= 4.0
+		acousticOverload = droopOverload || clipSurgeOverload
+		if acousticOverload {
+			switch {
+			case droopOverload && clipSurgeOverload:
+				overloadMsg = fmt.Sprintf(
+					"Acoustic overload: spindle fundamental bogged to %.0f RPM (%.1f%% below %.0f RPM target) with %.1f%% mic clipping and +%.1f dB surge",
+					acousticRPM, acousticRPMDroopPct, targetRPM, clipPct, bandSurgeDB,
+				)
+			case droopOverload:
+				overloadMsg = fmt.Sprintf(
+					"Acoustic overload: spindle fundamental bogged to %.0f RPM (%.1f%% below %.0f RPM target for %d consecutive frames)",
+					acousticRPM, acousticRPMDroopPct, targetRPM, d.droopFrames,
+				)
+			default:
+				overloadMsg = fmt.Sprintf(
+					"Acoustic overload: microphone clipping hit %.1f%% with +%.1f dB spindle-band RMS surge above cutting baseline",
+					clipPct, bandSurgeDB,
+				)
+			}
+		}
+	} else {
+		d.droopFrames = 0
+		d.overloadLatched = false
+	}
+
+	if acousticOverload && !d.overloadLatched {
+		d.overloadLatched = true
+		if d.am.ctrl != nil {
+			d.am.ctrl.RecordExternalWatchdogAlert("acoustic_overload", "critical", overloadMsg)
+		}
+	} else if !acousticOverload {
+		d.overloadLatched = false
+	}
+
 	bins := downsampleSpectrumBins(d.smoothed[:])
 
 	d.am.mu.Lock()
 	d.am.chatterIndex = chatterIndex
 	d.am.peakChatterHz = peakHz
 	d.am.chatterActive = chatterActive
-	if d.am.backend == "avfoundation" {
+	d.am.clipPct = clipPct
+	d.am.micClipping = micClipping
+	d.am.acousticRPM = acousticRPM
+	d.am.acousticRPMDroopPct = acousticRPMDroopPct
+	d.am.acousticOverload = acousticOverload
+	if backend == "avfoundation" {
 		if rmsDB <= -119.0 {
 			d.silentFrames++
 			if d.silentFrames >= 32 && !d.warnedSilent {
@@ -1120,30 +1322,40 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 	}
 
 	frame := AudioFrame{
-		Timestamp:     now,
-		SampleRateHz:  audioSampleRateHz,
-		MaxHz:         audioMaxHz,
-		Bins:          bins,
-		RMSdB:         rmsDB,
-		RPM:           rpm,
-		Flutes:        flutes,
-		ToothFreqHz:   toothHz,
-		ChatterIndex:  chatterIndex,
-		PeakChatterHz: peakHz,
-		ChatterActive: chatterActive,
-		NudgeCount:    nudgeCount,
-		StatusText:    statusText,
+		Timestamp:           now,
+		SampleRateHz:        audioSampleRateHz,
+		MaxHz:               audioMaxHz,
+		Bins:                bins,
+		RMSdB:               rmsDB,
+		RPM:                 rpm,
+		Flutes:              flutes,
+		ToothFreqHz:         toothHz,
+		ChatterIndex:        chatterIndex,
+		PeakChatterHz:       peakHz,
+		ChatterActive:       chatterActive,
+		NudgeCount:          nudgeCount,
+		StatusText:          statusText,
+		ClipPct:             clipPct,
+		MicClipping:         micClipping,
+		AcousticRPM:         acousticRPM,
+		AcousticRPMDroopPct: acousticRPMDroopPct,
+		AcousticOverload:    acousticOverload,
 	}
 	d.am.publishFrame(frame)
 	if d.am.ctrl != nil {
 		d.am.ctrl.RecordAcousticSample(AcousticSample{
-			At:            now,
-			RMSdB:         rmsDB,
-			ChatterIndex:  chatterIndex,
-			PeakChatterHz: peakHz,
-			ChatterActive: chatterActive,
-			ToothFreqHz:   toothHz,
-			NudgeCount:    nudgeCount,
+			At:                  now,
+			RMSdB:               rmsDB,
+			ChatterIndex:        chatterIndex,
+			PeakChatterHz:       peakHz,
+			ChatterActive:       chatterActive,
+			ToothFreqHz:         toothHz,
+			NudgeCount:          nudgeCount,
+			ClipPct:             clipPct,
+			MicClipping:         micClipping,
+			AcousticRPM:         acousticRPM,
+			AcousticRPMDroopPct: acousticRPMDroopPct,
+			AcousticOverload:    acousticOverload,
 		})
 	}
 }
@@ -1152,8 +1364,34 @@ func (am *audioManager) executeAutoNudge(ctx context.Context, chatterIndex, peak
 	if am.ctrl == nil {
 		return
 	}
+	am.mu.Lock()
+	backend := am.backend
+	am.mu.Unlock()
+
 	currentFeedPct := 100
 	st := am.ctrl.Status()
+	if backend != "file" {
+		if st.Report == nil || st.Report.State != "Run" {
+			am.mu.Lock()
+			am.statusText = fmt.Sprintf("Chatter %.0f at %.0f Hz; auto-nudge skipped: machine is not cutting.", chatterIndex, peakHz)
+			am.mu.Unlock()
+			return
+		}
+		liveRPM := 0.0
+		if len(st.Report.Spindle) > 0 && finite(st.Report.Spindle[0]) {
+			liveRPM = st.Report.Spindle[0]
+		}
+		liveFeed := 0.0
+		if len(st.Report.Feed) > 0 && finite(st.Report.Feed[0]) {
+			liveFeed = st.Report.Feed[0]
+		}
+		if liveRPM < 1000 || liveFeed <= 0 {
+			am.mu.Lock()
+			am.statusText = fmt.Sprintf("Chatter %.0f at %.0f Hz; auto-nudge skipped: spindle is not cutting.", chatterIndex, peakHz)
+			am.mu.Unlock()
+			return
+		}
+	}
 	if st.Report != nil && len(st.Report.Feed) >= 3 && finite(st.Report.Feed[2]) && st.Report.Feed[2] > 0 {
 		currentFeedPct = int(math.Round(st.Report.Feed[2]))
 	}
@@ -1162,7 +1400,7 @@ func (am *audioManager) executeAutoNudge(ctx context.Context, chatterIndex, peak
 		targetPct = 50
 	}
 
-	nudgeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	nudgeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
 	res, err := am.ctrl.SetFeedOverride(nudgeCtx, targetPct)

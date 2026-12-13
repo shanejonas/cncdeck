@@ -24,8 +24,34 @@ const (
 	flightRecordingRawSoftCap    = 36000
 	flightRecordingRawCompactLen = 18000
 	spindleSpinupGrace           = 6 * time.Second
+	spindleRingdownSettling      = 9 * time.Second
 	spindleDeadStopGrace         = 2 * time.Second
 )
+
+// maxSpindlePWM returns the firmware PWM ceiling for the machine model.
+// Carvera Air (CA1) firmware clamps spindle PWM at 0.900; standard Carvera (C1) uses 1.0.
+func maxSpindlePWM(model string) float64 {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" || strings.Contains(m, "air") || strings.Contains(m, "ca1") {
+		return 0.90
+	}
+	return 1.0
+}
+
+func (c *Controller) maxSpindlePWM() float64 {
+	if c == nil {
+		return maxSpindlePWM("")
+	}
+	model := strings.TrimSpace(c.cfg.ExpectedModel)
+	if model == "" {
+		c.mu.Lock()
+		if c.identity != nil {
+			model = strings.TrimSpace(c.identity["model"])
+		}
+		c.mu.Unlock()
+	}
+	return maxSpindlePWM(model)
+}
 
 // ErrFlightRecordingNotFound is returned when no saved flight recording exists for a job ID.
 var ErrFlightRecordingNotFound = errors.New("flight recording not found")
@@ -79,14 +105,19 @@ type WatchdogAlert struct {
 // AcousticSample captures one throttled (~2 Hz) FFT chatter observation recorded
 // alongside telemetry while a job is running.
 type AcousticSample struct {
-	At            time.Time `json:"at"`
-	LineNumber    int       `json:"line_number,omitempty"`
-	RMSdB         float64   `json:"rms_db"`
-	ChatterIndex  float64   `json:"chatter_index"`
-	PeakChatterHz float64   `json:"peak_chatter_hz,omitempty"`
-	ChatterActive bool      `json:"chatter_active,omitempty"`
-	ToothFreqHz   float64   `json:"tooth_freq_hz,omitempty"`
-	NudgeCount    int       `json:"nudge_count,omitempty"`
+	At                  time.Time `json:"at"`
+	LineNumber          int       `json:"line_number,omitempty"`
+	RMSdB               float64   `json:"rms_db"`
+	ChatterIndex        float64   `json:"chatter_index"`
+	PeakChatterHz       float64   `json:"peak_chatter_hz,omitempty"`
+	ChatterActive       bool      `json:"chatter_active,omitempty"`
+	ToothFreqHz         float64   `json:"tooth_freq_hz,omitempty"`
+	NudgeCount          int       `json:"nudge_count,omitempty"`
+	ClipPct             float64   `json:"clip_pct,omitempty"`
+	MicClipping         bool      `json:"mic_clipping,omitempty"`
+	AcousticRPM         float64   `json:"acoustic_rpm,omitempty"`
+	AcousticRPMDroopPct float64   `json:"acoustic_rpm_droop_pct,omitempty"`
+	AcousticOverload    bool      `json:"acoustic_overload,omitempty"`
 }
 
 // FlightRecording stores summary metrics, watchdog alerts, acoustic chatter
@@ -112,7 +143,7 @@ type FlightRecording struct {
 	ChatterSeconds    float64           `json:"chatter_seconds,omitempty"`
 	AutoNudgeCount    int               `json:"auto_nudge_count,omitempty"`
 	Alerts            []WatchdogAlert   `json:"alerts"`
-	Samples           []TelemetrySample `json:"samples"`
+	Samples           []TelemetrySample `json:"samples,omitempty"`
 	AcousticSamples   []AcousticSample  `json:"acoustic_samples,omitempty"`
 	Media             *FlightMedia      `json:"media,omitempty"`
 }
@@ -214,55 +245,63 @@ func cloneWatchdogAlert(a WatchdogAlert) WatchdogAlert {
 }
 
 type activeFlightRecording struct {
-	jobID             string
-	jobName           string
-	programSHA256     string
-	material          string
-	toolsSnapshot     []ToolDefinition
-	startedAt         time.Time
-	sampleCount       int
-	peakRPM           float64
-	peakTempC         float64
-	minRPMUnderLoad   float64
-	hasLoadSample     bool
-	peakPWM           float64
-	baselinePWM       float64
-	hasBaselinePWM    bool
-	peakDeltaPWM      float64
-	peakLoadPct       float64
-	peakChatterIndex  float64
-	dominantChatterHz float64
-	chatterSeconds    float64
-	autoNudgeCount    int
-	lastAcousticAt    time.Time
-	lastSampleState   string
-	lastParkedAt      time.Time
-	alerts            []WatchdogAlert
-	samples           []TelemetrySample
-	acoustics         []AcousticSample
+	seq                  uint64
+	jobID                string
+	jobName              string
+	programSHA256        string
+	material             string
+	toolsSnapshot        []ToolDefinition
+	startedAt            time.Time
+	sampleCount          int
+	peakRPM              float64
+	peakTempC            float64
+	minRPMUnderLoad      float64
+	hasLoadSample        bool
+	peakPWM              float64
+	baselinePWM          float64
+	hasBaselinePWM       bool
+	peakDeltaPWM         float64
+	peakLoadPct          float64
+	peakChatterIndex     float64
+	dominantChatterHz    float64
+	chatterSeconds       float64
+	autoNudgeCount       int
+	lastAcousticAt       time.Time
+	lastAcousticOverload bool
+	lastSampleState      string
+	lastParkedAt         time.Time
+	alerts               []WatchdogAlert
+	samples              []TelemetrySample
+	acoustics            []AcousticSample
 }
 
 // TelemetryHub holds the in-memory 1,800-sample ring buffer, active job flight
 // recording, and watchdog streak state for one Controller.
 type TelemetryHub struct {
-	mu               sync.Mutex
-	ring             [telemetryRingCapacity]TelemetrySample
-	ringStart        int
-	ringCount        int
-	alerts           []WatchdogAlert
-	policyLoaded     bool
-	policy           WatchdogPolicy
-	droopStreak      int
-	droopLatched     bool
-	tempStreak       int
-	tempLatched      bool
-	lastState        string
-	lastTargetRPM    float64
-	lastSpindleRPM   float64
-	reachedTarget    bool
-	spinupGraceUntil time.Time
-	pwmBaselineByRPM map[int]float64
-	active           *activeFlightRecording
+	mu                sync.Mutex
+	ring              [telemetryRingCapacity]TelemetrySample
+	ringStart         int
+	ringCount         int
+	recordingSeq      uint64
+	latestRingSeq     uint64
+	alerts            []WatchdogAlert
+	policyLoaded      bool
+	policy            WatchdogPolicy
+	droopStreak       int
+	droopLatched      bool
+	tempStreak        int
+	tempLatched       bool
+	lastState         string
+	lastTargetRPM     float64
+	lastSpindleRPM    float64
+	lastSpindlePWM    float64
+	hasLastSpindlePWM bool
+	reachedTarget     bool
+	spinupGraceUntil  time.Time
+	spinupStartedAt   time.Time
+	spinupSettled     bool
+	pwmBaselineByRPM  map[int]float64
+	active            *activeFlightRecording
 }
 
 var telemetryHubs sync.Map // map[*Controller]*TelemetryHub
@@ -430,6 +469,7 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	sample = cloneTelemetrySample(sample)
 	hub := telemetryHubFor(c)
 	policy := c.effectiveWatchdogPolicy(hub)
+	maxPWM := c.maxSpindlePWM()
 
 	var faults []pendingFault
 
@@ -442,13 +482,22 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	// spindle off (PWM == 0.000). Treat the spindle as commanded ON only when
 	// PWM is unavailable (simulator/legacy) or strictly above 0.02.
 	spindleDriven := sample.SpindlePWM == nil || !finite(*sample.SpindlePWM) || *sample.SpindlePWM > 0.02
+	curPWM, hasPWM := 0.0, false
+	if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0 {
+		curPWM = *sample.SpindlePWM
+		hasPWM = true
+	}
 
-	// Track spindle spin-up windows (job start, M5->M3 op transitions, RPM step-up)
-	// so normal motor ramp-up (including PWM=0.90 acceleration surges) does not
-	// trigger false RPM droop alerts or pollute steady-state peak load metrics.
+	// Track spindle spin-up windows (job start, M5->M3 op transitions, RPM step-up,
+	// and Carvera Air BLDC PID ring-down overshoot) so normal motor ramp-up does
+	// not trigger false RPM droop alerts or pollute steady-state peak load metrics.
+	withinTargetBand := effectiveTarget >= 1000 && math.Abs(sample.SpindleRPM-effectiveTarget)/effectiveTarget <= 0.03
 	if sample.State != "Run" || effectiveTarget < policy.MinTargetRPM || !spindleDriven {
 		hub.reachedTarget = false
 		hub.spinupGraceUntil = time.Time{}
+		hub.spinupStartedAt = time.Time{}
+		hub.spinupSettled = false
+		hub.hasLastSpindlePWM = false
 	} else {
 		enteredRun := hub.lastState != "Run"
 		targetRaised := effectiveTarget > hub.lastTargetRPM+100
@@ -458,6 +507,24 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 			hub.spinupGraceUntil = sample.At.Add(spindleSpinupGrace)
 			hub.droopStreak = 0
 			hub.droopLatched = false
+			if withinTargetBand && !(hasPWM && curPWM >= maxPWM-0.02 && hub.lastState != "") {
+				// Synthetic unit tests or mid-cut attaches already at target RPM settle immediately.
+				hub.spinupStartedAt = time.Time{}
+				hub.spinupSettled = true
+			} else {
+				hub.spinupStartedAt = sample.At
+				hub.spinupSettled = false
+			}
+		}
+		if !hub.spinupSettled {
+			if hub.spinupStartedAt.IsZero() && !withinTargetBand {
+				hub.spinupStartedAt = sample.At
+			}
+			pwmDecaying := hasPWM && hub.hasLastSpindlePWM && curPWM < hub.lastSpindlePWM-0.002
+			elapsedSettled := hub.spinupStartedAt.IsZero() || sample.At.IsZero() || sample.At.Sub(hub.spinupStartedAt) >= spindleRingdownSettling
+			if withinTargetBand && (!pwmDecaying || elapsedSettled) {
+				hub.spinupSettled = true
+			}
 		}
 		if sample.SpindleRPM >= effectiveTarget*(1.0-policy.RPMDroopPercent/100.0) {
 			hub.reachedTarget = true
@@ -465,27 +532,28 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	}
 	accelerating := sample.SpindleRPM > hub.lastSpindleRPM+50
 	nearTarget := effectiveTarget >= 1000 && sample.SpindleRPM >= effectiveTarget*0.92
+	overshoot := effectiveTarget >= 1000 && sample.SpindleRPM > effectiveTarget*1.03
 	deadStopEnergizing := sample.SpindleRPM < 500 && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil.Add(-(spindleSpinupGrace - spindleDeadStopGrace)))
 	inSpinupGrace := !hub.reachedTarget && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil) && (deadStopEnergizing || accelerating)
 	spinupSurge := !nearTarget && (inSpinupGrace || accelerating)
-	steadyCuttingSpindle := sample.State == "Run" && spindleDriven && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge && (hub.reachedTarget || nearTarget)
+	steadyCuttingSpindle := sample.State == "Run" && spindleDriven && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge && !overshoot && hub.spinupSettled && (hub.reachedTarget || nearTarget)
 
 	// Track per-RPM-band no-load PWM baseline and derive DeltaPWM + SpindleLoadPct
-	// from remaining ESC PWM headroom: Load% = clamp((PWM - BasePWM) / (1 - BasePWM) * 100, 0, 100).
-	if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0 && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge {
+	// from remaining ESC PWM headroom: Load% = clamp((PWM - BasePWM) / (maxPWM - BasePWM) * 100, 0, 100).
+	if hasPWM && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge {
 		band := int(math.Round(effectiveTarget/500.0)) * 500
 		if hub.pwmBaselineByRPM == nil {
 			hub.pwmBaselineByRPM = map[int]float64{}
 		}
 		base, exists := hub.pwmBaselineByRPM[band]
-		if nearTarget && (!exists || *sample.SpindlePWM < base) {
-			base = *sample.SpindlePWM
+		if (withinTargetBand && (!exists || curPWM < base)) || (!exists && nearTarget && !overshoot) {
+			base = curPWM
 			hub.pwmBaselineByRPM[band] = base
 			exists = true
 		}
 		if exists {
-			delta := math.Max(0, *sample.SpindlePWM-base)
-			headroom := math.Max(0.05, 1.0-base)
+			delta := math.Max(0, curPWM-base)
+			headroom := math.Max(0.05, maxPWM-base)
 			loadPct := math.Max(0, math.Min(100, (delta/headroom)*100.0))
 			sample.BaselinePWM = &base
 			sample.DeltaPWM = &delta
@@ -501,6 +569,11 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	} else {
 		hub.ring[hub.ringStart] = cloneTelemetrySample(sample)
 		hub.ringStart = (hub.ringStart + 1) % telemetryRingCapacity
+	}
+	if hub.active != nil {
+		hub.latestRingSeq = hub.active.seq
+	} else {
+		hub.latestRingSeq = 0
 	}
 
 	// Append to active job flight recording if running.
@@ -607,6 +680,10 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	hub.lastState = sample.State
 	hub.lastTargetRPM = effectiveTarget
 	hub.lastSpindleRPM = sample.SpindleRPM
+	if hasPWM {
+		hub.lastSpindlePWM = curPWM
+		hub.hasLastSpindlePWM = true
+	}
 	hub.mu.Unlock()
 
 	if c.Events != nil {
@@ -741,6 +818,45 @@ func (c *Controller) BeginFlightRecording(jobID, jobName string) {
 	c.BeginFlightRecordingWithContext(jobID, jobName, "", "", nil)
 }
 
+// RecordExternalWatchdogAlert appends a non-telemetry watchdog alert (such as
+// "acoustic_overload") to the alert history, active flight recording, and SSE
+// bus when a job recording is active.
+func (c *Controller) RecordExternalWatchdogAlert(code, severity, message string) {
+	if c == nil {
+		return
+	}
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	if hub.active == nil {
+		hub.mu.Unlock()
+		return
+	}
+	var latest TelemetrySample
+	if hub.ringCount > 0 {
+		latestIdx := (hub.ringStart + hub.ringCount - 1) % telemetryRingCapacity
+		latest = cloneTelemetrySample(hub.ring[latestIdx])
+	}
+	alert := WatchdogAlert{
+		ID:          newID(),
+		At:          time.Now().UTC(),
+		Code:        code,
+		Severity:    severity,
+		Message:     message,
+		ActionTaken: "alert",
+		Sample:      latest,
+	}
+	hub.alerts = append(hub.alerts, cloneWatchdogAlert(alert))
+	if len(hub.alerts) > telemetryMaxAlerts {
+		hub.alerts = hub.alerts[len(hub.alerts)-telemetryMaxAlerts:]
+	}
+	hub.active.alerts = append(hub.active.alerts, cloneWatchdogAlert(alert))
+	hub.mu.Unlock()
+
+	if c.Events != nil {
+		c.Events.Publish("watchdog_alert", alert)
+	}
+}
+
 // BeginFlightRecordingWithContext starts accumulating telemetry, acoustic FFT
 // chatter snapshots, and job provenance context (program hash, material, and
 // tool library snapshot) for jobID.
@@ -756,7 +872,10 @@ func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA2
 	}
 	hub := telemetryHubFor(c)
 	hub.mu.Lock()
+	hub.recordingSeq++
+	seq := hub.recordingSeq
 	hub.active = &activeFlightRecording{
+		seq:           seq,
 		jobID:         jobID,
 		jobName:       jobName,
 		programSHA256: strings.TrimSpace(programSHA256),
@@ -774,7 +893,8 @@ func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA2
 }
 
 // RecordAcousticSample attaches a throttled (~2 Hz) acoustic FFT observation to
-// the active flight recording, tagging it with the latest observed G-code line.
+// the active flight recording, tagging it with the latest observed G-code line
+// only when live telemetry is actively running in this job within 2 seconds.
 func (c *Controller) RecordAcousticSample(sample AcousticSample) {
 	hub := telemetryHubFor(c)
 	hub.mu.Lock()
@@ -788,10 +908,11 @@ func (c *Controller) RecordAcousticSample(sample AcousticSample) {
 	} else {
 		sample.At = sample.At.UTC()
 	}
-	// Record at most once every 450 ms unless chatter just became active or crossed a new peak.
+	overloadOnset := sample.AcousticOverload && !rec.lastAcousticOverload
+	// Record at most once every 450 ms unless chatter just became active, crossed a new peak, or overload started.
 	if !rec.lastAcousticAt.IsZero() {
 		dt := sample.At.Sub(rec.lastAcousticAt)
-		if dt < 450*time.Millisecond && !(sample.ChatterActive && sample.ChatterIndex > rec.peakChatterIndex) {
+		if dt < 450*time.Millisecond && !overloadOnset && !(sample.ChatterActive && sample.ChatterIndex > rec.peakChatterIndex) {
 			return
 		}
 		if sample.ChatterActive && dt > 0 && dt < 5*time.Second {
@@ -799,9 +920,17 @@ func (c *Controller) RecordAcousticSample(sample AcousticSample) {
 		}
 	}
 	rec.lastAcousticAt = sample.At
+	rec.lastAcousticOverload = sample.AcousticOverload
 	if sample.LineNumber <= 0 && hub.ringCount > 0 {
 		latestIdx := (hub.ringStart + hub.ringCount - 1) % telemetryRingCapacity
-		sample.LineNumber = hub.ring[latestIdx].LineNumber
+		latest := hub.ring[latestIdx]
+		dt := sample.At.Sub(latest.At)
+		if dt < 0 {
+			dt = -dt
+		}
+		if hub.latestRingSeq == rec.seq && latest.State == "Run" && dt <= 2*time.Second {
+			sample.LineNumber = latest.LineNumber
+		}
 	}
 	if sample.ChatterIndex > rec.peakChatterIndex {
 		rec.peakChatterIndex = sample.ChatterIndex
@@ -820,7 +949,8 @@ func (c *Controller) RecordAcousticSample(sample AcousticSample) {
 
 // FinishFlightRecording finalizes the active recording for jobID, decimates
 // samples evenly to at most 1,800 entries, and persists it to SQLite as a
-// Record with Kind "telemetry".
+// Record with Kind "telemetry". Any video/audio stitching and muxing finishes
+// on a background worker goroutine so runJob keepalives are never stalled.
 func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error) {
 	jobID = strings.TrimSpace(jobID)
 	if jobID == "" {
@@ -835,11 +965,6 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 	}
 	hub.active = nil
 	hub.mu.Unlock()
-
-	var mediaMeta *FlightMedia
-	if c.media != nil {
-		mediaMeta = c.media.onJobFinish(jobID)
-	}
 
 	alerts := make([]WatchdogAlert, len(active.alerts))
 	for i, a := range active.alerts {
@@ -868,7 +993,6 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 		Alerts:            alerts,
 		Samples:           decimateSamples(active.samples, flightRecordingMaxSamples),
 		AcousticSamples:   decimateAcousticSamples(active.acoustics, flightRecordingMaxSamples),
-		Media:             mediaMeta,
 	}
 
 	payload, err := json.Marshal(rec)
@@ -894,7 +1018,65 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 	if err != nil {
 		return FlightRecording{}, err
 	}
+
+	if c.media != nil {
+		c.media.onJobFinishAsync(jobID, func(media *FlightMedia) {
+			c.attachFinalizedFlightMedia(jobID, media)
+		})
+	}
 	return rec, nil
+}
+
+func (c *Controller) attachFinalizedFlightMedia(jobID string, media *FlightMedia) {
+	if c == nil || media == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.store == nil || c.store.db == nil {
+		c.mu.Unlock()
+		return
+	}
+	r, err := c.store.get(telemetryRecordIDPrefix + jobID)
+	if err != nil {
+		c.mu.Unlock()
+		return
+	}
+	var rec FlightRecording
+	if err := json.Unmarshal(r.Result, &rec); err != nil {
+		c.mu.Unlock()
+		return
+	}
+	rec.Media = media
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		c.mu.Unlock()
+		return
+	}
+	r.Result = payload
+	_ = c.store.save(&r)
+	c.mu.Unlock()
+
+	if c.Events != nil {
+		c.Events.Publish("media_finalized", map[string]any{
+			"job_id": jobID,
+			"media":  media,
+		})
+	}
+}
+
+// ListFlightRecordingSummaries returns all persisted job flight recordings
+// ordered newest first with Samples and AcousticSamples cleared so list
+// endpoints stay small while preserving summary metrics and media metadata.
+func (c *Controller) ListFlightRecordingSummaries() ([]FlightRecording, error) {
+	list, err := c.ListFlightRecordings()
+	if err != nil {
+		return nil, err
+	}
+	for i := range list {
+		list[i].Samples = nil
+		list[i].AcousticSamples = nil
+	}
+	return list, nil
 }
 
 // ListFlightRecordings returns all persisted job flight recordings ordered with

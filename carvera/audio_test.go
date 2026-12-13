@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -441,5 +442,144 @@ func TestAudioAbruptCloseCleanup(t *testing.T) {
 		case <-timeout:
 			t.Fatal("subscriber channel did not close on Controller.Close")
 		}
+	}
+}
+
+func TestAudioAcousticRPMClippingAndOverload(t *testing.T) {
+	// 1. Sub-bin parabolic acoustic RPM accuracy on a 175 Hz bogging tone (10,500 RPM vs 12,000 RPM target).
+	bogSig := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 175.0, amp: 1.35}, // intentionally exceeds +/-1.0 so PCM saturates/clips
+	})
+	for i := range bogSig {
+		if bogSig[i] > 1.0 {
+			bogSig[i] = 1.0
+		} else if bogSig[i] < -1.0 {
+			bogSig[i] = -1.0
+		}
+	}
+	clipPct := computeClipPct(bogSig)
+	if clipPct <= 20.0 {
+		t.Fatalf("expected high PCM clipping >20%% on saturated bogging tone, got %.2f%%", clipPct)
+	}
+	mags := computeFFT2048(bogSig)
+	estRPM, _, ok := estimateAcousticRPM(mags[:], 12000)
+	if !ok {
+		t.Fatal("expected estimateAcousticRPM to lock onto 175 Hz fundamental")
+	}
+	if math.Abs(estRPM-10500) > 120 {
+		t.Fatalf("expected AcousticRPM ~10500 RPM for 175 Hz tone, got %.0f RPM", estRPM)
+	}
+
+	// 2. End-to-end WAV stream with active flight recording triggers AcousticRPM, MicClipping,
+	//    AcousticOverload, and publishes an acoustic_overload watchdog_alert event.
+	dir := t.TempDir()
+	wavPath := filepath.Join(dir, "bogging_clip.wav")
+	writeTestWAV(t, wavPath, 16000, 1, bogSig)
+
+	c := openAudioTestController(t, Config{
+		AudioInput: "file:" + wavPath,
+	})
+	c.BeginFlightRecording("job-acoustic-overload", "bore.nc")
+	defer func() { _, _ = c.FinishFlightRecording("job-acoustic-overload") }()
+
+	evCh, evUnsub, _ := c.Events.Subscribe(0)
+	defer evUnsub()
+
+	frameCh, frameUnsub := c.SubscribeAudio()
+	defer frameUnsub()
+
+	if _, err := c.StartAudio(context.Background(), AudioConfig{
+		Input:  "file:" + wavPath,
+		RPM:    12000,
+		Flutes: 2,
+	}, false); err != nil {
+		t.Fatalf("StartAudio: %v", err)
+	}
+
+	var sawOverloadFrame bool
+	deadline := time.After(3 * time.Second)
+	for !sawOverloadFrame {
+		select {
+		case f := <-frameCh:
+			if f.MicClipping && f.AcousticOverload && f.AcousticRPMDroopPct >= 10.0 && math.Abs(f.AcousticRPM-10500) <= 200 {
+				sawOverloadFrame = true
+			}
+		case <-deadline:
+			st := c.AudioStatus(context.Background())
+			t.Fatalf("timed out waiting for AcousticOverload frame; status=%+v", st)
+		}
+	}
+
+	var sawWatchdogAlert bool
+	alertDeadline := time.After(2 * time.Second)
+	for !sawWatchdogAlert {
+		select {
+		case ev := <-evCh:
+			if ev.Kind == "watchdog_alert" {
+				var alert WatchdogAlert
+				if err := json.Unmarshal(ev.Data, &alert); err == nil && alert.Code == "acoustic_overload" {
+					sawWatchdogAlert = true
+				}
+			}
+		case <-alertDeadline:
+			t.Fatalf("timed out waiting for acoustic_overload watchdog_alert; alerts=%+v", c.RecentWatchdogAlerts())
+		}
+	}
+
+	// 3. Condition (b): rolling fundamental-band baseline + >= +4 dB surge + >= 10% clipping triggers overload
+	//    even when fundamental remains right at 200 Hz (12,000 RPM, 0% droop).
+	c2 := openAudioTestController(t, Config{})
+	c2.audio.mu.Lock()
+	c2.audio.backend = "file"
+	c2.audio.rpm = 12000
+	c2.audio.mu.Unlock()
+
+	var wg sync.WaitGroup
+	dsp := &dspState{am: c2.audio, nudgeWG: &wg}
+	t0 := time.Now().UTC()
+
+	normal200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 200.0, amp: 0.25},
+	})
+	for i := 0; i < 4; i++ {
+		dsp.processWindow(context.Background(), normal200, t0.Add(time.Duration(i)*64*time.Millisecond))
+	}
+	if c2.AudioStatus(context.Background()).AcousticOverload {
+		t.Fatal("expected no overload during normal 200 Hz cutting baseline")
+	}
+
+	// +12 dB clipped surge at 200 Hz (> +4 dB above baseline and > 10% clipping).
+	surge200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 200.0, amp: 1.40},
+	})
+	for i := range surge200 {
+		if surge200[i] > 1.0 {
+			surge200[i] = 1.0
+		} else if surge200[i] < -1.0 {
+			surge200[i] = -1.0
+		}
+	}
+	dsp.processWindow(context.Background(), surge200, t0.Add(5*64*time.Millisecond))
+	st2 := c2.AudioStatus(context.Background())
+	if !st2.MicClipping || !st2.AcousticOverload || st2.ClipPct < 10.0 {
+		t.Fatalf("expected MicClipping + AcousticOverload on +4 dB clipped surge, got %+v", st2)
+	}
+	wg.Wait()
+}
+
+func TestAudioAutoNudgeSkippedWhenMachineNotCutting(t *testing.T) {
+	c := openAudioTestController(t, Config{})
+	c.audio.mu.Lock()
+	c.audio.backend = "avfoundation"
+	c.audio.mu.Unlock()
+
+	// Simulator is in Idle state (not Run, RPM=0) -> executeAutoNudge must skip without sending M220.
+	c.audio.executeAutoNudge(context.Background(), 80, 1840, 62, 400, 12000, 2)
+	st := c.AudioStatus(context.Background())
+	if st.NudgeCount != 0 {
+		t.Fatalf("expected auto-nudge skipped while machine is Idle, got NudgeCount=%d", st.NudgeCount)
+	}
+	if !strings.Contains(st.StatusText, "skipped") {
+		t.Fatalf("expected skipped status text, got %q", st.StatusText)
 	}
 }

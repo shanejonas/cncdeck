@@ -195,6 +195,14 @@ func (c *Controller) MediaPause(jobID, reason string) {
 	}
 }
 
+// WaitMediaFinalize waits for all background video/audio segment stop, stitch,
+// and mux workers to complete. Intended for deterministic tests and clean shutdown.
+func (c *Controller) WaitMediaFinalize() {
+	if c != nil && c.media != nil {
+		c.media.waitBackground()
+	}
+}
+
 // LiveCameraSnapshot returns a live camera JPEG, reading directly from the active
 // video recorder's snapshot tee when recording is active on a USB camera so
 // /camera/snapshot and visual checkpoints never contend with ffmpeg.
@@ -800,10 +808,11 @@ func (p *videoSegmentProc) Stop() {
 }
 
 type recordedSegmentRun struct {
-	seg       MediaSegment
-	opKey     string
-	videoPath string
-	audioPath string
+	seg        MediaSegment
+	opKey      string
+	pauseEpoch int
+	videoPath  string
+	audioPath  string
 }
 
 type activeMediaSession struct {
@@ -817,6 +826,13 @@ type activeMediaSession struct {
 	autoStartedAudio bool
 	ops              []workspace.OperationRange
 
+	teleCh     chan TelemetrySample
+	finishCh   chan struct{}
+	finishOnce sync.Once
+	onDone     func(*FlightMedia)
+	aborted    bool
+	stopWG     sync.WaitGroup
+
 	recording        bool
 	paused           bool
 	spindleIdleSince time.Time
@@ -825,6 +841,10 @@ type activeMediaSession struct {
 	curVideoPath     string
 	curAudioPath     string
 	curOpKey         string
+	seenLineNum      bool
+	lastOpKey        string
+	lastOpName       string
+	pauseEpoch       int
 
 	runs          []recordedSegmentRun
 	curSeg        *MediaSegment
@@ -841,6 +861,15 @@ func (s *activeMediaSession) resolveOperation(lineNum, activeTool int) (opKey, o
 			}
 		}
 	}
+	if lineNum <= 0 && len(s.ops) > 0 {
+		if !s.seenLineNum {
+			return fmt.Sprintf("op%02d:%s", 1, s.ops[0].Name), s.ops[0].Name
+		}
+		if s.lastOpKey != "" && s.lastOpName != "" {
+			return s.lastOpKey, s.lastOpName
+		}
+		return fmt.Sprintf("op%02d:%s", 1, s.ops[0].Name), s.ops[0].Name
+	}
 	if activeTool > 0 {
 		name := fmt.Sprintf("Tool_T%d", activeTool)
 		return fmt.Sprintf("tool:%d", activeTool), name
@@ -855,6 +884,7 @@ type mediaRecorder struct {
 	policy       MediaRecordingPolicy
 	active       *activeMediaSession
 	closed       bool
+	bgWG         sync.WaitGroup
 }
 
 func newMediaRecorder(c *Controller) *mediaRecorder {
@@ -862,6 +892,17 @@ func newMediaRecorder(c *Controller) *mediaRecorder {
 		ctrl:   c,
 		policy: DefaultMediaRecordingPolicy(),
 	}
+}
+
+func (mr *mediaRecorder) bgCtx() context.Context {
+	if mr.ctrl != nil && mr.ctrl.ctx != nil {
+		return mr.ctrl.ctx
+	}
+	return context.Background()
+}
+
+func (mr *mediaRecorder) waitBackground() {
+	mr.bgWG.Wait()
 }
 
 func (mr *mediaRecorder) setCachedPolicy(p MediaRecordingPolicy) {
@@ -980,6 +1021,8 @@ func (mr *mediaRecorder) onJobBegin(jobID, jobName, programSHA256 string) {
 		cameraSource:   camSrc,
 		audioSource:    audSrc,
 		ops:            ops,
+		teleCh:         make(chan TelemetrySample, 64),
+		finishCh:       make(chan struct{}),
 		paused:         pol.SpindleActiveOnly,
 	}
 
@@ -1002,12 +1045,16 @@ func (mr *mediaRecorder) onJobBegin(jobID, jobName, programSHA256 string) {
 		mr.mu.Unlock()
 		return
 	}
-	mr.active = sess
-	if !pol.SpindleActiveOnly {
-		opKey, opName := sess.resolveOperation(1, 0)
-		mr.startSegmentLocked(sess, time.Now().UTC(), 0, 0, opKey, opName)
+	prev := mr.active
+	if prev != nil {
+		prev.aborted = true
+		prev.finishOnce.Do(func() { close(prev.finishCh) })
 	}
+	mr.active = sess
+	mr.bgWG.Add(1)
 	mr.mu.Unlock()
+
+	go mr.runSessionWorker(sess)
 }
 
 func spindleActiveForMedia(s TelemetrySample) bool {
@@ -1020,26 +1067,140 @@ func spindleActiveForMedia(s TelemetrySample) bool {
 	return s.SpindleRPM >= mediaSpindleActiveMinRPM
 }
 
+// onTelemetry enqueues a telemetry snapshot onto the active session's buffered
+// channel without ever blocking RecordTelemetrySample or runJob. When the
+// buffer is full, the oldest queued snapshot is dropped so live control loops
+// never stall behind ffmpeg I/O.
 func (mr *mediaRecorder) onTelemetry(sample TelemetrySample) {
 	mr.mu.Lock()
-	sess := mr.active
-	if sess == nil {
+	if mr.closed || mr.active == nil {
 		mr.mu.Unlock()
 		return
 	}
+	sess := mr.active
+	mr.mu.Unlock()
+
+	cp := cloneTelemetrySample(sample)
+	for {
+		select {
+		case sess.teleCh <- cp:
+			return
+		default:
+			select {
+			case <-sess.teleCh:
+			default:
+			}
+		}
+	}
+}
+
+func (mr *mediaRecorder) stopDetachedAsync(sess *activeMediaSession, proc *videoSegmentProc, wav *wavFileWriter) {
+	if proc == nil && wav == nil {
+		return
+	}
+	sess.stopWG.Add(1)
+	mr.bgWG.Add(1)
+	go func() {
+		defer mr.bgWG.Done()
+		defer sess.stopWG.Done()
+		stopDetachedMedia(proc, wav)
+	}()
+}
+
+func (mr *mediaRecorder) runSessionWorker(sess *activeMediaSession) {
+	defer mr.bgWG.Done()
+
+	if !sess.policy.SpindleActiveOnly {
+		mr.mu.Lock()
+		if !mr.closed && !sess.aborted && !sess.recording {
+			opKey, opName := sess.resolveOperation(0, 0)
+			mr.startSegmentLocked(sess, time.Now().UTC(), 0, 0, opKey, opName)
+		}
+		mr.mu.Unlock()
+	}
+
+	for {
+		select {
+		case sample := <-sess.teleCh:
+			mr.processTelemetrySample(sess, sample)
+		case <-sess.finishCh:
+			mr.mu.Lock()
+			aborted := sess.aborted
+			mr.mu.Unlock()
+			if !aborted {
+			drain:
+				for {
+					select {
+					case sample := <-sess.teleCh:
+						mr.processTelemetrySample(sess, sample)
+					default:
+						break drain
+					}
+				}
+			}
+			mr.finalizeSession(sess)
+			return
+		}
+	}
+}
+
+func (mr *mediaRecorder) processTelemetrySample(sess *activeMediaSession, sample TelemetrySample) {
 	at := sample.At
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
 
-	// Handle operation transition split if enabled and currently recording.
+	mr.mu.Lock()
+	if sess.aborted {
+		mr.mu.Unlock()
+		return
+	}
 	opKey, opName := sess.resolveOperation(sample.LineNumber, sample.ActiveTool)
+	if sample.LineNumber > 0 {
+		sess.seenLineNum = true
+		sess.lastOpKey = opKey
+		sess.lastOpName = opName
+	}
+
+	// Always finalize/close the active segment cleanly on State == "Tool" waits
+	// (even when SpindleActiveOnly is false) so segment wall-clock timestamps
+	// never accumulate multi-minute manual tool-change drift.
+	if sample.State == "Tool" {
+		if !sess.recording {
+			mr.mu.Unlock()
+			return
+		}
+		oldProc, oldWAV := mr.detachSegmentLocked(sess, at, true)
+		mr.mu.Unlock()
+		mr.stopDetachedAsync(sess, oldProc, oldWAV)
+		return
+	}
+
 	if !sess.policy.SpindleActiveOnly {
-		if sess.recording && sess.policy.SplitByOperation && sample.LineNumber > 0 && opKey != sess.curOpKey {
-			oldProc, oldWAV := mr.detachSegmentLocked(sess, at)
-			mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+		if !sess.recording {
+			if sample.State == "Run" {
+				mr.mu.Unlock()
+				sess.stopWG.Wait()
+				mr.mu.Lock()
+				if !sess.aborted && !sess.recording {
+					mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+				}
+				mr.mu.Unlock()
+				return
+			}
+			mr.mu.Unlock()
+			return
+		}
+		if sess.policy.SplitByOperation && sample.LineNumber > 0 && opKey != sess.curOpKey {
+			oldProc, oldWAV := mr.detachSegmentLocked(sess, at, false)
 			mr.mu.Unlock()
 			stopDetachedMedia(oldProc, oldWAV)
+			sess.stopWG.Wait()
+			mr.mu.Lock()
+			if !sess.aborted && !sess.recording {
+				mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+			}
+			mr.mu.Unlock()
 			return
 		}
 		if sess.curSeg != nil {
@@ -1058,15 +1219,25 @@ func (mr *mediaRecorder) onTelemetry(sample TelemetrySample) {
 	if activeNow {
 		sess.spindleIdleSince = time.Time{}
 		if !sess.recording {
-			mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+			mr.mu.Unlock()
+			sess.stopWG.Wait()
+			mr.mu.Lock()
+			if !sess.aborted && !sess.recording {
+				mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+			}
 			mr.mu.Unlock()
 			return
 		}
 		if sess.policy.SplitByOperation && sample.LineNumber > 0 && opKey != sess.curOpKey {
-			oldProc, oldWAV := mr.detachSegmentLocked(sess, at)
-			mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+			oldProc, oldWAV := mr.detachSegmentLocked(sess, at, false)
 			mr.mu.Unlock()
 			stopDetachedMedia(oldProc, oldWAV)
+			sess.stopWG.Wait()
+			mr.mu.Lock()
+			if !sess.aborted && !sess.recording {
+				mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
+			}
+			mr.mu.Unlock()
 			return
 		}
 		if sess.curSeg != nil {
@@ -1098,9 +1269,9 @@ func (mr *mediaRecorder) onTelemetry(sample TelemetrySample) {
 			return
 		}
 	}
-	oldProc, oldWAV := mr.detachSegmentLocked(sess, at)
+	oldProc, oldWAV := mr.detachSegmentLocked(sess, at, true)
 	mr.mu.Unlock()
-	stopDetachedMedia(oldProc, oldWAV)
+	mr.stopDetachedAsync(sess, oldProc, oldWAV)
 }
 
 func stopDetachedMedia(proc *videoSegmentProc, wav *wavFileWriter) {
@@ -1119,9 +1290,9 @@ func (mr *mediaRecorder) pauseJob(jobID, _ string) {
 		mr.mu.Unlock()
 		return
 	}
-	oldProc, oldWAV := mr.detachSegmentLocked(sess, time.Now().UTC())
+	oldProc, oldWAV := mr.detachSegmentLocked(sess, time.Now().UTC(), true)
 	mr.mu.Unlock()
-	stopDetachedMedia(oldProc, oldWAV)
+	mr.stopDetachedAsync(sess, oldProc, oldWAV)
 }
 
 func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Time, toolNum, lineNum int, opKey, opName string) {
@@ -1158,10 +1329,7 @@ func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Ti
 
 	if sess.cameraSource != "" {
 		segPath := filepath.Join(sess.jobDir, fmt.Sprintf("seg_%03d.mp4", segIdx))
-		parentCtx := mr.ctrl.ctx
-		if parentCtx == nil {
-			parentCtx = context.Background()
-		}
+		parentCtx := mr.bgCtx()
 		proc, err := startVideoSegmentProc(parentCtx, sess.cameraSource, sess.policy.VideoFPS, segPath, sess.latestSnapPath)
 		if err != nil {
 			sess.warnings = append(sess.warnings, "video segment start failed: "+err.Error())
@@ -1176,7 +1344,7 @@ func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Ti
 	sess.paused = false
 }
 
-func (mr *mediaRecorder) detachSegmentLocked(sess *activeMediaSession, at time.Time) (*videoSegmentProc, *wavFileWriter) {
+func (mr *mediaRecorder) detachSegmentLocked(sess *activeMediaSession, at time.Time, bumpPauseEpoch bool) (*videoSegmentProc, *wavFileWriter) {
 	if !sess.recording {
 		return nil, nil
 	}
@@ -1209,32 +1377,53 @@ func (mr *mediaRecorder) detachSegmentLocked(sess *activeMediaSession, at time.T
 			sess.accumVideoSec += dur
 		}
 		sess.runs = append(sess.runs, recordedSegmentRun{
-			seg:       seg,
-			opKey:     sess.curOpKey,
-			videoPath: sess.curVideoPath,
-			audioPath: sess.curAudioPath,
+			seg:        seg,
+			opKey:      sess.curOpKey,
+			pauseEpoch: sess.pauseEpoch,
+			videoPath:  sess.curVideoPath,
+			audioPath:  sess.curAudioPath,
 		})
 		sess.curSeg = nil
+	}
+	if bumpPauseEpoch {
+		sess.pauseEpoch++
 	}
 	sess.curVideoPath = ""
 	sess.curAudioPath = ""
 	return proc, wav
 }
 
-func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
+// onJobFinishAsync detaches the active recording session immediately and
+// signals its background worker to finish stopping, stitching, and muxing
+// without blocking FinishFlightRecording or runJob.
+func (mr *mediaRecorder) onJobFinishAsync(jobID string, onDone func(*FlightMedia)) {
 	mr.mu.Lock()
 	sess := mr.active
 	if sess == nil || (jobID != "" && sess.jobID != jobID) {
 		mr.mu.Unlock()
-		return nil
+		return
 	}
-	proc, wav := mr.detachSegmentLocked(sess, time.Now().UTC())
 	mr.active = nil
+	sess.onDone = onDone
+	mr.mu.Unlock()
+	sess.finishOnce.Do(func() { close(sess.finishCh) })
+}
+
+func (mr *mediaRecorder) finalizeSession(sess *activeMediaSession) {
+	mr.mu.Lock()
+	aborted := sess.aborted
+	onDone := sess.onDone
+	proc, wav := mr.detachSegmentLocked(sess, time.Now().UTC(), false)
+	otherActive := mr.active != nil
+	runs := append([]recordedSegmentRun(nil), sess.runs...)
+	warnings := append([]string(nil), sess.warnings...)
+	accumVideoSec := sess.accumVideoSec
 	mr.mu.Unlock()
 
 	stopDetachedMedia(proc, wav)
+	sess.stopWG.Wait()
 
-	if mr.ctrl.audio != nil {
+	if mr.ctrl.audio != nil && !otherActive {
 		mr.ctrl.audio.setPCMSink(nil)
 		if sess.autoStartedAudio {
 			_ = mr.ctrl.StopAudio()
@@ -1242,13 +1431,21 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 	}
 	_ = os.Remove(sess.latestSnapPath)
 
-	media := &FlightMedia{
-		SpindleActiveOnly: sess.policy.SpindleActiveOnly,
-		Warnings:          sess.warnings,
+	if aborted {
+		return
 	}
 
-	// Group consecutive/matching recorded runs by operation when SplitByOperation is enabled.
+	media := &FlightMedia{
+		SpindleActiveOnly: sess.policy.SpindleActiveOnly,
+		Warnings:          warnings,
+	}
+
+	// Group contiguous runs sharing the same operation and pause epoch.
+	// Runs separated by a Tool wait / pause (or >2 s wall-clock gap) stay
+	// separate segments so every segment's StartedAt..EndedAt matches its
+	// actual recorded audio/video duration with zero drift.
 	type opGroup struct {
+		groupKey   string
 		opKey      string
 		opName     string
 		startedAt  time.Time
@@ -1262,7 +1459,7 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 	}
 	var groups []*opGroup
 	groupIdxByKey := map[string]int{}
-	for _, r := range sess.runs {
+	for _, r := range runs {
 		var validVid, validAud string
 		if r.videoPath != "" {
 			if info, err := os.Stat(r.videoPath); err == nil && info.Size() > 256 {
@@ -1279,11 +1476,16 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 			}
 		}
 
-		idx, ok := groupIdxByKey[r.opKey]
+		gKey := fmt.Sprintf("%s#%d", r.opKey, r.pauseEpoch)
+		idx, ok := groupIdxByKey[gKey]
+		if ok && r.seg.StartedAt.Sub(groups[idx].endedAt) > 2*time.Second {
+			ok = false
+		}
 		if !ok {
 			idx = len(groups)
-			groupIdxByKey[r.opKey] = idx
+			groupIdxByKey[gKey] = idx
 			groups = append(groups, &opGroup{
+				groupKey:   gKey,
 				opKey:      r.opKey,
 				opName:     r.seg.OperationName,
 				startedAt:  r.seg.StartedAt,
@@ -1317,6 +1519,7 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 
 	splitMultiOp := sess.policy.SplitByOperation && len(groups) > 1
 	media.SplitByOperation = splitMultiOp
+	workCtx := mr.bgCtx()
 
 	if splitMultiOp {
 		opsDir := filepath.Join(sess.jobDir, "ops")
@@ -1339,7 +1542,7 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 			if len(g.videoPaths) > 0 {
 				relVid := fmt.Sprintf("ops/%02d_%s.mp4", i+1, slug)
 				absVid = filepath.Join(sess.jobDir, filepath.FromSlash(relVid))
-				if err := stitchVideoSegments(g.videoPaths, absVid); err != nil {
+				if err := stitchVideoSegmentsCtx(workCtx, g.videoPaths, absVid); err != nil {
 					media.Warnings = append(media.Warnings, fmt.Sprintf("op %s video stitch: %v", g.opName, err))
 					absVid = ""
 				} else if info, err := os.Stat(absVid); err == nil && info.Size() > 0 {
@@ -1370,7 +1573,7 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 			}
 			// Mux microphone audio directly into the MP4 while preserving lossless WAV for raw FFT analysis.
 			if absVid != "" && absAud != "" {
-				if err := muxAudioIntoMP4(absVid, absAud); err != nil {
+				if err := muxAudioIntoMP4Ctx(workCtx, absVid, absAud); err != nil {
 					media.Warnings = append(media.Warnings, fmt.Sprintf("op %s audio mux: %v", g.opName, err))
 				} else if info, err := os.Stat(absVid); err == nil && info.Size() > 0 {
 					seg.VideoBytes = info.Size()
@@ -1400,19 +1603,19 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 			allVidPaths = append(allVidPaths, g.videoPaths...)
 			allAudPaths = append(allAudPaths, g.audioPaths...)
 		}
-		for _, r := range sess.runs {
+		for _, r := range runs {
 			media.Segments = append(media.Segments, r.seg)
 		}
 		var outVid, outAud string
 		if len(allVidPaths) > 0 {
 			outVid = filepath.Join(sess.jobDir, "video.mp4")
-			if err := stitchVideoSegments(allVidPaths, outVid); err != nil {
+			if err := stitchVideoSegmentsCtx(workCtx, allVidPaths, outVid); err != nil {
 				media.Warnings = append(media.Warnings, "video stitch: "+err.Error())
 				outVid = ""
 			} else if info, err := os.Stat(outVid); err == nil && info.Size() > 0 {
 				media.VideoFile = "video.mp4"
 				media.VideoBytes = info.Size()
-				media.VideoDurationSec = math.Round(sess.accumVideoSec*100) / 100
+				media.VideoDurationSec = math.Round(accumVideoSec*100) / 100
 				media.VideoFPS = sess.policy.VideoFPS
 			}
 		}
@@ -1431,7 +1634,7 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 			}
 		}
 		if outVid != "" && outAud != "" {
-			if err := muxAudioIntoMP4(outVid, outAud); err != nil {
+			if err := muxAudioIntoMP4Ctx(workCtx, outVid, outAud); err != nil {
 				media.Warnings = append(media.Warnings, "audio mux: "+err.Error())
 			} else if info, err := os.Stat(outVid); err == nil && info.Size() > 0 {
 				media.VideoBytes = info.Size()
@@ -1443,16 +1646,28 @@ func (mr *mediaRecorder) onJobFinish(jobID string) *FlightMedia {
 	if media.VideoBytes == 0 && media.AudioBytes == 0 {
 		_ = os.RemoveAll(sess.jobDir)
 		if len(media.Warnings) == 0 && len(media.Segments) == 0 {
-			return nil
+			if onDone != nil {
+				onDone(nil)
+			}
+			return
 		}
-		return media
+		if onDone != nil {
+			onDone(media)
+		}
+		return
 	}
 
 	pruneOldMediaDirs(mr.ctrl.mediaBaseDir(), sess.policy.MaxStorageMB, sess.jobID)
-	return media
+	if onDone != nil {
+		onDone(media)
+	}
 }
 
 func stitchVideoSegments(segPaths []string, outPath string) error {
+	return stitchVideoSegmentsCtx(context.Background(), segPaths, outPath)
+}
+
+func stitchVideoSegmentsCtx(parentCtx context.Context, segPaths []string, outPath string) error {
 	defer func() {
 		for _, sp := range segPaths {
 			if sp != outPath {
@@ -1469,7 +1684,10 @@ func stitchVideoSegments(segPaths []string, outPath string) error {
 		return err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 
 	if len(segPaths) == 1 {
@@ -1519,6 +1737,10 @@ func stitchVideoSegments(segPaths []string, outPath string) error {
 // muxAudioIntoMP4 copies the H.264 video stream without re-encoding and muxes
 // the recorded microphone WAV as an AAC audio track with +faststart.
 func muxAudioIntoMP4(videoPath, wavPath string) error {
+	return muxAudioIntoMP4Ctx(context.Background(), videoPath, wavPath)
+}
+
+func muxAudioIntoMP4Ctx(parentCtx context.Context, videoPath, wavPath string) error {
 	ffmpegPath, err := findFFmpegBinary()
 	if err != nil {
 		return err
@@ -1526,7 +1748,10 @@ func muxAudioIntoMP4(videoPath, wavPath string) error {
 	tmpPath := videoPath + ".mux.mp4"
 	defer os.Remove(tmpPath)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegPath,
 		"-nostdin", "-loglevel", "error",
@@ -1630,18 +1855,13 @@ func (mr *mediaRecorder) close() {
 	mr.mu.Lock()
 	mr.closed = true
 	sess := mr.active
-	var proc *videoSegmentProc
-	var wav *wavFileWriter
 	if sess != nil {
-		proc, wav = mr.detachSegmentLocked(sess, time.Now().UTC())
+		sess.aborted = true
 		mr.active = nil
 	}
 	mr.mu.Unlock()
-	stopDetachedMedia(proc, wav)
 	if sess != nil {
-		if mr.ctrl.audio != nil {
-			mr.ctrl.audio.setPCMSink(nil)
-		}
-		_ = os.Remove(sess.latestSnapPath)
+		sess.finishOnce.Do(func() { close(sess.finishCh) })
 	}
+	mr.bgWG.Wait()
 }

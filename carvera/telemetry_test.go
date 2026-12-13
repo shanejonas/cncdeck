@@ -549,9 +549,193 @@ func TestWatchdogSpinupGraceAndDeltaPWM(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FinishFlightRecording: %v", err)
 	}
-	wantLoadPct := (0.18 / (1.0 - 0.32)) * 100.0
+	wantLoadPct := (0.18 / (0.90 - 0.32)) * 100.0
 	if math.Abs(rec.BaselinePWM-0.32) > 1e-6 || math.Abs(rec.PeakPWM-0.50) > 1e-6 || math.Abs(rec.PeakDeltaPWM-0.18) > 1e-6 || math.Abs(rec.PeakLoadPct-wantLoadPct) > 1e-4 {
 		t.Fatalf("unexpected PWM/load summary: baseline=%.3f peak=%.3f delta=%.3f load=%.2f%% (want %.2f%%)", rec.BaselinePWM, rec.PeakPWM, rec.PeakDeltaPWM, rec.PeakLoadPct, wantLoadPct)
+	}
+}
+
+func TestMaxSpindlePWMModelHelperAndLoadCeiling(t *testing.T) {
+	if got := maxSpindlePWM(""); got != 0.90 {
+		t.Fatalf("empty model maxSpindlePWM = %.2f, want 0.90", got)
+	}
+	if got := maxSpindlePWM("CA1,Carvera Air"); got != 0.90 {
+		t.Fatalf("Carvera Air maxSpindlePWM = %.2f, want 0.90", got)
+	}
+	if got := maxSpindlePWM("C1,Carvera"); got != 1.0 {
+		t.Fatalf("standard Carvera C1 maxSpindlePWM = %.2f, want 1.0", got)
+	}
+
+	// Carvera Air default ceiling (0.90): PWM=0.90 above baseline 0.65 hits 100% load (above 80% alert threshold).
+	cAir := machine(t, simulator.Faults{})
+	cAir.BeginFlightRecording("job-air-ceiling", "air.nc")
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	basePWM := 0.65
+	maxAirPWM := 0.90
+	cAir.RecordTelemetrySample(TelemetrySample{
+		At: t0, State: "Run", TargetRPM: 12000, SpindleRPM: 12000, SpindlePWM: &basePWM, LineNumber: 10,
+	})
+	cAir.RecordTelemetrySample(TelemetrySample{
+		At: t0.Add(time.Second), State: "Run", TargetRPM: 12000, SpindleRPM: 11900, SpindlePWM: &maxAirPWM, LineNumber: 11,
+	})
+	recAir, err := cAir.FinishFlightRecording("job-air-ceiling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(recAir.PeakLoadPct-100.0) > 1e-4 {
+		t.Fatalf("expected Carvera Air PeakLoadPct=100%% at PWM=0.90, got %.2f%%", recAir.PeakLoadPct)
+	}
+
+	// Standard Carvera C1 ceiling (1.0): PWM=0.90 above baseline 0.65 yields (0.25/0.35)*100 = 71.43%.
+	cC1 := machine(t, simulator.Faults{})
+	cC1.cfg.ExpectedModel = "C1,Carvera"
+	cC1.BeginFlightRecording("job-c1-ceiling", "c1.nc")
+	cC1.RecordTelemetrySample(TelemetrySample{
+		At: t0, State: "Run", TargetRPM: 12000, SpindleRPM: 12000, SpindlePWM: &basePWM, LineNumber: 10,
+	})
+	cC1.RecordTelemetrySample(TelemetrySample{
+		At: t0.Add(time.Second), State: "Run", TargetRPM: 12000, SpindleRPM: 11900, SpindlePWM: &maxAirPWM, LineNumber: 11,
+	})
+	recC1, err := cC1.FinishFlightRecording("job-c1-ceiling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantC1 := (0.25 / (1.0 - 0.65)) * 100.0
+	if math.Abs(recC1.PeakLoadPct-wantC1) > 1e-4 {
+		t.Fatalf("expected C1 PeakLoadPct=%.2f%% at PWM=0.90, got %.2f%%", wantC1, recC1.PeakLoadPct)
+	}
+}
+
+func TestBLDCPIDRingdownSettlingExcludesOvershootAndDecay(t *testing.T) {
+	c := machine(t, simulator.Faults{})
+	c.BeginFlightRecording("job-ringdown", "ringdown.nc")
+
+	t0 := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
+	zero := 0.0
+	c.RecordTelemetrySample(TelemetrySample{At: t0, State: "Idle", TargetRPM: 0, SpindleRPM: 0, SpindlePWM: &zero})
+
+	// Simulate Carvera Air BLDC spin-up overshoot to 12,869 RPM and monotonic PWM decay over 8 s.
+	ringdown := []struct {
+		sec int
+		rpm float64
+		pwm float64
+	}{
+		{1, 2000, 0.90},
+		{2, 12869, 0.88}, // +7.2% overshoot
+		{3, 12550, 0.83}, // +4.6% overshoot
+		{4, 12300, 0.79}, // within 3%, still monotonically decaying
+		{5, 12180, 0.75}, // decaying
+		{6, 12100, 0.72}, // decaying
+		{7, 12040, 0.70}, // decaying
+		{8, 12010, 0.68}, // decaying
+		{10, 12000, 0.68}, // settled (>= 9s and stopped decaying)
+		{11, 11950, 0.76}, // real cutting load (delta = 0.08)
+	}
+	for _, pt := range ringdown {
+		pwm := pt.pwm
+		c.RecordTelemetrySample(TelemetrySample{
+			At:         t0.Add(time.Duration(pt.sec) * time.Second),
+			State:      "Run",
+			TargetRPM:  12000,
+			SpindleRPM: pt.rpm,
+			SpindlePWM: &pwm,
+			LineNumber: pt.sec * 10,
+		})
+	}
+
+	rec, err := c.FinishFlightRecording("job-ringdown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(rec.PeakPWM-0.76) > 1e-6 {
+		t.Fatalf("expected spin-up overshoot/ring-down PWM (0.90..0.79) excluded from PeakPWM; got %.3f, want 0.760", rec.PeakPWM)
+	}
+	wantLoad := (0.08 / (0.90 - 0.68)) * 100.0
+	if math.Abs(rec.PeakLoadPct-wantLoad) > 1e-3 {
+		t.Fatalf("expected PeakLoadPct=%.2f%%, got %.2f%%", wantLoad, rec.PeakLoadPct)
+	}
+}
+
+func TestRecordAcousticSampleDoesNotLeakStaleLineAcrossJobsAndSummariesClearSamples(t *testing.T) {
+	c := machine(t, simulator.Faults{})
+
+	// Job 1 ends while Running at line 1500.
+	c.BeginFlightRecording("job-prev", "prev.nc")
+	now := time.Now().UTC()
+	c.RecordTelemetrySample(TelemetrySample{
+		At: now, State: "Run", TargetRPM: 12000, SpindleRPM: 12000, LineNumber: 1500,
+	})
+	c.RecordAcousticSample(AcousticSample{
+		At: now.Add(100 * time.Millisecond), RMSdB: -25, ChatterIndex: 20,
+	})
+	rec1, err := c.FinishFlightRecording("job-prev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec1.AcousticSamples) != 1 || rec1.AcousticSamples[0].LineNumber != 1500 {
+		t.Fatalf("expected job-prev acoustic sample tagged line 1500, got %+v", rec1.AcousticSamples)
+	}
+
+	// Job 2 starts immediately: acoustic sample arriving BEFORE Job 2 telemetry must NOT inherit line 1500.
+	c.BeginFlightRecording("job-next", "next.nc")
+	c.RecordAcousticSample(AcousticSample{
+		At: now.Add(200 * time.Millisecond), RMSdB: -30, ChatterIndex: 12,
+	})
+	// Idle telemetry during Job 2 with retained line 1500 must also NOT tag acoustic samples.
+	c.RecordTelemetrySample(TelemetrySample{
+		At: now.Add(700 * time.Millisecond), State: "Idle", TargetRPM: 0, SpindleRPM: 0, LineNumber: 1500,
+	})
+	c.RecordAcousticSample(AcousticSample{
+		At: now.Add(800 * time.Millisecond), RMSdB: -30, ChatterIndex: 12,
+	})
+	// Active Run telemetry at line 42 followed by >2s stale acoustic sample must NOT inherit line 42.
+	c.RecordTelemetrySample(TelemetrySample{
+		At: now.Add(1400 * time.Millisecond), State: "Run", TargetRPM: 12000, SpindleRPM: 12000, LineNumber: 42,
+	})
+	c.RecordAcousticSample(AcousticSample{
+		At: now.Add(4500 * time.Millisecond), RMSdB: -26, ChatterIndex: 18,
+	})
+	// Active Run telemetry within 2s DOES inherit line 42.
+	c.RecordAcousticSample(AcousticSample{
+		At: now.Add(2000 * time.Millisecond), RMSdB: -26, ChatterIndex: 18,
+	})
+
+	rec2, err := c.FinishFlightRecording("job-next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec2.AcousticSamples) < 3 {
+		t.Fatalf("expected acoustic samples in job-next, got %+v", rec2.AcousticSamples)
+	}
+	if rec2.AcousticSamples[0].LineNumber != 0 {
+		t.Fatalf("stale previous-job line leaked into job-next: got %d, want 0", rec2.AcousticSamples[0].LineNumber)
+	}
+	if rec2.AcousticSamples[1].LineNumber != 0 {
+		t.Fatalf("Idle retained line leaked into acoustic sample: got %d, want 0", rec2.AcousticSamples[1].LineNumber)
+	}
+	if rec2.AcousticSamples[2].LineNumber != 0 {
+		t.Fatalf(">2s stale Run line leaked into acoustic sample: got %d, want 0", rec2.AcousticSamples[2].LineNumber)
+	}
+
+	// Verify ListFlightRecordingSummaries strips Samples and AcousticSamples while preserving metadata.
+	summaries, err := c.ListFlightRecordingSummaries()
+	if err != nil {
+		t.Fatalf("ListFlightRecordingSummaries: %v", err)
+	}
+	if len(summaries) != 2 {
+		t.Fatalf("expected 2 summaries, got %d", len(summaries))
+	}
+	for _, s := range summaries {
+		if s.Samples != nil || s.AcousticSamples != nil {
+			t.Fatalf("expected nil Samples/AcousticSamples in summary for %s, got samples=%d acoustics=%d", s.JobID, len(s.Samples), len(s.AcousticSamples))
+		}
+		if s.SampleCount == 0 {
+			t.Fatalf("expected SampleCount preserved in summary for %s", s.JobID)
+		}
+	}
+	full, err := c.GetFlightRecording("job-prev")
+	if err != nil || len(full.Samples) == 0 || len(full.AcousticSamples) == 0 {
+		t.Fatalf("expected full recording samples preserved in GetFlightRecording, got %+v err=%v", full, err)
 	}
 }
 

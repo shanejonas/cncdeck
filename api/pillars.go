@@ -104,7 +104,7 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /telemetry/recordings", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.Machine.ListFlightRecordings()
+		v, err := s.Machine.ListFlightRecordingSummaries()
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /telemetry/recordings/{jobId}", func(w http.ResponseWriter, r *http.Request) {
@@ -313,6 +313,10 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 	// -------------------------------------------------------------------------
 	mux.HandleFunc("GET /metrology/probe-calibration", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Machine.GetProbeCalibration()
+		if errors.Is(err, carvera.ErrProbeCalibrationNotFound) {
+			respond(w, map[string]any{"calibrated": false}, nil)
+			return
+		}
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST /metrology/probe-calibration/run", func(w http.ResponseWriter, r *http.Request) {

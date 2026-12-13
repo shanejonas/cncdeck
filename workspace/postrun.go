@@ -28,14 +28,19 @@ type PostRunTelemetrySample struct {
 
 // PostRunAcousticSample is one acoustic chatter FFT observation attached to a flight recording.
 type PostRunAcousticSample struct {
-	At            time.Time `json:"at"`
-	LineNumber    int       `json:"line_number,omitempty"`
-	RMSdB         float64   `json:"rms_db"`
-	ChatterIndex  float64   `json:"chatter_index"`
-	PeakChatterHz float64   `json:"peak_chatter_hz,omitempty"`
-	ChatterActive bool      `json:"chatter_active,omitempty"`
-	ToothFreqHz   float64   `json:"tooth_freq_hz,omitempty"`
-	NudgeCount    int       `json:"nudge_count,omitempty"`
+	At                  time.Time `json:"at"`
+	LineNumber          int       `json:"line_number,omitempty"`
+	RMSdB               float64   `json:"rms_db"`
+	ChatterIndex        float64   `json:"chatter_index"`
+	PeakChatterHz       float64   `json:"peak_chatter_hz,omitempty"`
+	ChatterActive       bool      `json:"chatter_active,omitempty"`
+	ToothFreqHz         float64   `json:"tooth_freq_hz,omitempty"`
+	NudgeCount          int       `json:"nudge_count,omitempty"`
+	ClipPct             float64   `json:"clip_pct,omitempty"`
+	MicClipping         bool      `json:"mic_clipping,omitempty"`
+	AcousticRPM         float64   `json:"acoustic_rpm,omitempty"`
+	AcousticRPMDroopPct float64   `json:"acoustic_rpm_droop_pct,omitempty"`
+	AcousticOverload    bool      `json:"acoustic_overload,omitempty"`
 }
 
 // PostRunAlert is a watchdog alert associated with a flight recording.
@@ -55,6 +60,7 @@ type PostRunInput struct {
 	JobID                string                   `json:"job_id"`
 	JobName              string                   `json:"job_name"`
 	Material             string                   `json:"material"`
+	MaxSpindlePWM        float64                  `json:"max_spindle_pwm,omitempty"`
 	Setup                Setup                    `json:"setup"`
 	Program              []byte                   `json:"-"`
 	Tools                map[int]CutTool          `json:"tools"`
@@ -96,26 +102,30 @@ type OpPostRunScorecard struct {
 	ToolSignature              string  `json:"tool_signature"`
 	ToolLabel                  string  `json:"tool_label,omitempty"`
 	StickoutMM                 float64 `json:"stickout_mm,omitempty"`
-	StartLine                  int     `json:"start_line"`
-	EndLine                    int     `json:"end_line"`
-	MatchedSamples             int     `json:"matched_samples"`
-	PredictedPeakPowerW        float64 `json:"predicted_peak_power_w"`
-	PredictedP95PowerW         float64 `json:"predicted_p95_power_w"`
-	PredictedPeakForceN        float64 `json:"predicted_peak_force_n"`
-	PredictedPeakDeflectionMM  float64 `json:"predicted_peak_deflection_mm"`
-	PredictedPeakMRR           float64 `json:"predicted_peak_mrr_mm3_per_sec"`
-	PredictedPeakEngagementDeg float64 `json:"predicted_peak_engagement_deg"`
-	MeasuredPeakLoadPct        float64 `json:"measured_peak_load_pct"`
-	MeasuredP95LoadPct         float64 `json:"measured_p95_load_pct"`
-	MeasuredMedianLoadPct      float64 `json:"measured_median_load_pct"`
-	MeasuredPeakDeltaPWM       float64 `json:"measured_peak_delta_pwm"`
-	MeasuredMaxRPMDroopPct     float64 `json:"measured_max_rpm_droop_pct"`
-	MeasuredPeakChatterIndex   float64 `json:"measured_peak_chatter_index"`
-	DominantChatterHz          float64 `json:"dominant_chatter_hz,omitempty"`
-	EmpiricalLoadPctPerWatt    float64 `json:"empirical_load_pct_per_watt,omitempty"`
-	ImpliedKc11Scale           float64 `json:"implied_kc11_scale,omitempty"`
-	Bottleneck                 string  `json:"bottleneck"`
-	Recommendation             string  `json:"recommendation"`
+	StartLine                  int      `json:"start_line"`
+	EndLine                    int      `json:"end_line"`
+	MatchedSamples             int      `json:"matched_samples"`
+	CutSimMatchedSamples       int      `json:"cutsim_matched_samples,omitempty"`
+	CuttingMoveCount           int      `json:"cutting_move_count,omitempty"`
+	RemovedVolumeMM3           float64  `json:"removed_volume_mm3,omitempty"`
+	PredictedPeakPowerW        float64  `json:"predicted_peak_power_w"`
+	PredictedP95PowerW         float64  `json:"predicted_p95_power_w"`
+	PredictedPeakForceN        float64  `json:"predicted_peak_force_n"`
+	PredictedPeakDeflectionMM  float64  `json:"predicted_peak_deflection_mm"`
+	PredictedPeakMRR           float64  `json:"predicted_peak_mrr_mm3_per_sec"`
+	PredictedPeakEngagementDeg float64  `json:"predicted_peak_engagement_deg"`
+	MeasuredPeakLoadPct        float64  `json:"measured_peak_load_pct"`
+	MeasuredP95LoadPct         float64  `json:"measured_p95_load_pct"`
+	MeasuredMedianLoadPct      float64  `json:"measured_median_load_pct"`
+	MeasuredPeakDeltaPWM       float64  `json:"measured_peak_delta_pwm"`
+	MeasuredMaxRPMDroopPct     float64  `json:"measured_max_rpm_droop_pct"`
+	MeasuredPeakChatterIndex   float64  `json:"measured_peak_chatter_index"`
+	DominantChatterHz          float64  `json:"dominant_chatter_hz,omitempty"`
+	EmpiricalLoadPctPerWatt    float64  `json:"empirical_load_pct_per_watt,omitempty"`
+	ImpliedKc11Scale           float64  `json:"implied_kc11_scale,omitempty"`
+	Bottleneck                 string   `json:"bottleneck"`
+	Recommendation             string   `json:"recommendation"`
+	Warnings                   []string `json:"warnings,omitempty"`
 }
 
 // PostRunHotspot pinpoints a specific NC line with high load, RPM droop, or chatter.
@@ -162,6 +172,9 @@ type PostRunReport struct {
 	AnalyzedAt           time.Time             `json:"analyzed_at"`
 	SimulationAvailable  bool                  `json:"simulation_available"`
 	SimulationError      string                `json:"simulation_error,omitempty"`
+	StockOriginMismatch  bool                  `json:"stock_origin_mismatch,omitempty"`
+	OutOfStockMovePct    float64               `json:"out_of_stock_move_pct,omitempty"`
+	Warnings             []string              `json:"warnings,omitempty"`
 	Summary              PostRunSummary        `json:"summary"`
 	Operations           []OpPostRunScorecard  `json:"operations"`
 	Hotspots             []PostRunHotspot      `json:"hotspots"`
@@ -343,12 +356,24 @@ func percentile(sorted []float64, p float64) float64 {
 	return sorted[lo]*(1-frac) + sorted[hi]*frac
 }
 
-func sampleLoadValue(s PostRunTelemetrySample) (float64, bool) {
+func effectiveMaxSpindlePWM(maxPWM float64) float64 {
+	if finite(maxPWM) && maxPWM >= 0.5 && maxPWM <= 1.0 {
+		return maxPWM
+	}
+	return 0.90
+}
+
+func sampleLoadValue(s PostRunTelemetrySample, maxPWM float64) (float64, bool) {
+	if s.SpindlePWM != nil && finite(*s.SpindlePWM) && s.BaselinePWM != nil && finite(*s.BaselinePWM) {
+		delta := math.Max(0, *s.SpindlePWM-*s.BaselinePWM)
+		headroom := math.Max(0.05, maxPWM-*s.BaselinePWM)
+		return math.Max(0, math.Min(100, (delta/headroom)*100.0)), true
+	}
 	if s.SpindleLoadPct != nil && finite(*s.SpindleLoadPct) {
 		return math.Max(0, math.Min(100, *s.SpindleLoadPct)), true
 	}
 	if s.DeltaPWM != nil && finite(*s.DeltaPWM) && s.BaselinePWM != nil && finite(*s.BaselinePWM) {
-		headroom := math.Max(0.05, 1.0-*s.BaselinePWM)
+		headroom := math.Max(0.05, maxPWM-*s.BaselinePWM)
 		return math.Max(0, math.Min(100, (*s.DeltaPWM/headroom)*100.0)), true
 	}
 	return 0, false
@@ -427,6 +452,16 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	report.Summary.AcousticSamples = len(input.Acoustics)
 	report.Summary.WatchdogAlertCount = len(input.Alerts)
 
+	maxPWM := effectiveMaxSpindlePWM(input.MaxSpindlePWM)
+	hasLineNumbers := false
+	for _, s := range input.Telemetry {
+		if s.LineNumber > 0 {
+			hasLineNumbers = true
+			break
+		}
+	}
+
+	settledMask := make([]bool, len(input.Telemetry))
 	var allLoads []float64
 	var startTempSet bool
 	var startTemp, peakTemp float64
@@ -435,31 +470,49 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	var maxDroop float64
 	var reachedSpeed bool
 	var prevTargetRPM float64
+	var prevState string
+	var prevPWM float64
 	var spinupStartedAt time.Time
-	for _, s := range input.Telemetry {
+	for i, s := range input.Telemetry {
 		spindleDriven := s.SpindlePWM == nil || !finite(*s.SpindlePWM) || *s.SpindlePWM > 0.02
+		curPWM := 0.0
+		if s.SpindlePWM != nil && finite(*s.SpindlePWM) && *s.SpindlePWM > 0 {
+			curPWM = *s.SpindlePWM
+		}
 		if s.State != "Run" || s.SpindleRPM < 500 || !spindleDriven {
 			reachedSpeed = false
 			spinupStartedAt = time.Time{}
+			prevPWM = 0
 		} else {
-			if s.TargetRPM > prevTargetRPM+100 {
+			withinBand := s.TargetRPM <= 0 || math.Abs(s.SpindleRPM-s.TargetRPM)/s.TargetRPM <= 0.03
+			if prevTargetRPM > 0 && s.TargetRPM > prevTargetRPM+100 {
 				reachedSpeed = false
 				spinupStartedAt = s.At
 			}
-			if !reachedSpeed && s.TargetRPM > 0 && s.SpindleRPM < s.TargetRPM*0.90 && spinupStartedAt.IsZero() {
-				spinupStartedAt = s.At
+			if !reachedSpeed && spinupStartedAt.IsZero() {
+				if !withinBand || (prevState != "" && prevState != "Run" && curPWM >= maxPWM-0.02) {
+					spinupStartedAt = s.At
+				}
 			}
-			settled := spinupStartedAt.IsZero() || s.At.IsZero() || s.At.Sub(spinupStartedAt) >= 4*time.Second
-			if (s.TargetRPM <= 0 || s.SpindleRPM >= s.TargetRPM*0.97) && settled {
+			settled := spinupStartedAt.IsZero() || s.At.IsZero() ||
+				s.At.Sub(spinupStartedAt) >= 9*time.Second ||
+				(prevPWM > 0 && curPWM >= prevPWM-0.002 && s.At.Sub(spinupStartedAt) >= 4*time.Second)
+			if withinBand && settled {
 				reachedSpeed = true
 				spinupStartedAt = time.Time{}
 			}
 		}
+		notOvershoot := s.TargetRPM <= 0 || s.SpindleRPM <= s.TargetRPM*1.03
+		settledMask[i] = reachedSpeed && notOvershoot
 		if s.TargetRPM > 0 {
 			prevTargetRPM = s.TargetRPM
 		}
-		if reachedSpeed {
-			if load, ok := sampleLoadValue(s); ok && s.State == "Run" && s.SpindleRPM >= 500 {
+		prevState = s.State
+		if curPWM > 0 {
+			prevPWM = curPWM
+		}
+		if settledMask[i] && (s.LineNumber > 0 || !hasLineNumbers) {
+			if load, ok := sampleLoadValue(s, maxPWM); ok && s.State == "Run" && s.SpindleRPM >= 500 {
 				allLoads = append(allLoads, load)
 				if load > report.Summary.PeakLoadPct {
 					report.Summary.PeakLoadPct = load
@@ -482,7 +535,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				peakTemp = *s.SpindleTempC
 			}
 		}
-		if reachedSpeed && s.State == "Run" && spindleDriven && s.TargetRPM >= 3000 && s.SpindleRPM >= 500 && s.SpindleRPM < s.TargetRPM {
+		if settledMask[i] && s.State == "Run" && spindleDriven && s.TargetRPM >= 3000 && s.SpindleRPM >= 500 && s.SpindleRPM < s.TargetRPM {
 			droop := (s.TargetRPM - s.SpindleRPM) / s.TargetRPM * 100.0
 			if droop > maxDroop {
 				maxDroop = droop
@@ -504,17 +557,47 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 		report.Summary.TempRiseC = math.Round(math.Max(0, peakTemp-startTemp)*10) / 10
 	}
 
-	var peakChatter, dominantHz float64
+	// Filter historical acoustic samples: ignore Idle/Tool/spindle-off spikes
+	// whose nearest telemetry sample is not Run with RPM >= 500.
+	validAcoustics := make([]PostRunAcousticSample, 0, len(input.Acoustics))
 	var maxNudge int
 	for _, a := range input.Acoustics {
+		if a.NudgeCount > maxNudge {
+			maxNudge = a.NudgeCount
+		}
+		if len(input.Telemetry) > 0 && !a.At.IsZero() {
+			bestIdx := -1
+			var bestDist time.Duration
+			for ti, t := range input.Telemetry {
+				if t.At.IsZero() {
+					continue
+				}
+				d := t.At.Sub(a.At)
+				if d < 0 {
+					d = -d
+				}
+				if bestIdx < 0 || d < bestDist {
+					bestDist = d
+					bestIdx = ti
+				}
+			}
+			if bestIdx >= 0 {
+				nt := input.Telemetry[bestIdx]
+				if nt.State != "Run" || nt.SpindleRPM < 500 {
+					continue
+				}
+			}
+		}
+		validAcoustics = append(validAcoustics, a)
+	}
+
+	var peakChatter, dominantHz float64
+	for _, a := range validAcoustics {
 		if a.ChatterIndex > peakChatter {
 			peakChatter = a.ChatterIndex
 			if a.PeakChatterHz > 0 {
 				dominantHz = a.PeakChatterHz
 			}
-		}
-		if a.NudgeCount > maxNudge {
-			maxNudge = a.NudgeCount
 		}
 	}
 	report.Summary.PeakChatterIndex = math.Round(peakChatter*10) / 10
@@ -525,6 +608,8 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	// so predicted vs. measured comparison always measures true ratio against nominal Kienzle.
 	var lines []string
 	lineMoveMap := map[int]MoveCutStat{}
+	lineCuttingMoves := map[int]int{}
+	lineRemovedVol := map[int]float64{}
 	if len(input.Program) > 0 {
 		lines = strings.Split(strings.ReplaceAll(string(input.Program), "\r\n", "\n"), "\n")
 		simOpts := CutSimOptions{
@@ -537,13 +622,50 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 			report.SimulationError = simErr.Error()
 		} else {
 			report.SimulationAvailable = true
+			halfX := input.Setup.Stock.Size[0] * 0.5
+			halfY := input.Setup.Stock.Size[1] * 0.5
+			totalCuttingMoves := 0
+			outOfStockMoves := 0
 			for _, st := range sim.MoveStats {
-				if st.Line <= 0 {
+				if st.Line > 0 {
+					if st.Motion != "G0" && st.PathLengthMM > 1e-6 {
+						lineCuttingMoves[st.Line]++
+					}
+					lineRemovedVol[st.Line] += st.RemovedVolumeMM3
+					prev, ok := lineMoveMap[st.Line]
+					if !ok || st.SpindlePowerW > prev.SpindlePowerW || st.CuttingForceN > prev.CuttingForceN {
+						lineMoveMap[st.Line] = st
+					}
+				}
+				if st.Motion == "G0" || st.PathLengthMM <= 1e-6 {
 					continue
 				}
-				prev, ok := lineMoveMap[st.Line]
-				if !ok || st.SpindlePowerW > prev.SpindlePowerW || st.CuttingForceN > prev.CuttingForceN {
-					lineMoveMap[st.Line] = st
+				totalCuttingMoves++
+				margin := 2.0
+				if ct, ok := input.Tools[st.Tool]; ok && ct.DiameterMM > 0 {
+					if r := ct.DiameterMM*0.5 + 1.0; r > margin {
+						margin = r
+					}
+				}
+				a := input.Setup.Stock.Pose.Inverse(st.StartPlate)
+				b := input.Setup.Stock.Pose.Inverse(st.EndPlate)
+				midX := 0.5 * (a[0] + b[0])
+				midY := 0.5 * (a[1] + b[1])
+				inX := math.Abs(a[0]) <= halfX+margin || math.Abs(b[0]) <= halfX+margin || math.Abs(midX) <= halfX+margin
+				inY := math.Abs(a[1]) <= halfY+margin || math.Abs(b[1]) <= halfY+margin || math.Abs(midY) <= halfY+margin
+				if !inX || !inY {
+					outOfStockMoves++
+				}
+			}
+			if totalCuttingMoves > 0 {
+				outPct := (float64(outOfStockMoves) / float64(totalCuttingMoves)) * 100.0
+				report.OutOfStockMovePct = math.Round(outPct*10) / 10
+				if outPct > 25.0 {
+					report.StockOriginMismatch = true
+					report.Warnings = append(report.Warnings, fmt.Sprintf(
+						"stock_origin_mismatch: %.1f%% of cutting moves (%d/%d) fall outside the workspace stock XY box — skipping Kc11 calibration proposals while still reporting empirical load metrics.",
+						report.OutOfStockMovePct, outOfStockMoves, totalCuttingMoves,
+					))
 				}
 			}
 		}
@@ -554,32 +676,43 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 		ops = []parsedOperation{{Name: "Program", Tool: 0, StartLine: 1, EndLine: maxInt(len(lines), 1)}}
 	}
 
-	// Helper to find the nearest acoustic sample within +-1.5 seconds of a timestamp.
+	// Helper to find the nearest valid acoustic sample within +-1.5 seconds of a timestamp.
 	nearestAcoustic := func(at time.Time, line int) (PostRunAcousticSample, bool) {
-		if len(input.Acoustics) == 0 {
+		if len(validAcoustics) == 0 {
 			return PostRunAcousticSample{}, false
 		}
 		var best PostRunAcousticSample
 		bestDist := 1500 * time.Millisecond
+		bestLineMatch := false
 		found := false
-		for _, a := range input.Acoustics {
-			if line > 0 && a.LineNumber == line {
-				if !found || a.ChatterIndex > best.ChatterIndex {
-					best = a
-					found = true
-					bestDist = 0
-				}
-				continue
-			}
+		for _, a := range validAcoustics {
 			if !at.IsZero() && !a.At.IsZero() {
 				d := at.Sub(a.At)
 				if d < 0 {
 					d = -d
 				}
-				if d <= bestDist {
+				if d > 1500*time.Millisecond {
+					continue
+				}
+				if line > 0 && a.LineNumber == line {
+					if !found || !bestLineMatch || a.ChatterIndex > best.ChatterIndex {
+						best = a
+						found = true
+						bestLineMatch = true
+						bestDist = d
+					}
+					continue
+				}
+				if !bestLineMatch && d <= bestDist {
 					bestDist = d
 					best = a
 					found = true
+				}
+			} else if line > 0 && a.LineNumber == line {
+				if !found || a.ChatterIndex > best.ChatterIndex {
+					best = a
+					found = true
+					bestLineMatch = true
 				}
 			}
 		}
@@ -593,6 +726,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 		fam            string
 		label          string
 		ratios         []float64 // load_pct / predicted_power_w
+		predPowers     []float64
 		loads          []float64
 		forces         []float64
 		deflections    []float64
@@ -656,7 +790,10 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 
 		// Collect simulated predictions across this operation's NC line range.
 		var predPowers []float64
+		var opRemovedVol float64
 		for line := op.StartLine; line <= op.EndLine; line++ {
+			sc.CuttingMoveCount += lineCuttingMoves[line]
+			opRemovedVol += lineRemovedVol[line]
 			st, ok := lineMoveMap[line]
 			if !ok || st.RemovedVolumeMM3 <= 0 {
 				continue
@@ -678,6 +815,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				sc.PredictedPeakEngagementDeg = st.EngagementAngleDeg
 			}
 		}
+		sc.RemovedVolumeMM3 = math.Round(opRemovedVol*100) / 100
 		sort.Float64s(predPowers)
 		sc.PredictedP95PowerW = math.Round(percentile(predPowers, 0.95)*10) / 10
 		sc.PredictedPeakPowerW = math.Round(sc.PredictedPeakPowerW*10) / 10
@@ -686,7 +824,21 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 		sc.PredictedPeakMRR = math.Round(sc.PredictedPeakMRR*10) / 10
 		sc.PredictedPeakEngagementDeg = math.Round(sc.PredictedPeakEngagementDeg*10) / 10
 
+		if report.SimulationAvailable && !report.StockOriginMismatch {
+			if sc.CuttingMoveCount == 0 {
+				msg := fmt.Sprintf("empty_operation: CutSim found 0 cutting moves in %q — verify CAM toolpath export did not drop this feature.", op.Name)
+				sc.Warnings = append(sc.Warnings, msg)
+				report.Warnings = append(report.Warnings, msg)
+			} else if sc.RemovedVolumeMM3 <= 0 {
+				msg := fmt.Sprintf("zero_material_removed: CutSim found 0.0 mm³ removed volume across %d cutting moves in %q — verify stock/Z alignment or prior roughing.", sc.CuttingMoveCount, op.Name)
+				sc.Warnings = append(sc.Warnings, msg)
+				report.Warnings = append(report.Warnings, msg)
+			}
+		}
+
 		// Collect measured telemetry + acoustic samples falling in this operation's line range.
+		// Never discard real cutting telemetry when CutSim removes 0 mm³; track
+		// CutSimMatchedSamples separately for predicted-vs-measured Kc11 ratios.
 		var opLoads, opRatios []float64
 		agg := toolAggs[sig]
 		if agg == nil && op.Tool > 0 {
@@ -694,22 +846,23 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 			toolAggs[sig] = agg
 		}
 
-		for _, s := range input.Telemetry {
+		for idx, s := range input.Telemetry {
 			if s.State != "Run" || s.LineNumber < op.StartLine || s.LineNumber > op.EndLine {
 				continue
 			}
-			if s.SpindleRPM < 500 {
+			if s.SpindleRPM < 500 || s.FeedMMMin <= 0 || !settledMask[idx] {
 				continue
 			}
 			st, hasSim := lineMoveMap[s.LineNumber]
-			if report.SimulationAvailable && (!hasSim || st.RemovedVolumeMM3 <= 0) {
-				// Skip air cuts and rapids when simulation data is available.
-				continue
-			}
+			hasCutSimRemoval := report.SimulationAvailable && hasSim && st.RemovedVolumeMM3 > 0
+
 			sc.MatchedSamples++
 			matchedTotal++
+			if hasCutSimRemoval {
+				sc.CutSimMatchedSamples++
+			}
 
-			load, hasLoad := sampleLoadValue(s)
+			load, hasLoad := sampleLoadValue(s, maxPWM)
 			if hasLoad {
 				opLoads = append(opLoads, load)
 				if load > sc.MeasuredPeakLoadPct {
@@ -734,19 +887,20 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				}
 			}
 
-			// Empirical ratio: real PWM load % per predicted CutSim Watt (for meaningful cuts >= 15 W).
-			if hasLoad && hasSim && st.SpindlePowerW >= 15.0 {
+			// Empirical ratio: real PWM load % per predicted CutSim Watt (for meaningful cuts >= 15 W with CutSim removal).
+			if hasLoad && hasCutSimRemoval && st.SpindlePowerW >= 15.0 {
 				ratio := load / st.SpindlePowerW
 				opRatios = append(opRatios, ratio)
 				if agg != nil {
 					agg.ratios = append(agg.ratios, ratio)
+					agg.predPowers = append(agg.predPowers, st.SpindlePowerW)
 				}
 			}
 			if agg != nil {
 				if hasLoad {
 					agg.loads = append(agg.loads, load)
 				}
-				if hasSim {
+				if hasCutSimRemoval {
 					agg.forces = append(agg.forces, st.CuttingForceN)
 					agg.deflections = append(agg.deflections, st.DeflectionMM)
 				}
@@ -763,7 +917,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 						if ac.PeakChatterHz > 0 {
 							agg.chatterHzs = append(agg.chatterHzs, ac.PeakChatterHz)
 						}
-						if hasSim {
+						if hasCutSimRemoval {
 							agg.chatterForces = append(agg.chatterForces, st.CuttingForceN)
 							agg.chatterDefls = append(agg.chatterDefls, st.DeflectionMM)
 						}
@@ -878,6 +1032,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	report.Hotspots = hotspots
 
 	// Generate conservatively damped calibration proposals per physical tool fingerprint.
+	// Skip Kc11 calibration proposals when stock origin mismatch invalidated CutSim geometry.
 	sigs := make([]string, 0, len(toolAggs))
 	for sig := range toolAggs {
 		sigs = append(sigs, sig)
@@ -885,12 +1040,16 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	sort.Strings(sigs)
 
 	for _, sig := range sigs {
+		if report.StockOriginMismatch {
+			break
+		}
 		agg := toolAggs[sig]
 		obsCount := len(agg.loads)
 		if obsCount < 3 && len(agg.chatterIndexes) < 3 {
 			continue
 		}
 		sort.Float64s(agg.ratios)
+		sort.Float64s(agg.predPowers)
 		sort.Float64s(agg.loads)
 		sort.Float64s(agg.chatterForces)
 		sort.Float64s(agg.chatterDefls)
@@ -941,6 +1100,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 		var rationaleParts []string
 		var suggestedRPMs []int
 		var estFeedMult float64 = 1.0
+		skipDownwardKc11 := false
 
 		// 1. Empirical Kc11Scale update (asymmetric damping: tighten immediately, speed up <= ~35% per run).
 		if len(agg.ratios) >= 3 {
@@ -953,10 +1113,21 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				if blended < minStep {
 					blended = minStep
 				}
-				prop.Kc11Scale = math.Round(math.Max(minCalibrationKc11Scale, blended)*100) / 100
-				estFeedMult = math.Round(math.Min(1.45, math.Pow(prevScale/prop.Kc11Scale, 1.0/(1.0-matLimits.Mc)))*100) / 100
-				bottleneck = "headroom_abundant"
-				rationaleParts = append(rationaleParts, fmt.Sprintf("Measured median load %.0f%% (P95 %.0f%%) implies Kc11 %.2f×; stepping conservatively from %.2f× to %.2f× (~%.2f× feed headroom).", percentile(agg.loads, 0.50), percentile(agg.loads, 0.95), implied, prevScale, prop.Kc11Scale, estFeedMult))
+				candidateScale := math.Round(math.Max(minCalibrationKc11Scale, blended)*100) / 100
+				predP95W := percentile(agg.predPowers, 0.95)
+				measP95Load := percentile(agg.loads, 0.95)
+				if candidateScale < 0.85 && predP95W > 200.0 && measP95Load < 10.0 {
+					skipDownwardKc11 = true
+					report.Warnings = append(report.Warnings, fmt.Sprintf(
+						"continuation_skim_detected: CutSim predicted %.0f W (P95) on solid stock for %s while measured load was only %.1f%% (P95) — skipped downward Kc11 shift to %.2f×.",
+						predP95W, agg.label, measP95Load, candidateScale,
+					))
+				} else {
+					prop.Kc11Scale = candidateScale
+					estFeedMult = math.Round(math.Min(1.45, math.Pow(prevScale/prop.Kc11Scale, 1.0/(1.0-matLimits.Mc)))*100) / 100
+					bottleneck = "headroom_abundant"
+					rationaleParts = append(rationaleParts, fmt.Sprintf("Measured median load %.0f%% (P95 %.0f%%) implies Kc11 %.2f×; stepping conservatively from %.2f× to %.2f× (~%.2f× feed headroom).", percentile(agg.loads, 0.50), percentile(agg.loads, 0.95), implied, prevScale, prop.Kc11Scale, estFeedMult))
+				}
 			} else if implied > prevScale*1.12 || agg.maxDroop >= 15 {
 				// Tighten immediately when heavier than modeled or RPM drooped.
 				prop.Kc11Scale = math.Round(math.Min(maxCalibrationKc11Scale, implied)*100) / 100
@@ -991,6 +1162,10 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 			}
 			suggestedRPMs = suggestChatterAvoidanceRPMs(domHz, maxInt(agg.tool.Flutes, 1), avgRPM)
 			rationaleParts = append(rationaleParts, fmt.Sprintf("Chatter observed around %.0f Hz; recording avoided resonance and tightening force/deflection limits.", domHz))
+		}
+
+		if skipDownwardKc11 && len(agg.chatterHzs) == 0 {
+			continue
 		}
 
 		if obsCount >= 60 {

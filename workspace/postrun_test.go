@@ -354,3 +354,291 @@ func TestAnalyzePostRunHeadroomAndChatterScenarios(t *testing.T) {
 		t.Fatalf("expected SuggestedRPMs for chatter avoidance")
 	}
 }
+
+func TestAnalyzePostRunMaxPWM090RingdownAndL0Gating(t *testing.T) {
+	setup := testPostRunSetup()
+	tool := CutTool{Number: 11, Kind: "endmill", DiameterMM: 6.35, Flutes: 3, ToolMaterial: "carbide", StickoutMM: 22}
+	gcode := strings.Join([]string{
+		"G90 G21",
+		"(Op1_Face)",
+		"M6 T11",
+		"M3 S12000",
+		"G0 X-35 Y0 Z5",
+		"G1 Z-1.0 F120",
+		"G1 X35 Y0 F600",
+		"M5",
+	}, "\n")
+
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	base := 0.65
+	pwm90 := 0.90
+	pwm84 := 0.84
+	pwm78 := 0.78
+	pwm75 := 0.75
+	dpwmHigh := 0.25
+	dpwmCut := 0.10
+
+	tele := []PostRunTelemetrySample{
+		// Spin-up overshoot + monotonic decay + L0 rapid spin-up ticks must NOT dominate Summary.PeakLoadPct.
+		{At: t0.Add(0 * time.Second), State: "Idle", LineNumber: 0, SpindleRPM: 0, TargetRPM: 0},
+		{At: t0.Add(1 * time.Second), State: "Run", LineNumber: 0, SpindleRPM: 4000, TargetRPM: 12000, SpindlePWM: &pwm90, BaselinePWM: &base, DeltaPWM: &dpwmHigh, FeedMMMin: 0},
+		{At: t0.Add(2 * time.Second), State: "Run", LineNumber: 0, SpindleRPM: 12869, TargetRPM: 12000, SpindlePWM: &pwm90, BaselinePWM: &base, DeltaPWM: &dpwmHigh, FeedMMMin: 0},
+		{At: t0.Add(5 * time.Second), State: "Run", LineNumber: 0, SpindleRPM: 12200, TargetRPM: 12000, SpindlePWM: &pwm84, BaselinePWM: &base, DeltaPWM: &dpwmHigh, FeedMMMin: 0},
+		{At: t0.Add(7 * time.Second), State: "Run", LineNumber: 0, SpindleRPM: 12050, TargetRPM: 12000, SpindlePWM: &pwm78, BaselinePWM: &base, DeltaPWM: &dpwmHigh, FeedMMMin: 0},
+		// Even at t=11s (settled), LineNumber=0 mid-air rapid tick must not pollute Summary.PeakLoadPct when line numbers exist.
+		{At: t0.Add(11 * time.Second), State: "Run", LineNumber: 0, SpindleRPM: 12000, TargetRPM: 12000, SpindlePWM: &pwm90, BaselinePWM: &base, DeltaPWM: &dpwmHigh, FeedMMMin: 0},
+		// Real cutting ticks on line 7: PWM=0.75 above base 0.65 -> delta=0.10, headroom=0.90-0.65=0.25 -> load=40.0%.
+		{At: t0.Add(12 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 11980, TargetRPM: 12000, SpindlePWM: &pwm75, BaselinePWM: &base, DeltaPWM: &dpwmCut, FeedMMMin: 600},
+		{At: t0.Add(13 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 11980, TargetRPM: 12000, SpindlePWM: &pwm75, BaselinePWM: &base, DeltaPWM: &dpwmCut, FeedMMMin: 600},
+		{At: t0.Add(14 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 11980, TargetRPM: 12000, SpindlePWM: &pwm75, BaselinePWM: &base, DeltaPWM: &dpwmCut, FeedMMMin: 600},
+	}
+
+	rep, err := AnalyzePostRun(PostRunInput{
+		JobID:     "job-ringdown-postrun",
+		JobName:   "ringdown.nc",
+		Material:  "aluminum_6061",
+		Setup:     setup,
+		Program:   []byte(gcode),
+		Tools:     map[int]CutTool{11: tool},
+		Telemetry: tele,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzePostRun: %v", err)
+	}
+	if math.Abs(rep.Summary.PeakLoadPct-40.0) > 0.2 {
+		t.Fatalf("expected Summary.PeakLoadPct=40.0%% (0.10/(0.90-0.65)) with L0 & ring-down excluded, got %.1f%%", rep.Summary.PeakLoadPct)
+	}
+	if math.Abs(rep.Summary.PeakDeltaPWM-0.10) > 0.002 {
+		t.Fatalf("expected Summary.PeakDeltaPWM=0.100, got %.3f", rep.Summary.PeakDeltaPWM)
+	}
+
+	// Verify explicit MaxSpindlePWM=1.0 (Carvera C1) scales against 1.0 ceiling instead of 0.90.
+	repC1, err := AnalyzePostRun(PostRunInput{
+		JobID:         "job-c1-postrun",
+		JobName:       "ringdown.nc",
+		Material:      "aluminum_6061",
+		MaxSpindlePWM: 1.0,
+		Setup:         setup,
+		Program:       []byte(gcode),
+		Tools:         map[int]CutTool{11: tool},
+		Telemetry:     tele,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzePostRun C1: %v", err)
+	}
+	wantC1 := math.Round((0.10/(1.0-0.65))*1000) / 10 // 28.6%
+	if math.Abs(repC1.Summary.PeakLoadPct-wantC1) > 0.2 {
+		t.Fatalf("expected C1 PeakLoadPct=%.1f%%, got %.1f%%", wantC1, repC1.Summary.PeakLoadPct)
+	}
+}
+
+func TestAnalyzePostRunPreservesMeasuredTelemetryOnZeroCutSimAndBlocksStockMismatch(t *testing.T) {
+	setup := testPostRunSetup()
+	// Shift WorkOrigin 200 mm away from stock so 100% of cutting moves fall outside stock XY box.
+	setup.WorkOrigin = Pose{Position: Vec3{320, 290, 25}}
+	tool := CutTool{Number: 11, Kind: "endmill", DiameterMM: 6.35, Flutes: 3, ToolMaterial: "carbide", StickoutMM: 22}
+	gcode := strings.Join([]string{
+		"G90 G21",
+		"(Op1_Shifted_Cut)",
+		"M6 T11",
+		"M3 S12000",
+		"G0 X-20 Y0 Z5",
+		"G1 Z-1.0 F120",
+		"G1 X20 Y0 F600",
+		"G1 X20 Y10 F600",
+		"M5",
+	}, "\n")
+
+	t0 := time.Date(2026, 12, 12, 11, 0, 0, 0, time.UTC)
+	base := 0.65
+	pwm80 := 0.80 // delta=0.15, headroom=0.25 -> 60% load
+	dpwm := 0.15
+	var tele []PostRunTelemetrySample
+	for i := 0; i < 6; i++ {
+		tele = append(tele, PostRunTelemetrySample{
+			At:          t0.Add(time.Duration(i) * time.Second),
+			State:       "Run",
+			LineNumber:  7,
+			ActiveTool:  11,
+			SpindleRPM:  11760, // 2% droop
+			TargetRPM:   12000,
+			SpindlePWM:  &pwm80,
+			BaselinePWM: &base,
+			DeltaPWM:    &dpwm,
+			FeedMMMin:   600,
+		})
+	}
+
+	rep, err := AnalyzePostRun(PostRunInput{
+		JobID:     "job-stock-mismatch",
+		JobName:   "shifted.nc",
+		Material:  "aluminum_6061",
+		Setup:     setup,
+		Program:   []byte(gcode),
+		Tools:     map[int]CutTool{11: tool},
+		Telemetry: tele,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzePostRun: %v", err)
+	}
+	if !rep.StockOriginMismatch || rep.OutOfStockMovePct <= 25.0 {
+		t.Fatalf("expected StockOriginMismatch=true and OutOfStockMovePct>25%%, got mismatch=%v pct=%.1f", rep.StockOriginMismatch, rep.OutOfStockMovePct)
+	}
+	foundWarn := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "stock_origin_mismatch") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected stock_origin_mismatch warning in report.Warnings, got %v", rep.Warnings)
+	}
+	if len(rep.ProposedCalibrations) != 0 {
+		t.Fatalf("expected 0 Kc11 proposals when stock origin mismatches, got %+v", rep.ProposedCalibrations)
+	}
+	// Real measured cutting telemetry MUST NOT be discarded even when CutSim removed 0 mm^3!
+	if len(rep.Operations) != 1 {
+		t.Fatalf("expected 1 op, got %d", len(rep.Operations))
+	}
+	op := rep.Operations[0]
+	if op.MatchedSamples != 6 || op.CutSimMatchedSamples != 0 {
+		t.Fatalf("expected MatchedSamples=6 and CutSimMatchedSamples=0, got matched=%d cutsim=%d", op.MatchedSamples, op.CutSimMatchedSamples)
+	}
+	if math.Abs(op.MeasuredPeakLoadPct-60.0) > 0.2 || math.Abs(op.MeasuredMaxRPMDroopPct-2.0) > 0.2 {
+		t.Fatalf("expected real measured load 60%% and droop 2%% preserved, got %+v", op)
+	}
+}
+
+func TestAnalyzePostRunBlocksContinuationSkimKc11Poisoning(t *testing.T) {
+	setup := testPostRunSetup()
+	tool := CutTool{Number: 11, Kind: "endmill", DiameterMM: 6.35, Flutes: 3, ToolMaterial: "carbide", StickoutMM: 22}
+	// Deep heavy slot in solid stock so CutSim predicts > 200 W, while measured load is tiny (< 10%) like a continuation skim.
+	gcode := strings.Join([]string{
+		"G90 G21",
+		"(Op1_Continuation_Skim)",
+		"M6 T11",
+		"M3 S12000",
+		"G0 X-35 Y0 Z5",
+		"G1 Z-4.0 F200",
+		"G1 X35 Y0 F900",
+		"G1 X-35 Y0 F900",
+		"M5",
+	}, "\n")
+
+	t0 := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	base := 0.65
+	pwmLow := 0.66 // delta=0.01 / 0.25 = 4% measured load
+	dpwm := 0.01
+	var tele []PostRunTelemetrySample
+	for i := 0; i < 8; i++ {
+		tele = append(tele, PostRunTelemetrySample{
+			At:          t0.Add(time.Duration(i) * time.Second),
+			State:       "Run",
+			LineNumber:  7,
+			ActiveTool:  11,
+			SpindleRPM:  12000,
+			TargetRPM:   12000,
+			SpindlePWM:  &pwmLow,
+			BaselinePWM: &base,
+			DeltaPWM:    &dpwm,
+			FeedMMMin:   900,
+		})
+	}
+
+	rep, err := AnalyzePostRun(PostRunInput{
+		JobID:     "job-skim",
+		JobName:   "skim.nc",
+		Material:  "aluminum_6061",
+		Setup:     setup,
+		Program:   []byte(gcode),
+		Tools:     map[int]CutTool{11: tool},
+		Telemetry: tele,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzePostRun: %v", err)
+	}
+	if len(rep.Operations) != 1 || rep.Operations[0].PredictedP95PowerW <= 200.0 {
+		t.Fatalf("test setup expected PredictedP95PowerW > 200W, got %+v", rep.Operations)
+	}
+	if len(rep.ProposedCalibrations) != 0 {
+		t.Fatalf("expected continuation-skim downward Kc11 proposal blocked, got %+v", rep.ProposedCalibrations)
+	}
+	foundSkimWarn := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w, "continuation_skim_detected") {
+			foundSkimWarn = true
+			break
+		}
+	}
+	if !foundSkimWarn {
+		t.Fatalf("expected continuation_skim_detected warning, got %v", rep.Warnings)
+	}
+}
+
+func TestAnalyzePostRunFiltersIdleToolAcousticSpikesAndEmptyOpDiagnostic(t *testing.T) {
+	setup := testPostRunSetup()
+	tool := CutTool{Number: 11, Kind: "endmill", DiameterMM: 6.35, Flutes: 3, ToolMaterial: "carbide", StickoutMM: 22}
+	gcode := strings.Join([]string{
+		"G90 G21",
+		"(Op1_Face_Real)",
+		"M6 T11",
+		"M3 S12000",
+		"G0 X-30 Y0 Z5",
+		"G1 Z-1.0 F120",
+		"G1 X30 Y0 F500", // line 7
+		"G0 Z15",
+		"(Op2_Dropped_M3_Thread)",
+		"G0 X0 Y0 Z15", // rapid only -> 0 cutting moves!
+		"M5",
+	}, "\n")
+
+	t0 := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	load := 25.0
+	tele := []PostRunTelemetrySample{
+		{At: t0.Add(0 * time.Second), State: "Tool", LineNumber: 7, ActiveTool: 11, SpindleRPM: 0, TargetRPM: 12000, FeedMMMin: 0},
+		{At: t0.Add(5 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 12000, TargetRPM: 12000, SpindleLoadPct: &load, FeedMMMin: 500},
+		{At: t0.Add(6 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 12000, TargetRPM: 12000, SpindleLoadPct: &load, FeedMMMin: 500},
+		{At: t0.Add(7 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 12000, TargetRPM: 12000, SpindleLoadPct: &load, FeedMMMin: 500},
+		{At: t0.Add(20 * time.Second), State: "Run", LineNumber: 7, ActiveTool: 11, SpindleRPM: 12000, TargetRPM: 12000, SpindleLoadPct: &load, FeedMMMin: 500},
+	}
+	acoustics := []PostRunAcousticSample{
+		// Wrench clank during Tool wait at t=0s with leaked LineNumber=7 -> MUST be ignored.
+		{At: t0.Add(100 * time.Millisecond), LineNumber: 7, RMSdB: -12, ChatterIndex: 92, PeakChatterHz: 2100, ChatterActive: true},
+		// Normal quiet cut during Run at t=5..7s.
+		{At: t0.Add(5 * time.Second), LineNumber: 7, RMSdB: -30, ChatterIndex: 15, PeakChatterHz: 900},
+		// Stale line-matched spike at t=14s (6s away from t=20s, nearest telemetry is t=7s which is Run,
+		// so validAcoustics keeps it, OR wait: test nearestAcoustic timestamp proximity >1.5s!).
+		// Here at t=14s, nearest telemetry is t=20s (6s away) and t=7s (7s away); neither Run sample at t=5..7s nor t=20s is within 1.5s!
+		{At: t0.Add(14 * time.Second), LineNumber: 7, RMSdB: -15, ChatterIndex: 88, PeakChatterHz: 1950, ChatterActive: true},
+	}
+
+	rep, err := AnalyzePostRun(PostRunInput{
+		JobID:     "job-acoustic-filter",
+		JobName:   "filter.nc",
+		Material:  "aluminum_6061",
+		Setup:     setup,
+		Program:   []byte(gcode),
+		Tools:     map[int]CutTool{11: tool},
+		Telemetry: tele,
+		Acoustics: acoustics,
+	})
+	if err != nil {
+		t.Fatalf("AnalyzePostRun: %v", err)
+	}
+	// Tool-wait spike (92) must be ignored in Summary.PeakChatterIndex.
+	if rep.Summary.PeakChatterIndex >= 90 {
+		t.Fatalf("expected Tool-wait acoustic spike (92) filtered from Summary.PeakChatterIndex, got %.1f", rep.Summary.PeakChatterIndex)
+	}
+	if len(rep.Operations) != 2 {
+		t.Fatalf("expected 2 operations, got %d", len(rep.Operations))
+	}
+	// Op1 must NOT match either the Tool-wait spike (92) or the >1.5s stale spike (88).
+	if rep.Operations[0].MeasuredPeakChatterIndex >= 50 {
+		t.Fatalf("expected Op1 MeasuredPeakChatterIndex < 50 (stale/Tool spikes excluded), got %.1f", rep.Operations[0].MeasuredPeakChatterIndex)
+	}
+	// Op2 has 0 cutting moves on aligned stock -> must emit empty_operation diagnostic warning!
+	if len(rep.Operations[1].Warnings) == 0 || !strings.Contains(rep.Operations[1].Warnings[0], "empty_operation") {
+		t.Fatalf("expected empty_operation diagnostic warning on Op2, got %+v", rep.Operations[1].Warnings)
+	}
+}

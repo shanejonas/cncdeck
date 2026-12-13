@@ -145,8 +145,8 @@ func TestTokenAuthAcrossAllWaveRoutes(t *testing.T) {
 		{"telemetry-watchdog-put", http.MethodPut, "/telemetry/watchdog", carvera.DefaultWatchdogPolicy(), false},
 		{"telemetry-recordings-get", http.MethodGet, "/telemetry/recordings", nil, false},
 
-		// Metrology & workholding (probe-calibration returns 404 until calibrated, proving auth passed)
-		{"metrology-probe-cal", http.MethodGet, "/metrology/probe-calibration", nil, true},
+		// Metrology & workholding (probe-calibration returns 200 {"calibrated":false} when uncalibrated)
+		{"metrology-probe-cal", http.MethodGet, "/metrology/probe-calibration", nil, false},
 		{"metrology-fai", http.MethodGet, "/metrology/fai", nil, false},
 		{"metrology-surface-maps", http.MethodGet, "/metrology/surface-maps", nil, false},
 		{"workholding-presets", http.MethodGet, "/workspace/workholding/presets", nil, false},

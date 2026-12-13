@@ -178,12 +178,21 @@ func TestSpindleGatedOpSplitVideoAndWAVRecordingAndDebugBundle(t *testing.T) {
 	})
 	time.Sleep(450 * time.Millisecond)
 
-	rec, err := c.FinishFlightRecording(job.ID)
+	finishStart := time.Now()
+	_, err = c.FinishFlightRecording(job.ID)
 	if err != nil {
 		t.Fatalf("FinishFlightRecording: %v", err)
 	}
+	if elapsed := time.Since(finishStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("FinishFlightRecording blocked for %v; expected non-blocking background finalize", elapsed)
+	}
+	c.WaitMediaFinalize()
+	rec, err := c.GetFlightRecording(job.ID)
+	if err != nil {
+		t.Fatalf("GetFlightRecording after media finalize: %v", err)
+	}
 	if rec.Media == nil {
-		t.Fatalf("expected FlightRecording.Media populated")
+		t.Fatalf("expected FlightRecording.Media populated after background finalize")
 	}
 	if !rec.Media.SplitByOperation {
 		t.Fatalf("expected SplitByOperation=true for 2-op job, got %+v", rec.Media)
@@ -307,5 +316,147 @@ func TestPruneOldMediaDirsEnforcesRetentionCap(t *testing.T) {
 	}
 	if _, err := os.Stat(newFile); err != nil {
 		t.Fatalf("expected active media dir to be preserved, stat err=%v", err)
+	}
+}
+
+func TestMediaRecorderNonBlockingNoSpuriousLine0SplitAndToolWaitDrift(t *testing.T) {
+	tmpDir := t.TempDir()
+	micWAV := filepath.Join(tmpDir, "mic_input.wav")
+	writeTestSineWAV(t, micWAV, 1.0, 500.0)
+	dbPath := filepath.Join(tmpDir, "state.db")
+	mediaDir := filepath.Join(tmpDir, "media")
+
+	c, err := Open(context.Background(), Config{
+		Target:           "127.0.0.1:1",
+		Protocol:         "framed",
+		ExpectedModel:    "CA1,Carvera Air",
+		ExpectedFirmware: "2.2.0c",
+		Capability:       Machining,
+		Database:         dbPath,
+		MediaDirectory:   mediaDir,
+		AudioInput:       "file:" + micWAV,
+		Timeout:          2 * time.Second,
+		PollInterval:     time.Hour,
+		AllowOffline:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open controller: %v", err)
+	}
+	defer c.Close()
+
+	gcode := strings.Join([]string{
+		"G90 G21",
+		"(OPERATION: Op1_Bore_Precision - BORE - G54)",
+		"M6 T11",
+		"M3 S12000",
+		"G1 X10 Y0 Z-1 F400",
+		"G1 X20 Y0 Z-1 F400",
+		"M5",
+		"M30",
+	}, "\n")
+	op, err := c.Prepare(context.Background(), "bore_drift_test.nc", []byte(gcode), "media-drift-1")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	job, err := c.Record(op.JobID)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	c.BeginFlightRecordingWithContext(job.ID, job.Name, job.SHA256, "aluminum_6061", nil)
+
+	// 1. Burst 150 telemetry samples at lineNum=0 (job-start spin-up): must never block
+	//    and must hold ops[0] ("Op1_Bore_Precision") instead of creating a spurious Tool_T11 clip.
+	t0 := time.Now().UTC()
+	burstStart := time.Now()
+	for i := 0; i < 150; i++ {
+		c.RecordTelemetrySample(TelemetrySample{
+			At:         t0.Add(time.Duration(i) * time.Millisecond),
+			State:      "Run",
+			LineNumber: 0,
+			ActiveTool: 11,
+			SpindleRPM: 12000,
+			TargetRPM:  12000,
+			FeedMMMin:  400,
+		})
+	}
+	if elapsed := time.Since(burstStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("150 RecordTelemetrySample calls took %v; onTelemetry must never block", elapsed)
+	}
+
+	// Transition from line 0 -> line 5 inside ops[0]: must NOT split into a second segment.
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         t0.Add(250 * time.Millisecond),
+		State:      "Run",
+		LineNumber: 5,
+		ActiveTool: 11,
+		SpindleRPM: 12000,
+		TargetRPM:  12000,
+		FeedMMMin:  400,
+	})
+	time.Sleep(250 * time.Millisecond)
+
+	// 2. Simulate a 90-second State=="Tool" wait in the middle of the same op:
+	//    segment 0 must close cleanly at pause time, and resume must start fresh segment 1
+	//    so neither segment accumulates 90 s of wall-clock drift.
+	pauseAt := t0.Add(500 * time.Millisecond)
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         pauseAt,
+		State:      "Tool",
+		LineNumber: 5,
+		ActiveTool: 11,
+		SpindleRPM: 0,
+		TargetRPM:  12000,
+	})
+	time.Sleep(100 * time.Millisecond)
+
+	resumeAt := pauseAt.Add(90 * time.Second)
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         resumeAt,
+		State:      "Run",
+		LineNumber: 6,
+		ActiveTool: 11,
+		SpindleRPM: 12000,
+		TargetRPM:  12000,
+		FeedMMMin:  400,
+	})
+	time.Sleep(250 * time.Millisecond)
+
+	// Finish with a Run sample at resumeAt + 0.5s so segment 1 has a deterministic end.
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         resumeAt.Add(500 * time.Millisecond),
+		State:      "Idle",
+		LineNumber: 6,
+		ActiveTool: 11,
+		SpindleRPM: 0,
+		TargetRPM:  0,
+	})
+
+	if _, err := c.FinishFlightRecording(job.ID); err != nil {
+		t.Fatalf("FinishFlightRecording: %v", err)
+	}
+	c.WaitMediaFinalize()
+
+	rec, err := c.GetFlightRecording(job.ID)
+	if err != nil {
+		t.Fatalf("GetFlightRecording: %v", err)
+	}
+	if rec.Media == nil {
+		t.Fatalf("expected Media metadata populated")
+	}
+	if len(rec.Media.Segments) != 2 {
+		t.Fatalf("expected exactly 2 segments (before & after Tool wait, no spurious Tool_T11 split), got %d: %+v", len(rec.Media.Segments), rec.Media.Segments)
+	}
+	for i, seg := range rec.Media.Segments {
+		if seg.OperationName != "Op1_Bore_Precision" {
+			t.Fatalf("seg %d got spurious op name %q, want Op1_Bore_Precision", i, seg.OperationName)
+		}
+		wallDur := seg.EndedAt.Sub(seg.StartedAt).Seconds()
+		if wallDur > 5.0 {
+			t.Fatalf("seg %d wall-clock span %.2fs includes Tool wait drift (StartedAt=%v EndedAt=%v)", i, wallDur, seg.StartedAt, seg.EndedAt)
+		}
+		if math.Abs(wallDur-seg.DurationSec) > 0.1 {
+			t.Fatalf("seg %d wall-clock span %.2fs disagrees with DurationSec %.2fs", i, wallDur, seg.DurationSec)
+		}
 	}
 }
