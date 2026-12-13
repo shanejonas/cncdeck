@@ -64,6 +64,8 @@ type Controller struct {
 	audio                *audioManager
 	media                *mediaRecorder
 	sim                  *simulator.Server
+	simOwned             bool
+	simWorkpieceSync     bool
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	wg                   sync.WaitGroup
@@ -271,6 +273,9 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			}
 		}
 	}()
+	if c.sim != nil {
+		c.attachOwnedSimulator(c.sim, cfg.SimulatorFaults)
+	}
 	if cfg.AudioAutoStart && cfg.AudioInput != "" {
 		if _, e := c.StartAudio(c.ctx, AudioConfig{Input: cfg.AudioInput}, true); e != nil {
 			c.Close()
@@ -290,8 +295,12 @@ func (c *Controller) Close() {
 	}
 	c.session.close()
 	c.wg.Wait()
-	if c.sim != nil {
-		c.sim.Close()
+	c.mu.Lock()
+	sim := c.sim
+	simOwned := c.simOwned
+	c.mu.Unlock()
+	if simOwned && sim != nil {
+		sim.Close()
 	}
 	c.store.close()
 	if c.targetLock != nil {

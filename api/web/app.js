@@ -57,7 +57,7 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='', replayFFTDispose=null, lastReplayMediaKey='';
@@ -361,6 +361,7 @@ async function readSetupSheets() {
 async function readVacuumAndTelemetry(includeRecordings = false, refreshVacuum = includeRecordings) {
   const tasks = [
     api('/telemetry?limit=180').then(t => { state.telemetry = t; }).catch(() => {}),
+    api('/twin/shadow').then(sw => { state.shadowTwin = sw; }).catch(() => {}),
   ];
   if (refreshVacuum || !state.vacuum || state.vacuum.cooldown_active) {
     tasks.push(api('/vacuum').then(v => { state.vacuum = v; }).catch(() => {}));
@@ -619,7 +620,7 @@ function runView() {
     ${vacuumPolicyView(state, {time})}
   </div>`;
   const historyJobs=(state.jobs||[]).toReversed().filter(j=>!isActiveJobState(j.state)&&j.state!=='ready'&&!['created','uploading','verifying','deleting'].includes(j.state));
-  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary, appliedCalibrations: state.appliedCalibrations, savedCalCount: state.savedCalibrationsCount});
+  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary, appliedCalibrations: state.appliedCalibrations, savedCalCount: state.savedCalibrationsCount, audioFilter: state.replayAudioFilter, audioNoiseReductionDB: state.replayAudioNoiseReductionDB});
   const mergedHistory=jobHistory(historyJobs, date, state.recordings, replay);
   if (activeJob) {
     return `<div class="run-cockpit is-cutting">
@@ -669,6 +670,147 @@ function toolsView() {
   const form=`<form id="tool-form"><p>Compare the installed setup with the tool and offset you expect. These values are never written to the machine.</p><div class="form-grid"><div><label for="expected-tool">Expected tool</label><input id="expected-tool" name="tool" type="number" min="0" max="999999" step="1" placeholder="e.g. 11" required></div><div><label for="expected-tlo">Expected TLO (mm, optional)</label><input id="expected-tlo" name="tlo" type="number" step="any" placeholder="e.g. −20.734"></div><div><label for="tolerance">Tolerance (mm)</label><input id="tolerance" name="tolerance" type="number" min="0.0001" max="1" step="any" value="0.002" required></div><div><label for="probe-type">Probe check</label><select id="probe-type" name="probe"><option value="">Tool and TLO only</option><option value="wired-touchplate">Wired Z probe (T0)</option><option value="wireless-probe">3D Touch Probe (T999990)</option></select></div></div><button type="submit" ${state.status?.connected?'':'disabled'}>Check expected setup</button></form>${c?`<div class="result ${c.passed?'':'failed'}"><strong>${c.passed?'Check passed':'Setup needs attention'}</strong>${list(c.problems)}</div>`:''}`;
   return `${tabs}<div class="grid equal"><div>${panel('Reported tool setup',summary)}</div><div>${panel('Compare expected setup',form)}</div></div>`;
 }
+function formatBacklashSummary(raw) {
+  if (raw == null) return '—';
+  if (typeof raw === 'number' && Number.isFinite(raw)) return `${raw.toFixed(3)} mm`;
+  if (Array.isArray(raw) && raw.length >= 3) {
+    return `X ${fmt(raw[0], 3)} · Y ${fmt(raw[1], 3)} · Z ${fmt(raw[2], 3)} mm`;
+  }
+  if (typeof raw === 'object') {
+    const entries = Object.entries(raw).filter(([, v]) => Number.isFinite(Number(v)));
+    if (entries.length) return entries.map(([k, v]) => `${k.toUpperCase()} ${Number(v).toFixed(3)}`).join(' · ') + ' mm';
+  }
+  return '—';
+}
+function machineFingerprintPanel() {
+  const fp = state.machineFingerprint;
+  const maxPWM = Number.isFinite(Number(fp?.max_spindle_pwm)) && Number(fp.max_spindle_pwm) > 0
+    ? Number(fp.max_spindle_pwm).toFixed(2)
+    : '0.90';
+  const curve = Array.isArray(fp?.no_load_pwm_curve) ? fp.no_load_pwm_curve : [];
+  const curveTargets = [7000, 10000, 12000];
+  let curveSummary = '7k / 10k / 12k RPM baseline';
+  if (curve.length) {
+    const picked = curveTargets.map(target => {
+      let best = null, bestDiff = Infinity;
+      for (const pt of curve) {
+        const diff = Math.abs((Number(pt.rpm) || 0) - target);
+        if (diff < bestDiff) { bestDiff = diff; best = pt; }
+      }
+      return best && bestDiff <= 1500 ? `${Math.round(target / 1000)}k: ${(Number(best.base_pwm || 0) * 100).toFixed(0)}%` : null;
+    }).filter(Boolean);
+    curveSummary = picked.length
+      ? picked.join(' · ')
+      : curve.slice(0, 3).map(pt => `${Math.round((Number(pt.rpm) || 0) / 1000)}k: ${(Number(pt.base_pwm || 0) * 100).toFixed(0)}%`).join(' · ');
+  }
+  const modes = Array.isArray(fp?.structural_modes) ? fp.structural_modes : [];
+  const modesSummary = modes.length
+    ? modes.slice(0, 3).map(m => `${Math.round(Number(m.freq_hz) || 0)} Hz${Number.isFinite(Number(m.damping_ratio)) && Number(m.damping_ratio) > 0 ? ` (ζ=${Number(m.damping_ratio).toFixed(2)})` : ''}`).join(' · ')
+    : 'None observed yet';
+  const driftVal = Number(fp?.thermal_drift_um_per_c);
+  const driftSummary = Number.isFinite(driftVal) && driftVal !== 0 ? `${driftVal.toFixed(2)} µm/°C` : '0.00 µm/°C';
+  const peakTemp = Number(fp?.observed_peak_temp_c);
+  const metaParts = [];
+  if (fp) {
+    metaParts.push(`${fp.recording_count || 0} recordings · ${fp.sample_count || 0} samples`);
+    if (Number.isFinite(Number(fp.torque_slope_pwm_per_w)) && Number(fp.torque_slope_pwm_per_w) > 0) {
+      metaParts.push(`Torque slope ${Number(fp.torque_slope_pwm_per_w).toFixed(4)} PWM/W`);
+    }
+    if (Number.isFinite(peakTemp) && peakTemp > 0) metaParts.push(`Peak temp ${peakTemp.toFixed(1)} °C`);
+    const backlash = formatBacklashSummary(fp.axis_backlash_mm);
+    if (backlash !== '—') metaParts.push(`Backlash ${backlash}`);
+    if (Number.isFinite(Number(fp.probe_repeatability_mm)) && Number(fp.probe_repeatability_mm) > 0) {
+      metaParts.push(`Probe ±${Number(fp.probe_repeatability_mm).toFixed(3)} mm`);
+    }
+    if (Number.isFinite(Number(fp.collar_tlo_repeatability_mm)) && Number(fp.collar_tlo_repeatability_mm) > 0) {
+      metaParts.push(`Collar TLO ±${Number(fp.collar_tlo_repeatability_mm).toFixed(3)} mm`);
+    }
+    if (fp.updated_at && !String(fp.updated_at).startsWith('0001-')) {
+      const ts = Date.parse(fp.updated_at);
+      if (Number.isFinite(ts) && ts > 0) metaParts.push(`Updated ${date(fp.updated_at)}`);
+    }
+  }
+  const body = `<p>Per-machine spindle PWM, thermal drift, and structural resonance profile fitted from completed flight recordings.</p>
+    <div class="twin-fp-grid">
+      <div class="twin-fp-kpi"><span class="fine">Max spindle PWM</span><strong class="mono">${esc(maxPWM)}</strong></div>
+      <div class="twin-fp-kpi"><span class="fine">No-load PWM curve</span><strong class="mono">${esc(curveSummary)}</strong></div>
+      <div class="twin-fp-kpi"><span class="fine">Structural modes</span><strong class="mono">${esc(modesSummary)}</strong></div>
+      <div class="twin-fp-kpi"><span class="fine">Thermal drift</span><strong class="mono">${esc(driftSummary)}</strong></div>
+    </div>
+    <p class="fine mono section-space">${metaParts.length ? esc(metaParts.join(' · ')) : 'Calibrate from flight recordings to fit this machine’s physical baseline.'}</p>`;
+  return `<section class="panel section-space" id="machine-fingerprint-panel" aria-labelledby="machine-fingerprint-title">
+    <div class="panel-head">
+      <h2 id="machine-fingerprint-title">Machine Twin Fingerprint</h2>
+      <div class="actions">
+        <button type="button" class="secondary" data-action="calibrate-fingerprint">Calibrate from Flight Recordings</button>
+      </div>
+    </div>
+    ${body}
+  </section>`;
+}
+function simulatorChaosTelemetryMarkup(sc) {
+  if (!sc) return '<p class="fine">Waiting for simulator state…</p>';
+  const halt = Number(sc.halt_code ?? sc.halt_reason) || 0;
+  const tloShift = Number(sc.tlo_shift_mm) || 0;
+  return `<div class="sim-chaos-telemetry-grid">
+    <div class="twin-fp-kpi"><span class="fine">True RPM</span><strong class="mono">${Math.round(Number(sc.spindle_true_rpm) || 0)} RPM</strong></div>
+    <div class="twin-fp-kpi"><span class="fine">LPF RPM</span><strong class="mono">${Math.round(Number(sc.spindle_filtered_rpm) || 0)} RPM</strong></div>
+    <div class="twin-fp-kpi"><span class="fine">PWM</span><strong class="mono">${((Number(sc.spindle_pwm) || 0) * 100).toFixed(0)}%</strong></div>
+    <div class="twin-fp-kpi"><span class="fine">Temp</span><strong class="mono">${Number(sc.spindle_temp_c || 0).toFixed(1)} °C</strong></div>
+    <div class="twin-fp-kpi"><span class="fine">Halt code</span><strong class="mono ${halt ? 'bad' : ''}">${halt ? `H:${halt}` : 'None (0)'}</strong></div>
+    ${Math.abs(tloShift) > 0.0005 ? `<div class="twin-fp-kpi"><span class="fine">TLO shift</span><strong class="mono warn">${tloShift >= 0 ? '+' : ''}${tloShift.toFixed(2)} mm</strong></div>` : ''}
+  </div>`;
+}
+function simulatorChaosPanel() {
+  if (state.status?.capability !== 'simulator') return '';
+  const sc = state.simulatorChaos || {};
+  const isCarvera = sc.profile === 'carvera-air-2.2.0c';
+  const curScale = Math.round(Number(sc.time_scale) || 1);
+  const coverOpen = !!sc.cover_open;
+  const estop = !!sc.emergency_stop;
+  const tloShift = Number(sc.tlo_shift_mm) || 0;
+  const scales = [1, 5, 20, 100];
+  return `<details id="sim-chaos-details" class="panel sim-chaos-panel section-space">
+    <summary class="sim-chaos-summary">
+      <span>Virtual Mill Digital Twin &amp; Chaos Lab</span>
+      <span class="badge warn no-wrap">Simulator only</span>
+    </summary>
+    <div class="sim-chaos-body">
+      <div class="sim-chaos-controls">
+        <div class="sim-chaos-group">
+          <span class="fine">Physics profile</span>
+          <div class="actions" role="group" aria-label="Simulator physics profile">
+            <button type="button" class="${!isCarvera ? 'is-selected-pill' : 'secondary'}" data-action="sim-set-fault" data-sim-field="profile" data-sim-value="" aria-pressed="${!isCarvera ? 'true' : 'false'}">Fast Unit</button>
+            <button type="button" class="${isCarvera ? 'is-selected-pill' : 'secondary'}" data-action="sim-set-fault" data-sim-field="profile" data-sim-value="carvera-air-2.2.0c" aria-pressed="${isCarvera ? 'true' : 'false'}">Carvera Air 2.2.0c</button>
+          </div>
+        </div>
+        <div class="sim-chaos-group">
+          <span class="fine">Time scale</span>
+          <div class="actions" role="group" aria-label="Simulator time scale">
+            ${scales.map(s => `<button type="button" class="${curScale === s ? 'is-selected-pill' : 'secondary'}" data-action="sim-set-fault" data-sim-field="time_scale" data-sim-value="${s}" aria-pressed="${curScale === s ? 'true' : 'false'}">${s}×</button>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div id="sim-chaos-telemetry" class="section-space">${simulatorChaosTelemetryMarkup(state.simulatorChaos)}</div>
+
+      <div class="sim-chaos-inject section-space">
+        <h3>Fault injection &amp; interlocks</h3>
+        <div class="actions">
+          <button type="button" class="secondary" data-action="sim-inject" data-kind="wifi_drop" data-duration-sec="12">Drop Wi-Fi (12 s)</button>
+          <button type="button" class="secondary" data-action="sim-inject" data-kind="h41_stall">Inject H:41 Stall</button>
+          <button type="button" class="secondary" data-action="sim-power-cycle">Power Cycle Mill</button>
+          <button type="button" class="secondary" data-action="sim-inject" data-kind="tlo_shift" data-delta-mm="0.30">Wrong Cutter (+0.30 mm TLO)</button>
+          <button type="button" class="secondary" data-action="sim-inject" data-kind="bogging" data-duration-sec="8">Bogging Overload</button>
+          <button type="button" class="secondary" data-action="sim-inject" data-kind="chatter" data-freq-hz="1450" data-duration-sec="6">Chatter Burst</button>
+          <button type="button" class="${coverOpen ? 'danger' : 'secondary'}" data-action="sim-set-fault" data-sim-field="cover_open" data-sim-value="${coverOpen ? 'false' : 'true'}" aria-pressed="${coverOpen ? 'true' : 'false'}">Cover Open: ${coverOpen ? 'On' : 'Off'}</button>
+          <button type="button" class="${estop ? 'danger' : 'secondary'}" data-action="sim-set-fault" data-sim-field="emergency_stop" data-sim-value="${estop ? 'false' : 'true'}" aria-pressed="${estop ? 'true' : 'false'}">E-Stop: ${estop ? 'Pressed' : 'Released'}</button>
+          ${Math.abs(tloShift) > 0.0005 ? '<button type="button" class="quiet" data-action="sim-set-fault" data-sim-field="tlo_shift_mm" data-sim-value="0">Reset TLO Shift</button>' : ''}
+        </div>
+      </div>
+    </div>
+  </details>`;
+}
 function configurationView() {
   const p=state.profile, configs=state.configurations, connected=!!state.status?.connected;
   const rows=['X','Y','Z'].map(axis=>{const l=p?.axes?.[axis];return [esc(axis),esc(l?.minimum_mm ?? 'Unknown'),esc(l?.maximum_mm ?? 'Unknown'),esc(l?.max_feed_mm_min ?? 'Unknown')];});
@@ -677,7 +819,7 @@ function configurationView() {
   const backups=table(['Captured','Firmware','Files','Actions'],[...configs].reverse().map(c=>[esc(date(c.captured_at)),esc(c.identity?.version),esc(c.files?.map(f=>f.local).join(', ')),`<div class="actions">${button('save-profile','Save profile',`data-id="${esc(c.id)}"`)}${button('show-config','Settings',`data-id="${esc(c.id)}"`)}</div>`]));
   const diff=`<form id="diff-form"><div class="form-grid"><div><label for="before">Before</label><select id="before" name="before">${options}</select></div><div><label for="after">After</label><select id="after" name="after">${options}</select></div></div><button type="submit" ${configs.length<2?'disabled':''}>Compare backups</button></form>${state.diff?`<p>Configuration content ${state.diff.content_changed?'changed':'is unchanged'}.</p>${state.diff.settings?.length?table(['Setting','Before','After'],state.diff.settings.map(s=>[esc(s.key),esc(s.before ?? 'Not set'),esc(s.after ?? 'Not set')])):'<p>No selected settings changed.</p>'}<p class="fine">${esc(state.diff.notes)}</p>`:''}`;
   const settings=state.selectedConfig || (p ? {settings:p.settings,id:p.configuration_id}:null);
-  return `<div class="grid equal"><div>${panel('Saved profile',profile)}${panel('Compare configuration',diff)}</div><div>${panel('Configuration backups',`<p>Selected SD files are stored privately on the daemon. Public reports show selected settings and hashes, without credentials.</p>${configs.length?backups:empty('No backups yet','Create your first snapshot of the machine configuration.')}`,button('backup','Take backup',connected?'':'disabled',''))}${settings?panel('Selected settings',`<p class="fine">Backup ${esc(settings.id)}</p>${table(['Setting','Value'],Object.entries(settings.settings||{}).sort().map(([k,v])=>[esc(k),esc(v)]))}`):''}</div></div>`;
+  return `<div class="grid equal"><div>${panel('Saved profile',profile)}${panel('Compare configuration',diff)}</div><div>${panel('Configuration backups',`<p>Selected SD files are stored privately on the daemon. Public reports show selected settings and hashes, without credentials.</p>${configs.length?backups:empty('No backups yet','Create your first snapshot of the machine configuration.')}`,button('backup','Take backup',connected?'':'disabled',''))}${settings?panel('Selected settings',`<p class="fine">Backup ${esc(settings.id)}</p>${table(['Setting','Value'],Object.entries(settings.settings||{}).sort().map(([k,v])=>[esc(k),esc(v)]))}`):''}</div></div>${machineFingerprintPanel()}${simulatorChaosPanel()}`;
 }
 function systemView() {
   const activeTab = state.subtabs.system || 'profile';
@@ -870,6 +1012,8 @@ function render() {
   if(pendantMdi) pendantMdi.open=drafts.get('pendant-mdi-details')===true || !!state.mdiResult;
   const fineSliders=$('#pendant-fine-sliders');
   if(fineSliders) fineSliders.open=drafts.get('pendant-fine-sliders')===true;
+  const simChaos=$('#sim-chaos-details');
+  if(simChaos) simChaos.open=drafts.get('sim-chaos-details')===true;
   for(const b of $('#content').querySelectorAll('button')) { if(state.busy && b.dataset.action!=='halt-machining') b.disabled=true; }
   $('#refresh').disabled=state.busy; updateLive(); syncCameraTimer(); syncGamepad();
   if(replayFFTDispose){replayFFTDispose();replayFFTDispose=null;}
@@ -883,6 +1027,7 @@ function render() {
       onPendingSeekConsumed() { state.pendingMediaSeek = null; },
       onSelectSegment(segIdx, sec, autoplay) {
         state.selectedMediaSeg = segIdx;
+        state.replayAudioNoiseReductionDB = null;
         state.pendingMediaSeek = { sec, autoplay };
         render();
       },
@@ -896,26 +1041,115 @@ function render() {
 }
 const authMediaURLs = new Map();
 function revokeAuthMediaURLs() {
-  for (const url of authMediaURLs.values()) URL.revokeObjectURL(url);
+  for (const entry of authMediaURLs.values()) {
+    const u = typeof entry === 'string' ? entry : entry?.url;
+    if (u) URL.revokeObjectURL(u);
+  }
   authMediaURLs.clear();
+}
+function updateReplayNoiseReductionBadge(loading = false) {
+  const badgeEl = $('#flight-media-nr-badge');
+  if (!badgeEl) return;
+  if (state.replayAudioFilter !== 'spindle') {
+    badgeEl.hidden = true;
+    badgeEl.textContent = '';
+    return;
+  }
+  if (loading) {
+    badgeEl.hidden = false;
+    badgeEl.className = 'badge neutral mono no-wrap';
+    badgeEl.textContent = 'Filtering…';
+    return;
+  }
+  if (state.replayAudioNoiseReductionDB === 'error') {
+    badgeEl.hidden = false;
+    badgeEl.className = 'badge warn no-wrap';
+    badgeEl.textContent = 'Filter failed';
+    return;
+  }
+  if (state.replayAudioNoiseReductionDB === 'raw-fallback') {
+    badgeEl.hidden = false;
+    badgeEl.className = 'badge warn no-wrap';
+    badgeEl.textContent = 'Raw video fallback · use Download WAV';
+    return;
+  }
+  const nr = Number(state.replayAudioNoiseReductionDB);
+  badgeEl.hidden = false;
+  badgeEl.className = 'badge good mono no-wrap';
+  badgeEl.textContent = Number.isFinite(nr) && nr > 0 ? `Vacuum −${nr.toFixed(1)} dB` : 'Filtered audio';
+}
+function applyMediaSourcePreservingPlayback(el, nextSrc) {
+  if (!el || !el.isConnected || !nextSrc) return;
+  if (el.getAttribute('src') === nextSrc) return;
+  const hadSrc = !!el.getAttribute('src');
+  const savedTime = hadSrc && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+  const wasPlaying = hadSrc && !el.paused && !el.ended;
+  if (hadSrc && (savedTime > 0.02 || wasPlaying)) {
+    const restore = () => {
+      if (!el.isConnected) return;
+      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : savedTime;
+      const target = Math.max(0, Math.min(dur, savedTime));
+      try {
+        if (Math.abs((el.currentTime || 0) - target) > 0.02) el.currentTime = target;
+      } catch { /* ignore seek error before buffer ready */ }
+      if (wasPlaying) el.play().catch(() => {});
+    };
+    el.addEventListener('loadedmetadata', restore, { once: true });
+  }
+  el.src = nextSrc;
 }
 function hydrateAuthMediaPlayers() {
   for (const el of document.querySelectorAll('#tele-replay-panel [data-auth-src]')) {
-    const path = el.dataset.authSrc;
+    let path = el.dataset.authSrc;
     if (!path) continue;
+    if (state.replayAudioFilter === 'spindle' && !path.includes('filter=spindle')) {
+      path += (path.includes('?') ? '&' : '?') + 'filter=spindle';
+      el.dataset.authSrc = path;
+    }
     if (authMediaURLs.has(path)) {
-      el.src = authMediaURLs.get(path);
+      const cached = authMediaURLs.get(path);
+      if (state.replayAudioFilter === 'spindle') {
+        state.replayAudioNoiseReductionDB = cached?.noiseReductionDB ?? null;
+        updateReplayNoiseReductionBadge(false);
+      }
+      applyMediaSourcePreservingPlayback(el, cached?.url || cached);
       continue;
     }
-    fetch(path, { headers: headers(), credentials: 'omit', redirect: 'error' })
-      .then(r => (r.ok ? r.blob() : null))
-      .then(blob => {
-        if (!blob) return;
-        const url = URL.createObjectURL(blob);
-        authMediaURLs.set(path, url);
-        if (el.isConnected) el.src = url;
+    if (state.replayAudioFilter === 'spindle') updateReplayNoiseReductionBadge(true);
+    const reqPath = path;
+    fetch(reqPath, { headers: headers(), credentials: 'omit', redirect: 'error' })
+      .then(async r => {
+        if (!r.ok) return null;
+        const filterHdr = r.headers.get('X-CNCdeck-Audio-Filter') || '';
+        const nrRaw = r.headers.get('X-CNCdeck-Noise-Reduction-DB');
+        const nrVal = nrRaw != null && nrRaw !== '' ? Number(nrRaw) : NaN;
+        const blob = await r.blob();
+        const nrMeta = filterHdr === 'raw-fallback' ? 'raw-fallback' : (Number.isFinite(nrVal) ? nrVal : null);
+        return { blob, noiseReductionDB: nrMeta };
       })
-      .catch(() => {});
+      .then(res => {
+        if (!res?.blob) {
+          if (state.replayAudioFilter === 'spindle') {
+            state.replayAudioNoiseReductionDB = 'error';
+            updateReplayNoiseReductionBadge(false);
+          }
+          return;
+        }
+        const url = URL.createObjectURL(res.blob);
+        authMediaURLs.set(reqPath, { url, noiseReductionDB: res.noiseReductionDB });
+        if (!el.isConnected || el.dataset.authSrc !== reqPath) return;
+        if (state.replayAudioFilter === 'spindle') {
+          state.replayAudioNoiseReductionDB = res.noiseReductionDB;
+          updateReplayNoiseReductionBadge(false);
+        }
+        applyMediaSourcePreservingPlayback(el, url);
+      })
+      .catch(() => {
+        if (state.replayAudioFilter === 'spindle') {
+          state.replayAudioNoiseReductionDB = 'error';
+          updateReplayNoiseReductionBadge(false);
+        }
+      });
   }
 }
 async function loadPage() {
@@ -950,11 +1184,18 @@ async function loadPage() {
       }
     }
     if(page==='system') {
-      await Promise.all([
+      const sysTasks = [
         api('/configuration').then(c => { state.configurations = c; }).catch(() => {}),
         optionalProfile().then(p => { state.profile = p; }).catch(() => {}),
         api('/firmware/operations').then(ops => { state.firmwareOperations = ops; }).catch(() => {}),
-      ]);
+        api('/twin/fingerprint').then(fp => { state.machineFingerprint = fp; }).catch(() => {}),
+      ];
+      if (state.status?.capability === 'simulator') {
+        sysTasks.push(api('/simulator/state').then(sc => { state.simulatorChaos = sc; }).catch(() => {}));
+      } else {
+        state.simulatorChaos = null;
+      }
+      await Promise.all(sysTasks);
     }
     if(page==='agent') await readAgentPage();
     if(page==='inspect') {
@@ -1688,6 +1929,39 @@ document.addEventListener('click',event=>{
     }
     return;
   }
+  if(action==='set-replay-audio-filter'){
+    const nextFilter = b.dataset.filter === 'spindle' ? 'spindle' : 'raw';
+    if (nextFilter === state.replayAudioFilter) return;
+    state.replayAudioFilter = nextFilter;
+    document.querySelectorAll('.flight-audio-toggle button[data-filter]').forEach(btn => {
+      const active = btn.dataset.filter === nextFilter;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+    const player = $('#flight-media-player');
+    const rawSrc = player?.dataset?.rawSrc || '';
+    if (player && rawSrc) {
+      if (nextFilter === 'spindle') {
+        const spindleUrl = rawSrc + (rawSrc.includes('?') ? '&' : '?') + 'filter=spindle';
+        player.dataset.authSrc = spindleUrl;
+        hydrateAuthMediaPlayers();
+      } else {
+        state.replayAudioNoiseReductionDB = null;
+        updateReplayNoiseReductionBadge(false);
+        if (authRequired) {
+          player.dataset.authSrc = rawSrc;
+          hydrateAuthMediaPlayers();
+        } else {
+          delete player.dataset.authSrc;
+          applyMediaSourcePreservingPlayback(player, rawSrc);
+        }
+      }
+    } else {
+      if (nextFilter === 'raw') state.replayAudioNoiseReductionDB = null;
+      updateReplayNoiseReductionBadge(false);
+    }
+    return;
+  }
   if(action==='download-debug-bundle'||action==='download-flight-mp4'||action==='download-flight-wav'){
     const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
     if(!jobId || b.disabled) return;
@@ -1710,8 +1984,12 @@ document.addEventListener('click',event=>{
           notify(`Downloaded debug bundle for ${state.selectedRecording?.job_name || jobId}.`);
         }else{
           const isVideo=action==='download-flight-mp4';
+          const isFilteredWav=!isVideo && state.replayAudioFilter==='spindle';
           const segIdx=Number(b.dataset.segIndex);
-          const query=Number.isInteger(segIdx) && segIdx>=0 ? `?seg=${encodeURIComponent(segIdx)}` : '';
+          const params=new URLSearchParams();
+          if(Number.isInteger(segIdx) && segIdx>=0) params.set('seg', String(segIdx));
+          if(isFilteredWav) params.set('filter', 'spindle');
+          const query=params.toString() ? `?${params.toString()}` : '';
           const endpoint=isVideo?'video':'audio';
           const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/${endpoint}${query}`,{headers:headers(),credentials:'omit',redirect:'error'});
           if(!res.ok){
@@ -1723,7 +2001,8 @@ document.addEventListener('click',event=>{
           const url=URL.createObjectURL(blob), a=document.createElement('a');
           const seg=Number.isInteger(segIdx) && segIdx>=0 ? (state.selectedRecording?.media?.segments||[]).find(s=>s.index===segIdx) : null;
           const segFile=isVideo?seg?.video_file:seg?.audio_file;
-          const baseName=segFile ? segFile.split('/').at(-1) : `cncdeck-${isVideo ? 'video' : 'audio'}-${jobId}.${isVideo ? 'mp4' : 'wav'}`;
+          let baseName=segFile ? segFile.split('/').at(-1) : `cncdeck-${isVideo ? 'video' : (isFilteredWav ? 'filtered' : 'audio')}-${jobId}.${isVideo ? 'mp4' : 'wav'}`;
+          if(isFilteredWav && segFile) baseName=baseName.replace(/\.wav$/i, '') + '-filtered.wav';
           a.href=url; a.download=baseName; a.click();
           setTimeout(()=>URL.revokeObjectURL(url),2000);
           notify(`Downloaded ${baseName}.`);
@@ -1751,7 +2030,7 @@ document.addEventListener('click',event=>{
   }
   if(action==='show-config') {state.selectedConfig=state.configurations.find(c=>c.id===b.dataset.id);render();return;}
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
-  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;state.selectedMediaSeg=0;state.pendingMediaSeek=null;revokeAuthMediaURLs();render();return;}
+  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;state.selectedMediaSeg=0;state.pendingMediaSeek=null;state.replayAudioFilter='raw';state.replayAudioNoiseReductionDB=null;revokeAuthMediaURLs();render();return;}
   if(action==='export-fai-csv'||action==='export-fai-md') {
     const rep=(state.faiReports||[]).find(r=>r.id===b.dataset.reportId);
     if(!rep) return;
@@ -2076,6 +2355,8 @@ document.addEventListener('click',event=>{
       state.selectedRecording=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}`);
       state.selectedMediaSeg=state.selectedRecording?.media?.segments?.[0]?.index ?? 0;
       state.pendingMediaSeek=null;
+      state.replayAudioFilter='raw';
+      state.replayAudioNoiseReductionDB=null;
       state.scrollToReplay=true;
       if(state.postRunReport?.job_id!==jobId) state.postRunReport=null;
     }
@@ -2127,6 +2408,41 @@ document.addEventListener('click',event=>{
       state.status=await api('/status');
       notify('Feed hold (!) sent.');
     }
+    if(action==='calibrate-fingerprint'){
+      state.machineFingerprint=await api('/twin/fingerprint/calibrate','POST',{});
+      notify('Machine twin fingerprint calibrated from flight recordings.');
+    }
+    if(action==='sim-set-fault' && state.status?.capability==='simulator'){
+      const field=b.dataset.simField;
+      const rawVal=b.dataset.simValue;
+      const body={};
+      if(field==='profile') body.profile=String(rawVal ?? '');
+      else if(field==='time_scale') body.time_scale=Number(rawVal);
+      else if(field==='cover_open') body.cover_open=rawVal==='true';
+      else if(field==='emergency_stop') body.emergency_stop=rawVal==='true';
+      else if(field==='tlo_shift_mm') body.tlo_shift_mm=Number(rawVal);
+      const res=await api('/simulator/faults','POST',body);
+      state.simulatorChaos=(res && typeof res==='object' && 'spindle_true_rpm' in res) ? res : await api('/simulator/state').catch(()=>state.simulatorChaos);
+      state.status=await api('/status').catch(()=>state.status);
+      notify(`Updated simulator ${field.replaceAll('_',' ')}.`);
+    }
+    if(action==='sim-inject' && state.status?.capability==='simulator'){
+      const kind=b.dataset.kind;
+      const body={kind};
+      if(b.dataset.durationSec!=null) body.duration_sec=Number(b.dataset.durationSec);
+      if(b.dataset.freqHz!=null) body.freq_hz=Number(b.dataset.freqHz);
+      if(b.dataset.deltaMm!=null) body.delta_mm=Number(b.dataset.deltaMm);
+      const res=await api('/simulator/inject','POST',body);
+      state.simulatorChaos=(res && typeof res==='object' && 'spindle_true_rpm' in res) ? res : await api('/simulator/state').catch(()=>state.simulatorChaos);
+      state.status=await api('/status').catch(()=>state.status);
+      notify(`Injected simulator fault: ${kind.replaceAll('_',' ')}.`);
+    }
+    if(action==='sim-power-cycle' && state.status?.capability==='simulator'){
+      const res=await api('/simulator/power-cycle','POST',{});
+      state.simulatorChaos=(res && typeof res==='object' && 'spindle_true_rpm' in res) ? res : await api('/simulator/state').catch(()=>state.simulatorChaos);
+      state.status=await api('/status').catch(()=>state.status);
+      notify('Power-cycled virtual mill.');
+    }
     if(action==='pendant-resume'){
       await api('/control/resume','POST');
       state.status=await api('/status');
@@ -2149,6 +2465,16 @@ document.addEventListener('toggle',event=>{
   if(detail.id==='pendant-fine-sliders'){
     drafts.set('pendant-fine-sliders',detail.open);
   }
+  if(detail.id==='sim-chaos-details'){
+    drafts.set('sim-chaos-details',detail.open);
+    if(detail.open && state.status?.capability==='simulator'){
+      api('/simulator/state').then(sc=>{
+        state.simulatorChaos=sc;
+        const host=$('#sim-chaos-telemetry');
+        if(host) host.innerHTML=simulatorChaosTelemetryMarkup(sc);
+      }).catch(()=>{});
+    }
+  }
   if(detail.id==='tool-import-panel'){
     state.toolImportOpen=detail.open;
   }
@@ -2162,7 +2488,7 @@ document.addEventListener('change',event=>{
   }
   if(t.id==='flight-media-op-select'){
     const idx=Number(t.value);
-    if(Number.isInteger(idx) && idx>=0) { state.selectedMediaSeg=idx; state.pendingMediaSeek=null; render(); }
+    if(Number.isInteger(idx) && idx>=0) { state.selectedMediaSeg=idx; state.replayAudioNoiseReductionDB=null; state.pendingMediaSeek=null; render(); }
     return;
   }
   if(t.id==='chatter-flutes') t.dataset.userEdited='1';
@@ -2448,6 +2774,13 @@ async function poll() {
     } else if(!state.busy) {
       const tasks=[];
       if(cutterActive) tasks.push(readMachine(false).catch(()=>{}));
+      if(state.page==='system' && state.subtabs.system==='profile' && state.status?.capability==='simulator' && $('#sim-chaos-details')?.open){
+        tasks.push(api('/simulator/state').then(sc=>{
+          state.simulatorChaos=sc;
+          const host=$('#sim-chaos-telemetry');
+          if(host) host.innerHTML=simulatorChaosTelemetryMarkup(sc);
+        }).catch(()=>{}));
+      }
       if((state.jobs||[]).some(j=>isActiveJobState(j.state))) {
         tasks.push(
           api('/jobs').then(j=>{if(Array.isArray(j))state.jobs=j;}).catch(()=>{}),

@@ -704,6 +704,68 @@ function watchdogHeaderSummary(tele) {
   return { cls, text };
 }
 
+function shadowTwinBadgeInfo(shadow) {
+  if (!shadow || !shadow.active) {
+    return { active: false, cls: 'badge no-wrap', text: '', title: '' };
+  }
+  const sigmaNum = Number(shadow.divergence_sigma);
+  const sigma = Number.isFinite(sigmaNum) ? sigmaNum.toFixed(1) : '0.0';
+  const reason = String(shadow.anomaly_reason || '').trim();
+  const status = String(shadow.status || 'in_sync');
+  const expLoad = Number.isFinite(Number(shadow.expected_load_pct)) ? Math.round(Number(shadow.expected_load_pct)) : null;
+  const measLoad = Number.isFinite(Number(shadow.measured_load_pct)) ? Math.round(Number(shadow.measured_load_pct)) : null;
+  const titleParts = [];
+  if (shadow.line_number > 0) titleParts.push(`Line ${shadow.line_number}`);
+  if (expLoad != null && measLoad != null) titleParts.push(`Expected ${expLoad}% vs measured ${measLoad}% load`);
+  if (Number.isFinite(Number(shadow.expected_power_w)) && Number(shadow.expected_power_w) > 0) {
+    titleParts.push(`Est. ${Math.round(Number(shadow.expected_power_w))} W`);
+  }
+  const title = titleParts.join(' · ');
+  const reasonLabels = {
+    acoustic_rpm_bogging: 'RPM bogging',
+    unexpected_high_load_chip_pack_or_dull_tool: 'High load / dull tool',
+    unexpected_air_cut_broken_or_short_tool: 'Air cut / broken tool',
+  };
+  const shortReason = reason ? (reasonLabels[reason] || reason.replaceAll('_', ' ')) : '';
+  const fullTitle = [title, shortReason && shortReason !== reason ? shortReason : (reason || '')].filter(Boolean).join(' · ');
+  if (status === 'idle') {
+    return {
+      active: true,
+      cls: 'badge neutral no-wrap',
+      text: 'Shadow: Armed',
+      title: fullTitle || 'Waiting for active cutting telemetry',
+    };
+  }
+  if (status === 'divergent') {
+    return {
+      active: true,
+      cls: 'badge bad no-wrap',
+      text: shortReason ? `Shadow: Divergence (${sigma}σ · ${shortReason})` : `Shadow: Divergence (${sigma}σ)`,
+      title: fullTitle,
+    };
+  }
+  if (status === 'elevated') {
+    return {
+      active: true,
+      cls: 'badge warn no-wrap',
+      text: `Shadow: Elevated (${sigma}σ)`,
+      title: fullTitle,
+    };
+  }
+  return {
+    active: true,
+    cls: 'badge no-wrap',
+    text: `Shadow: In sync (${sigma}σ)`,
+    title: fullTitle,
+  };
+}
+
+function shadowTwinBadgeMarkup(shadow) {
+  const info = shadowTwinBadgeInfo(shadow);
+  const titleAttr = info.title ? ` title="${esc(info.title)}"` : '';
+  return `<span id="tele-shadow-badge" class="${info.cls}"${titleAttr}${info.active ? '' : ' hidden'}>${esc(info.text)}</span>`;
+}
+
 export function updateTelemetryCharts(state, timeFn) {
   const host = document.getElementById('tele-charts-live');
   if (host) host.innerHTML = telemetryChartsMarkup(state, 'live');
@@ -711,6 +773,15 @@ export function updateTelemetryCharts(state, timeFn) {
   if (badge) {
     const count = state.telemetry?.samples?.length || 0;
     badge.textContent = `${count} samples`;
+  }
+  const shadowBadge = document.getElementById('tele-shadow-badge');
+  if (shadowBadge) {
+    const info = shadowTwinBadgeInfo(state.shadowTwin);
+    shadowBadge.hidden = !info.active;
+    shadowBadge.className = info.cls;
+    shadowBadge.textContent = info.text;
+    if (info.title) shadowBadge.title = info.title;
+    else shadowBadge.removeAttribute('title');
   }
   const wdBadge = document.getElementById('tele-watchdog-badge');
   if (wdBadge) {
@@ -958,7 +1029,7 @@ function resolveReplayAcousticContext(selectedRec, activeSeg, toolLibrary) {
   return { rpm, flutes, toothHz, peakChatterHz, peakChatterIndex };
 }
 
-function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, toolLibrary = []) {
+function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, toolLibrary = [], audioFilter = 'raw', audioNoiseReductionDB = null) {
   const media = selectedRec?.media;
   if (!media || (!(media.video_bytes > 0) && !(media.audio_bytes > 0))) return '';
   const jobId = encodeURIComponent(selectedRec.job_id);
@@ -971,8 +1042,12 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
   const segQuery = isSplit ? `?seg=${encodeURIComponent(activeSegIdx)}` : '';
   const hasVid = isSplit ? !!(activeSeg?.video_bytes > 0) : !!(media.video_bytes > 0);
   const hasAud = isSplit ? !!(activeSeg?.audio_bytes > 0) : !!(media.audio_bytes > 0);
-  const vidUrl = `/telemetry/recordings/${jobId}/video${segQuery}`;
-  const audUrl = `/telemetry/recordings/${jobId}/audio${segQuery}`;
+  const isSpindle = audioFilter === 'spindle';
+  const filterSuffix = segQuery ? '&filter=spindle' : '?filter=spindle';
+  const rawVidUrl = `/telemetry/recordings/${jobId}/video${segQuery}`;
+  const rawAudUrl = `/telemetry/recordings/${jobId}/audio${segQuery}`;
+  const vidUrl = isSpindle ? `${rawVidUrl}${filterSuffix}` : rawVidUrl;
+  const audUrl = isSpindle ? `${rawAudUrl}${filterSuffix}` : rawAudUrl;
   const ac = resolveReplayAcousticContext(selectedRec, activeSeg, toolLibrary);
 
   const badges = [];
@@ -1001,21 +1076,47 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
       </div>`
     : '';
 
+  const useBlobFetch = useAuthBlob || isSpindle;
   const mediaElement = hasVid
-    ? `<video id="flight-media-player" class="flight-video-player" controls preload="metadata" ${useAuthBlob ? `data-auth-src="${esc(vidUrl)}"` : `src="${esc(vidUrl)}"`}></video>`
-    : `<audio id="flight-media-player" class="flight-audio-player" controls preload="metadata" ${useAuthBlob ? `data-auth-src="${esc(audUrl)}"` : `src="${esc(audUrl)}"`}></audio>`;
+    ? `<video id="flight-media-player" class="flight-video-player" controls preload="metadata" data-raw-src="${esc(rawVidUrl)}" ${useBlobFetch ? `data-auth-src="${esc(vidUrl)}"` : `src="${esc(vidUrl)}"`}></video>`
+    : `<audio id="flight-media-player" class="flight-audio-player" controls preload="metadata" data-raw-src="${esc(rawAudUrl)}" ${useBlobFetch ? `data-auth-src="${esc(audUrl)}"` : `src="${esc(audUrl)}"`}></audio>`;
 
   const playerLabel = hasVid
     ? `Webcam + mic video${activeSeg?.video_file ? ` · <span class="mono">${esc(activeSeg.video_file)}</span>` : ''}`
     : `Microphone audio${activeSeg?.audio_file ? ` · <span class="mono">${esc(activeSeg.audio_file)}</span>` : ''}`;
+
+  let nrCls = 'badge good mono no-wrap';
+  let nrText = '';
+  if (isSpindle) {
+    if (audioNoiseReductionDB === 'error') {
+      nrCls = 'badge warn no-wrap';
+      nrText = 'Filter failed';
+    } else if (audioNoiseReductionDB === 'raw-fallback') {
+      nrCls = 'badge warn no-wrap';
+      nrText = 'Raw video fallback · use Download WAV';
+    } else if (Number.isFinite(Number(audioNoiseReductionDB)) && Number(audioNoiseReductionDB) > 0) {
+      nrText = `Vacuum −${Number(audioNoiseReductionDB).toFixed(1)} dB`;
+    } else {
+      nrText = 'Filtered audio';
+    }
+  }
+  const audioToggle = hasAud
+    ? `<div class="flight-audio-filter-group">
+        <div class="flight-audio-toggle" role="group" aria-label="Replay audio filter">
+          <button type="button" class="quiet${!isSpindle ? ' is-active' : ''}" data-action="set-replay-audio-filter" data-filter="raw" aria-pressed="${!isSpindle ? 'true' : 'false'}">Audio (Raw)</button>
+          <button type="button" class="quiet${isSpindle ? ' is-active' : ''}" data-action="set-replay-audio-filter" data-filter="spindle" aria-pressed="${isSpindle ? 'true' : 'false'}">Audio (Filtered)</button>
+        </div>
+        <span id="flight-media-nr-badge" class="${nrCls}"${nrText ? '' : ' hidden'}>${esc(nrText)}</span>
+      </div>`
+    : '';
 
   const downloadButtons = [
     hasVid ? `<button type="button" class="quiet" data-action="download-flight-mp4" data-job-id="${esc(selectedRec.job_id)}" data-seg-index="${esc(activeSegIdx)}">Download MP4</button>` : '',
     hasAud ? `<button type="button" class="quiet" data-action="download-flight-wav" data-job-id="${esc(selectedRec.job_id)}" data-seg-index="${esc(activeSegIdx)}">Download WAV</button>` : '',
   ].filter(Boolean).join('');
 
-  const controlsRow = (opSelector || downloadButtons)
-    ? `<div class="flight-media-controls">${opSelector}${downloadButtons ? `<div class="actions">${downloadButtons}</div>` : ''}</div>`
+  const controlsRow = (opSelector || audioToggle || downloadButtons)
+    ? `<div class="flight-media-controls">${opSelector}${audioToggle}${downloadButtons ? `<div class="actions">${downloadButtons}</div>` : ''}</div>`
     : '';
 
   return `<div class="flight-media-box section-space" id="flight-media-panel">
@@ -1679,7 +1780,7 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
   };
 }
 
-export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null, selectedMediaSeg = 0, useAuthBlob = false, toolLibrary = [], appliedCalibrations = null, savedCalCount = null }) {
+export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null, selectedMediaSeg = 0, useAuthBlob = false, toolLibrary = [], appliedCalibrations = null, savedCalCount = null, audioFilter = 'raw', audioNoiseReductionDB = null }) {
   if (!selectedRec) return '';
   const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
   const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
@@ -1707,7 +1808,7 @@ export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport 
       </div>
     </div>
     ${recSamples.length ? `<div class="tele-replay-scrubbar"><span class="fine">${esc(scrubHint)}</span><span class="badge neutral mono no-wrap" id="replay-scrub-readout">—</span></div>${telemetryChartsMarkup(replayState, 'replay', replayTimeline)}` : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
-    ${recordedMediaMarkup(selectedRec, selectedMediaSeg, useAuthBlob, toolLibrary)}
+    ${recordedMediaMarkup(selectedRec, selectedMediaSeg, useAuthBlob, toolLibrary, audioFilter, audioNoiseReductionDB)}
     ${activeReport ? postRunScorecardMarkup(activeReport, { appliedCalibrations, savedCalCount, acousticSamples: selectedRec.acoustic_samples || [] }) : ''}
     ${recAlerts.length ? `<div class="section-space">${telemetryAlertsMarkup(replayState, time, 'Recorded flight watchdog alerts')}</div>` : ''}
   </div>`;
@@ -1731,6 +1832,7 @@ export function telemetryPanelView(state, { time }) {
         <p class="tele-sub">Real-time spindle RPM, load, thermal trend, feed override, and stall protection.</p>
       </div>
       <div class="actions">
+        ${shadowTwinBadgeMarkup(state.shadowTwin)}
         <span id="tele-watchdog-badge" class="badge ${wdInfo.cls}">${esc(wdInfo.text)}</span>
         <span id="tele-sample-count" class="badge neutral">${(tele.samples || []).length} samples</span>
       </div>

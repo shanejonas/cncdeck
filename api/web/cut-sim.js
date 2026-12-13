@@ -308,6 +308,9 @@ export function mountCutSimInspector(root, ctx) {
   let simResult = null;
   let optiResult = null;
   let optiPhase = 'after'; // 'before' | 'after'
+  let gauntletResult = null;
+  let paretoResult = null;
+  let appliedParetoId = '';
   let op2Result = null;
   let op2Stage = 'op2'; // 'op2' | 'flipped' | 'op1'
   let activeTab = 'cut'; // 'cut' | 'transform' | 'optipath' | 'op2'
@@ -450,6 +453,17 @@ export function mountCutSimInspector(root, ctx) {
 
           <div id="ws-cutsim-warnings"></div>
         </div>
+
+        <div class="ws-twin-card" id="ws-gauntlet-section">
+          <div class="ws-twin-card-head">
+            <div>
+              <h3>Pre-Flight Dress Rehearsal</h3>
+              <p class="fine">Stress-test against tool wear, stock/TLO shift, and mid-cut restart scenarios.</p>
+            </div>
+            <button type="button" class="secondary" id="ws-gauntlet-run">Dress Rehearsal (Gauntlet)</button>
+          </div>
+          <div id="ws-gauntlet-results" hidden></div>
+        </div>
       </div>
 
       <div class="ws-sim-pane" data-sim-pane="transform" hidden>
@@ -534,10 +548,12 @@ export function mountCutSimInspector(root, ctx) {
 
         <div class="actions ws-sim-primary-actions">
           <button type="button" id="ws-cutsim-optimize">OptiPath Optimize Feeds</button>
+          <button type="button" class="secondary" id="ws-pareto-run">Pareto &amp; Stability Lobes</button>
           <button type="button" class="secondary" id="ws-cutsim-export-stl">Machined STL</button>
         </div>
 
         <div id="ws-optipath-box" hidden></div>
+        <div id="ws-pareto-box" hidden></div>
       </div>
 
       <div class="ws-sim-pane" data-sim-pane="op2" hidden>
@@ -997,6 +1013,168 @@ export function mountCutSimInspector(root, ctx) {
     `;
   }
 
+  function renderGauntletCard() {
+    const box = $('#ws-gauntlet-results');
+    if (!box) return;
+    if (!gauntletResult) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const g = gauntletResult;
+    const total = Number(g.total_scenarios) || 0;
+    const passed = Number(g.passed_scenarios) || 0;
+    const rate = Number.isFinite(Number(g.survival_rate_pct)) ? Number(g.survival_rate_pct) : (total > 0 ? (passed / total) * 100 : 0);
+    const verdictRaw = String(g.verdict || '').toLowerCase();
+    const verdictLabel = verdictRaw === 'ready'
+      ? 'Ready'
+      : verdictRaw === 'blocked'
+        ? 'Blocked'
+        : 'Review warnings';
+    const verdictCls = verdictRaw === 'ready' ? 'good' : verdictRaw === 'blocked' ? 'bad' : 'warn';
+    const restartOk = Number(g.restartable_count) || 0;
+    const restartTested = Number(g.restart_tested_count) || 0;
+    const worstForce = Number(g.worst_peak_force_n) || 0;
+    const worstPower = Number(g.worst_peak_power_w) || 0;
+    const worstDeflUm = (Number(g.worst_deflection_mm) || 0) * 1000;
+    const durMs = Number(g.duration_ms) || 0;
+    const topRisks = Array.isArray(g.top_risks) ? g.top_risks.filter(Boolean) : [];
+    const scenarios = Array.isArray(g.scenarios) ? g.scenarios : [];
+
+    const riskMarkup = topRisks.length
+      ? `<ul class="ws-cutsim-warn-list ws-twin-risks">${topRisks.map(r => `<li class="${verdictRaw === 'blocked' ? 'is-error' : 'is-warn'}">${esc(r)}</li>`).join('')}</ul>`
+      : '<div class="ws-note good">All dress-rehearsal stress scenarios stayed within Carvera Air limits.</div>';
+
+    const scenarioCards = scenarios.map(sc => {
+      const deflUm = (Number(sc.deflection_mm) || 0) * 1000;
+      const crit = Array.isArray(sc.critical_warnings) ? sc.critical_warnings.length : (Number(sc.critical_warnings) || 0);
+      return `<div class="ws-gauntlet-row">
+        <div class="ws-gauntlet-row-head">
+          <div>
+            <strong>${esc(sc.name || 'Scenario')}</strong>
+            ${sc.perturbation ? `<div class="fine mono">${esc(sc.perturbation)}</div>` : ''}
+          </div>
+          <div class="ws-pareto-badges">
+            ${crit > 0 ? `<span class="badge bad no-wrap">${crit} crit</span>` : ''}
+            <span class="badge ${sc.passed ? 'good' : 'bad'} no-wrap">${sc.passed ? 'Pass' : 'Fail'}</span>
+          </div>
+        </div>
+        <div class="ws-pareto-metrics mono">
+          <span><strong>${Number(sc.peak_power_w || 0).toFixed(0)} W</strong> power</span>
+          <span><strong>${Number(sc.peak_force_n || 0).toFixed(1)} N</strong> force</span>
+          <span><strong>${deflUm.toFixed(1)} µm</strong> defl</span>
+        </div>
+        ${sc.summary ? `<p class="fine ws-gauntlet-note">${esc(sc.summary)}</p>` : ''}
+      </div>`;
+    }).join('');
+
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="ws-gauntlet-scorecard">
+        <div class="ws-twin-summary-row">
+          <span class="badge ${verdictCls} no-wrap">${esc(verdictLabel)}</span>
+          <span class="badge neutral mono no-wrap">Survived ${passed} / ${total} (${Math.round(rate)}%)</span>
+          ${restartTested > 0 ? `<span class="badge ${restartOk === restartTested ? 'good' : 'warn'} mono no-wrap">Restartable ${restartOk} / ${restartTested}</span>` : ''}
+          ${durMs > 0 ? `<span class="fine mono no-wrap">${Math.round(durMs)} ms</span>` : ''}
+        </div>
+        <div class="ws-cutsim-kpis ws-cutsim-kpis-sidebar">
+          <div class="ws-cutsim-kpi${worstForce >= 28 ? ' tone-bad' : worstForce >= 18 ? ' tone-warn' : ' tone-good'}">
+            <span class="ws-cutsim-kpi-label">Worst Force</span>
+            <strong class="ws-cutsim-kpi-val">${worstForce.toFixed(1)} N</strong>
+            <small>Across ${total} runs</small>
+          </div>
+          <div class="ws-cutsim-kpi${worstPower >= 180 ? ' tone-bad' : worstPower >= 120 ? ' tone-warn' : ' tone-good'}">
+            <span class="ws-cutsim-kpi-label">Worst Power</span>
+            <strong class="ws-cutsim-kpi-val">${worstPower.toFixed(0)} W</strong>
+            <small>200 W Carvera Air</small>
+          </div>
+          <div class="ws-cutsim-kpi${worstDeflUm >= 40 ? ' tone-bad' : worstDeflUm >= 25 ? ' tone-warn' : ' tone-good'}">
+            <span class="ws-cutsim-kpi-label">Worst Deflection</span>
+            <strong class="ws-cutsim-kpi-val">${worstDeflUm.toFixed(1)} µm</strong>
+            <small>Cantilever worst case</small>
+          </div>
+        </div>
+        ${riskMarkup}
+        ${scenarios.length ? `<details class="ws-twin-details"><summary>Scenario breakdown (${scenarios.length})</summary><div class="ws-gauntlet-list">${scenarioCards}</div></details>` : ''}
+      </div>
+    `;
+  }
+
+  function renderParetoCard() {
+    const box = $('#ws-pareto-box');
+    if (!box) return;
+    if (!paretoResult) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const candidates = Array.isArray(paretoResult.candidates) ? paretoResult.candidates : [];
+    const recId = paretoResult.recommended_id || '';
+    const advice = String(paretoResult.summary || paretoResult.stability_advice || '').trim();
+
+    const cards = candidates.map(c => {
+      const isRec = recId && c.id === recId;
+      const isApplied = !!(appliedParetoId && appliedParetoId === c.id && appliedTransforms.includes('Pareto'));
+      const savings = Number(c.time_savings_pct);
+      const savingsLabel = !Number.isFinite(savings) || Math.abs(savings) < 0.05
+        ? 'Baseline'
+        : savings > 0
+          ? `−${savings.toFixed(1)}% time`
+          : `+${Math.abs(savings).toFixed(1)}% time`;
+      const savingsCls = Number.isFinite(savings) && savings > 0.5 ? 'good' : 'neutral';
+      const deflUm = (Number(c.peak_deflection_mm) || 0) * 1000;
+      const warns = Number(c.warning_count) || 0;
+      const crits = Number(c.critical_warning_count) || 0;
+      const margin = Number(c.stability_margin);
+      const desc = String(c.tradeoff_summary || c.description || c.summary || '').trim();
+      const tunedEntries = c.tuned_rpms && typeof c.tuned_rpms === 'object'
+        ? Object.entries(c.tuned_rpms).filter(([, rpm]) => Number(rpm) > 0)
+        : [];
+      const tunedText = tunedEntries.length
+        ? tunedEntries.map(([t, rpm]) => `T${t} ${Math.round(Number(rpm))}`).join(', ')
+        : (Number(c.recommended_rpm) > 0 ? String(Math.round(Number(c.recommended_rpm))) : '');
+
+      return `<div class="ws-pareto-item${isRec ? ' is-recommended' : ''}">
+        <div class="ws-pareto-item-head">
+          <div>
+            <strong>${esc(c.label || c.id)}</strong>
+            ${desc ? `<p class="fine">${esc(desc)}</p>` : ''}
+          </div>
+          <div class="ws-pareto-badges">
+            ${isRec ? '<span class="badge good no-wrap">Recommended</span>' : (c.pareto_optimal ? '<span class="badge neutral no-wrap">Pareto</span>' : '')}
+            <span class="badge ${savingsCls} mono no-wrap">${esc(savingsLabel)}</span>
+          </div>
+        </div>
+        <div class="ws-pareto-metrics mono">
+          <span><strong>${esc(formatDuration(c.cycle_time_sec))}</strong> cycle</span>
+          <span><strong>${Number(c.peak_force_n || 0).toFixed(1)} N</strong> force</span>
+          <span><strong>${Number(c.peak_power_w || 0).toFixed(0)} W</strong> power</span>
+          <span><strong>${deflUm.toFixed(1)} µm</strong> defl</span>
+          ${tunedText ? `<span><strong>${esc(tunedText)}</strong> RPM</span>` : ''}
+          ${Number.isFinite(margin) && margin > 0 ? `<span><strong>${margin.toFixed(2)}×</strong> margin</span>` : ''}
+          ${warns > 0 ? `<span class="${crits > 0 ? 'bad' : 'warn'}">${warns} warn${crits > 0 ? ` (${crits} crit)` : ''}</span>` : '<span class="good">0 warnings</span>'}
+        </div>
+        <div class="actions ws-pareto-actions">
+          <button type="button" class="${isApplied ? 'quiet' : 'secondary'}" data-pareto-apply="${esc(c.id)}" ${!c.optimized_program || isApplied ? 'disabled' : ''}>${isApplied ? 'Applied ✓' : 'Apply Candidate'}</button>
+        </div>
+      </div>`;
+    }).join('');
+
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="ws-optipath-card ws-pareto-card">
+        <div class="ws-optipath-head">
+          <div>
+            <h3>Pareto CAM Evolution &amp; Stability Lobes</h3>
+            <span class="fine">Trade-off candidates ranked across cycle time, cutting force, deflection, and chatter margin.</span>
+          </div>
+        </div>
+        ${advice ? `<div class="ws-note ws-pareto-advice">${esc(advice)}</div>` : ''}
+        ${candidates.length ? `<div class="ws-pareto-grid">${cards}</div>` : '<p class="fine">No Pareto candidates were generated for this program.</p>'}
+      </div>
+    `;
+  }
+
   function renderOp2Results() {
     const box = $('#ws-op2-results');
     if (!box) return;
@@ -1262,7 +1440,7 @@ export function mountCutSimInspector(root, ctx) {
       return;
     }
     if (!originalProgramText.trim()) originalProgramText = curText;
-    if (!preOptiProgramText.trim() && !appliedTransforms.includes('OptiPath')) {
+    if (!preOptiProgramText.trim() && !appliedTransforms.includes('OptiPath') && !appliedTransforms.includes('Pareto')) {
       preOptiProgramText = curText;
     }
     const gcode = (preOptiProgramText.trim() || originalProgramText.trim() || curText);
@@ -1303,6 +1481,85 @@ export function mountCutSimInspector(root, ctx) {
       const hBtn = ctx.hudEl?.querySelector('#ws-hud-optimize');
       if (pBtn) { pBtn.disabled = false; pBtn.textContent = 'OptiPath Optimize Feeds'; }
       if (hBtn) { hBtn.disabled = false; hBtn.textContent = 'OptiPath Optimize'; }
+    }
+  }
+
+  async function runGauntlet() {
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const program = ensureProgramText();
+    if (!program) {
+      errEl.textContent = 'Load an .nc file, pick a queued job, or paste G-code before running the dress rehearsal.';
+      errEl.hidden = false;
+      return;
+    }
+    const material = $('#ws-cutsim-material')?.value || 'aluminum_6061';
+    const resolution_mm = Number($('#ws-cutsim-res')?.value) || 0.5;
+    const btn = $('#ws-gauntlet-run');
+    if (btn) { btn.disabled = true; btn.textContent = 'Rehearsing…'; }
+    try {
+      const res = await ctx.api('/twin/gauntlet', 'POST', {
+        program,
+        material,
+        resolution_mm,
+        default_tool: currentDefaultTool(),
+      });
+      if (disposed) return;
+      gauntletResult = res;
+      renderGauntletCard();
+    } catch (e) {
+      if (!disposed) {
+        errEl.textContent = e.message || String(e);
+        errEl.hidden = false;
+      }
+    } finally {
+      if (btn && !disposed) {
+        btn.disabled = false;
+        btn.textContent = 'Dress Rehearsal (Gauntlet)';
+      }
+    }
+  }
+
+  async function runParetoOptimize() {
+    const errEl = $('#ws-cutsim-error');
+    errEl.hidden = true;
+    const curText = ensureProgramText();
+    if (!curText) {
+      errEl.textContent = 'Load an .nc file, pick a queued job, or paste G-code before running Pareto optimization.';
+      errEl.hidden = false;
+      return;
+    }
+    if (!originalProgramText.trim()) originalProgramText = curText;
+    if (!preOptiProgramText.trim() && !appliedTransforms.includes('OptiPath') && !appliedTransforms.includes('Pareto')) {
+      preOptiProgramText = curText;
+    }
+    const program = (preOptiProgramText.trim() || curText);
+    const material = $('#ws-cutsim-material')?.value || 'aluminum_6061';
+    const resolution_mm = Number($('#ws-cutsim-res')?.value) || 0.5;
+    const btn = $('#ws-pareto-run');
+    if (btn) { btn.disabled = true; btn.textContent = 'Evolving candidates…'; }
+    try {
+      const res = await ctx.api('/twin/pareto-optimize', 'POST', {
+        program,
+        material,
+        resolution_mm,
+        default_tool: currentDefaultTool(),
+      });
+      if (disposed) return;
+      paretoResult = res;
+      appliedParetoId = '';
+      setActiveTab('optipath');
+      renderParetoCard();
+    } catch (e) {
+      if (!disposed) {
+        errEl.textContent = e.message || String(e);
+        errEl.hidden = false;
+      }
+    } finally {
+      if (btn && !disposed) {
+        btn.disabled = false;
+        btn.textContent = 'Pareto & Stability Lobes';
+      }
     }
   }
 
@@ -1625,12 +1882,15 @@ export function mountCutSimInspector(root, ctx) {
       preOptiProgramText = activeProgramText;
       appliedTransforms = [];
       optiResult = null;
+      paretoResult = null;
+      appliedParetoId = '';
     } else {
       appliedTransforms = transforms;
-      if (!transforms.includes('OptiPath')) {
+      if (!transforms.includes('OptiPath') && !transforms.includes('Pareto')) {
         preOptiProgramText = activeProgramText;
       }
     }
+    gauntletResult = null;
     if (name) activeProgramName = name;
     const ta = $('#ws-cutsim-program');
     if (ta) ta.value = activeProgramText;
@@ -1638,6 +1898,8 @@ export function mountCutSimInspector(root, ctx) {
     syncCadAlignVisibility();
     renderProgramBar();
     renderOptiPathCard();
+    renderGauntletCard();
+    renderParetoCard();
     ctx.onProgramChanged?.(activeProgramName, activeProgramText);
   }
 
@@ -1791,7 +2053,10 @@ export function mountCutSimInspector(root, ctx) {
         lines.push(`Z-Warp: ${rep.warped_moves ?? 0} moves warped, ${rep.subdivided_moves ?? 0} subdivided${outsideNote}.`);
       }
       if (disposed) return;
+      paretoResult = null;
+      appliedParetoId = '';
       setProgramSource(current, activeProgramName || 'transformed.nc', { isOriginal: false, transforms: tags });
+      renderParetoCard();
       if (sumEl) {
         sumEl.innerHTML = `<div class="result section-space"><strong>Transform chain applied</strong><ul class="bullet-list">${lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul></div>`;
       }
@@ -1946,10 +2211,18 @@ export function mountCutSimInspector(root, ctx) {
       if (appliedTransforms.includes('OptiPath') && activeProgramText !== stagedOpti) {
         appliedTransforms = appliedTransforms.filter(t => t !== 'OptiPath');
       }
+      if (appliedTransforms.includes('Pareto')) {
+        appliedTransforms = appliedTransforms.filter(t => t !== 'Pareto');
+      }
+      paretoResult = null;
+      appliedParetoId = '';
+      gauntletResult = null;
       if (!appliedTransforms.length) originalProgramText = activeProgramText;
-      if (!appliedTransforms.includes('OptiPath')) preOptiProgramText = activeProgramText;
+      if (!appliedTransforms.includes('OptiPath') && !appliedTransforms.includes('Pareto')) preOptiProgramText = activeProgramText;
       renderProgramBar();
       renderOptiPathCard();
+      renderGauntletCard();
+      renderParetoCard();
       ctx.onProgramChanged?.(activeProgramName || 'Pasted program', activeProgramText);
     }
   });
@@ -1977,7 +2250,19 @@ export function mountCutSimInspector(root, ctx) {
       return;
     }
     if (btn.id === 'ws-cutsim-run') { runSimulation(); return; }
+    if (btn.id === 'ws-gauntlet-run') { runGauntlet(); return; }
     if (btn.id === 'ws-cutsim-optimize') { runOptimizeFeeds(); return; }
+    if (btn.id === 'ws-pareto-run') { runParetoOptimize(); return; }
+    if (btn.dataset.paretoApply && paretoResult) {
+      const cand = (paretoResult.candidates || []).find(c => c.id === btn.dataset.paretoApply);
+      if (cand?.optimized_program) {
+        const nextTags = [...appliedTransforms.filter(x => x !== 'OptiPath' && x !== 'Pareto'), 'Pareto'];
+        appliedParetoId = cand.id;
+        setProgramSource(cand.optimized_program, activeProgramName || 'pareto-optimized.nc', { isOriginal: false, transforms: nextTags });
+        renderParetoCard();
+      }
+      return;
+    }
     if (btn.id === 'ws-cutsim-export-stl') { exportMachinedSTL(); return; }
     if (btn.dataset.optiPhase && optiResult) {
       optiPhase = btn.dataset.optiPhase;
@@ -1999,9 +2284,11 @@ export function mountCutSimInspector(root, ctx) {
     if (btn.id === 'ws-opti-apply' && optiResult) {
       const text = optiResult.optimized_program || optiResult.optimized_gcode || '';
       if (text) {
-        const nextTags = [...appliedTransforms.filter(x => x !== 'OptiPath'), 'OptiPath'];
+        const nextTags = [...appliedTransforms.filter(x => x !== 'OptiPath' && x !== 'Pareto'), 'OptiPath'];
+        appliedParetoId = '';
         setProgramSource(text, activeProgramName || 'optipath-optimized.nc', { isOriginal: false, transforms: nextTags });
         renderOptiPathCard();
+        renderParetoCard();
       }
       return;
     }
@@ -2025,6 +2312,8 @@ export function mountCutSimInspector(root, ctx) {
       selectedMoveIndex,
       moveCount: simResult?.move_stats?.length || 0,
       hasOptiPath: !!optiResult,
+      hasGauntlet: !!gauntletResult,
+      hasPareto: !!paretoResult,
       hasOp2: !!op2Result,
       liveSyncActive,
     }),
@@ -2055,7 +2344,9 @@ export function mountCutSimInspector(root, ctx) {
     setTab: setActiveTab,
     setMode,
     runSimulation,
+    runGauntlet,
     runOptimize: runOptimizeFeeds,
+    runPareto: runParetoOptimize,
   };
 
   hydrateDefaultToolInputs();
@@ -2101,6 +2392,9 @@ export function mountCutSimInspector(root, ctx) {
       closeMoveInspector();
       simResult = null;
       optiResult = null;
+      gauntletResult = null;
+      paretoResult = null;
+      appliedParetoId = '';
       op2Result = null;
       ctx.scene.clearDexelStock?.();
       ctx.scene.clearForceToolpath?.();
@@ -2108,6 +2402,8 @@ export function mountCutSimInspector(root, ctx) {
       const res = $('#ws-cutsim-results');
       if (res) res.hidden = true;
       renderProgramBar();
+      renderGauntletCard();
+      renderParetoCard();
       renderCockpitHUD();
     },
     dispose() {

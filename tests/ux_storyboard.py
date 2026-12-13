@@ -122,10 +122,16 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 page.locator('button[data-ws-panel="probe"]').click()
                 page.wait_for_selector("#sp-surface-form")
                 page.locator('[data-sp-action="toggle-jog"]').click()
-                page.locator('[data-sp-action="home"]').click()
+                page.locator('.sp-jog-drawer [data-action="manual-home"]').click()
                 page.wait_for_function("() => document.querySelector('#state-badge')?.textContent?.trim() === 'Idle'", timeout=8000)
                 page.wait_for_timeout(350)
                 page.request.post(f"{base}/commands", data={"command": "G10 L2 P1 X-180 Y-120 Z-55"})
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    st = page.request.get(f"{base}/status").json()
+                    if st.get("connected") and not st.get("stale") and (st.get("report") or {}).get("state") == "Idle":
+                        break
+                    page.wait_for_timeout(50)
                 page.locator('[data-sp-action="load-probe"]').click()
                 page.locator('[data-sp-action="confirm-probe"]').wait_for(timeout=8000)
                 page.locator('[data-sp-action="confirm-probe"]').click()

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"cncdeck/workspace"
 )
 
 const (
@@ -302,6 +304,9 @@ type TelemetryHub struct {
 	spinupSettled     bool
 	pwmBaselineByRPM  map[int]float64
 	active            *activeFlightRecording
+	shadow            *workspace.LiveShadowTwin
+	shadowLastStatus  string
+	shadowLastAlertAt time.Time
 }
 
 var telemetryHubs sync.Map // map[*Controller]*TelemetryHub
@@ -692,6 +697,7 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	if c.media != nil {
 		c.media.onTelemetry(sample)
 	}
+	c.observeShadowTelemetry(hub, sample)
 
 	if len(faults) == 0 {
 		return
@@ -886,10 +892,14 @@ func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA2
 		samples:       []TelemetrySample{},
 		acoustics:     []AcousticSample{},
 	}
+	hub.shadow = nil
+	hub.shadowLastStatus = ""
+	hub.shadowLastAlertAt = time.Time{}
 	hub.mu.Unlock()
 	if c.media != nil {
 		c.media.onJobBegin(jobID, jobName, strings.TrimSpace(programSHA256))
 	}
+	c.startLiveShadowTwinAsync(seq, jobID, strings.TrimSpace(programSHA256), strings.TrimSpace(material), toolsCopy)
 }
 
 // RecordAcousticSample attaches a throttled (~2 Hz) acoustic FFT observation to
@@ -964,7 +974,12 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 		return FlightRecording{}, fmt.Errorf("no active flight recording for job %q", jobID)
 	}
 	hub.active = nil
+	shadow := hub.shadow
+	hub.shadowLastStatus = ""
 	hub.mu.Unlock()
+	if shadow != nil {
+		shadow.Deactivate()
+	}
 
 	alerts := make([]WatchdogAlert, len(active.alerts))
 	for i, a := range active.alerts {

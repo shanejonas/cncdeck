@@ -1947,3 +1947,117 @@ details.machine-chatter { margin-top: 0; }
 .tele-scrub-dot {
   pointer-events: none;
 }
+
+/* Flight Replay vacuum-filtered spindle audio toggle */
+.flight-audio-filter-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+.flight-audio-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #111113;
+}
+.flight-audio-toggle button {
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+  white-space: nowrap;
+  border-color: transparent;
+}
+.flight-audio-toggle button.is-active,
+.flight-audio-toggle button[aria-pressed="true"] {
+  background: #241910 !important;
+  color: #ffac70 !important;
+  border-color: #b56b37 !important;
+}
+
+/* Machine Twin Fingerprint & Simulator Chaos Lab (#system) */
+.twin-fp-grid,
+.sim-chaos-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+.twin-fp-kpi {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #111113;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.twin-fp-kpi strong {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.sim-chaos-panel {
+  padding: 18px 24px;
+}
+.sim-chaos-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 15px;
+  font-weight: 650;
+  color: #e4eee9;
+  cursor: pointer;
+  list-style: none;
+}
+.sim-chaos-summary > span:first-child::before {
+  content: '▸';
+  display: inline-block;
+  margin-right: 8px;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+#sim-chaos-details[open] > .sim-chaos-summary > span:first-child::before {
+  transform: rotate(90deg);
+}
+.sim-chaos-summary::-webkit-details-marker {
+  display: none;
+}
+.sim-chaos-body {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.sim-chaos-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px 24px;
+  align-items: flex-end;
+}
+.sim-chaos-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sim-chaos-group button,
+.sim-chaos-inject button {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.sim-chaos-group button.is-selected-pill,
+.sim-chaos-group button[aria-pressed="true"] {
+  background: #241910;
+  color: #ffac70;
+  border-color: #b56b37;
+}
+.sim-chaos-inject h3 {
+  margin: 0 0 10px;
+  font-size: 13px;
+}

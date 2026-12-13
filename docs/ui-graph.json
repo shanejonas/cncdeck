@@ -191,7 +191,9 @@
         "rotate_gcode_xy",
         "warp_gcode_z",
         "simulate_3d_cut",
+        "pre_flight_dress_rehearsal_gauntlet",
         "optipath_feed_optimize",
+        "pareto_cam_evolution_and_stability_lobes",
         "use_learned_cutting_calibrations",
         "simulate_op2_flip",
         "import_cad_target",
@@ -216,6 +218,22 @@
           "confirmations": 0,
           "uses_facts": ["stock_modeled", "tool_library_loaded"],
           "produces_facts": ["program_simulated"]
+        },
+        {
+          "id": "run_dress_rehearsal_gauntlet",
+          "label": "Dress Rehearsal (Gauntlet)",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["stock_modeled", "tool_library_loaded"]
+        },
+        {
+          "id": "run_pareto_optimize",
+          "label": "Pareto & Stability Lobes",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "uses_facts": ["stock_modeled", "tool_library_loaded"]
         },
         {
           "id": "queue_job_on_mill",
@@ -264,7 +282,9 @@
         "review_and_start_job",
         "restart_job_from_line",
         "monitor_telemetry_and_watchdog",
+        "monitor_live_shadow_twin",
         "replay_flight_recording",
+        "replay_vacuum_filtered_spindle_audio",
         "analyze_flight_recording",
         "apply_learned_cutting_calibrations",
         "download_job_debug_bundle",
@@ -423,7 +443,9 @@
       "route": "#system",
       "selector": "#diff-form",
       "capabilities": [
-        "manage_machine_profile_and_backups"
+        "manage_machine_profile_and_backups",
+        "manage_machine_twin_fingerprint",
+        "simulator_chaos_fault_injection_lab"
       ],
       "forms": ["diff-form"],
       "actions": [
@@ -433,6 +455,14 @@
           "kind": "routine",
           "clicks": 1,
           "confirmations": 0
+        },
+        {
+          "id": "calibrate_machine_fingerprint",
+          "label": "Calibrate from Flight Recordings",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "calibrate-fingerprint"
         }
       ],
       "edges": ["system.inputs", "system.firmware", "pendant"]
@@ -545,7 +575,12 @@
     "download-debug-bundle": "api/web/telemetry.js",
     "download-flight-mp4": "api/web/telemetry.js",
     "download-flight-wav": "api/web/telemetry.js",
+    "set-replay-audio-filter": "api/web/telemetry.js",
     "close-flight-recording": "api/web/telemetry.js",
+    "calibrate-fingerprint": "api/web/app.js",
+    "sim-set-fault": "api/web/app.js",
+    "sim-inject": "api/web/app.js",
+    "sim-power-cycle": "api/web/app.js",
     "delete-job": "api/web/jobs.js"
   },
   "global_shared_actions": [

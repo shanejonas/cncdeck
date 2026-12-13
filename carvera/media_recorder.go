@@ -207,14 +207,17 @@ func (c *Controller) WaitMediaFinalize() {
 // video recorder's snapshot tee when recording is active on a USB camera so
 // /camera/snapshot and visual checkpoints never contend with ffmpeg.
 func (c *Controller) LiveCameraSnapshot(ctx context.Context, fallbackSource string) ([]byte, string, error) {
+	src := strings.TrimSpace(fallbackSource)
+	if src == "" && c != nil {
+		src = strings.TrimSpace(c.cfg.CameraSource)
+	}
+	if strings.HasPrefix(src, "sim://") {
+		return c.renderSimCameraSnapshot()
+	}
 	if c != nil && c.media != nil {
 		if data, ct, ok := c.media.liveSnapshot(); ok {
 			return data, ct, nil
 		}
-	}
-	src := strings.TrimSpace(fallbackSource)
-	if src == "" && c != nil {
-		src = strings.TrimSpace(c.cfg.CameraSource)
 	}
 	if src == "" {
 		return nil, "", errors.New("camera source is not configured")
@@ -604,7 +607,24 @@ type videoSegmentProc struct {
 	errMsg     string
 }
 
-func startVideoSegmentProc(parentCtx context.Context, cameraSource string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
+func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSource string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
+	trimmed := strings.TrimSpace(cameraSource)
+	if strings.HasPrefix(trimmed, "sim://") {
+		if ctrl == nil || ctrl.Simulator() == nil {
+			return nil, errors.New("sim:// camera requires an attached simulator")
+		}
+		ffmpegPath, err := findFFmpegBinary()
+		if err != nil {
+			return nil, fmt.Errorf("ffmpeg is required for video recording: %w", err)
+		}
+		if fps < mediaMinVideoFPS {
+			fps = mediaDefaultVideoFPS
+		}
+		ctx, cancel := context.WithCancel(parentCtx)
+		return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, segPath, latestPath, func(context.Context) ([]byte, string, error) {
+			return ctrl.renderSimCameraSnapshot()
+		})
+	}
 	backend, spec, err := ParseCameraSource(cameraSource)
 	if err != nil {
 		return nil, err
@@ -689,6 +709,12 @@ func startUSBVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpeg
 }
 
 func startHTTPVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath, cameraURL string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
+	return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, segPath, latestPath, func(feedCtx context.Context) ([]byte, string, error) {
+		return fetchHTTPVisionImage(feedCtx, cameraURL)
+	})
+}
+
+func startFrameFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath string, fps int, segPath, latestPath string, fetchFrame func(context.Context) ([]byte, string, error)) (*videoSegmentProc, error) {
 	args := []string{
 		"-loglevel", "error",
 		"-f", "image2pipe",
@@ -737,7 +763,7 @@ func startHTTPVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpe
 		defer tick.Stop()
 		tmpSnap := latestPath + ".tmp"
 		writeFrame := func() {
-			data, ct, fetchErr := fetchHTTPVisionImage(feedCtx, cameraURL)
+			data, ct, fetchErr := fetchFrame(feedCtx)
 			if fetchErr != nil || len(data) == 0 || ct != "image/jpeg" {
 				return
 			}
@@ -1330,7 +1356,7 @@ func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Ti
 	if sess.cameraSource != "" {
 		segPath := filepath.Join(sess.jobDir, fmt.Sprintf("seg_%03d.mp4", segIdx))
 		parentCtx := mr.bgCtx()
-		proc, err := startVideoSegmentProc(parentCtx, sess.cameraSource, sess.policy.VideoFPS, segPath, sess.latestSnapPath)
+		proc, err := startVideoSegmentProc(parentCtx, mr.ctrl, sess.cameraSource, sess.policy.VideoFPS, segPath, sess.latestSnapPath)
 		if err != nil {
 			sess.warnings = append(sess.warnings, "video segment start failed: "+err.Error())
 		} else {

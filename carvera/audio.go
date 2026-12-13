@@ -472,6 +472,8 @@ func parseAudioInput(input, configuredInput string, allowAnyFile bool) (backend,
 	}
 
 	switch {
+	case input == "sim://" || strings.HasPrefix(input, "sim://"):
+		return "sim", strings.TrimPrefix(input, "sim://"), nil
 	case strings.HasPrefix(input, "file:"):
 		if !allowAnyFile && input != configuredInput {
 			return "", "", errors.New("file audio input must be configured on the daemon command line")
@@ -491,7 +493,7 @@ func parseAudioInput(input, configuredInput string, allowAnyFile bool) (backend,
 		backend = "pulse"
 		spec = strings.TrimPrefix(input, "pulse:")
 	default:
-		return "", "", errors.New("unsupported audio input backend; use file:, avfoundation:, alsa:, or pulse:")
+		return "", "", errors.New("unsupported audio input backend; use sim://, file:, avfoundation:, alsa:, or pulse:")
 	}
 
 	if spec == "" {
@@ -656,6 +658,13 @@ func (am *audioManager) listDevices(ctx context.Context) []AudioDevice {
 	cfgInput := am.configuredInput
 	am.mu.Unlock()
 
+	if am.ctrl != nil && am.ctrl.Simulator() != nil {
+		devices = append(devices, AudioDevice{
+			ID:      "sim://",
+			Name:    "Carvera Air Digital Twin (virtual mic)",
+			Backend: "sim",
+		})
+	}
 	if strings.HasPrefix(cfgInput, "file:") {
 		filePath := strings.TrimPrefix(cfgInput, "file:")
 		devices = append(devices, AudioDevice{
@@ -909,6 +918,10 @@ func (am *audioManager) start(ctx context.Context, req AudioConfig, allowAnyFile
 		if err != nil {
 			return AudioStatus{}, err
 		}
+	} else if backend == "sim" {
+		if am.ctrl == nil || am.ctrl.Simulator() == nil {
+			return AudioStatus{}, errors.New("sim:// audio requires an attached simulator")
+		}
 	} else {
 		if _, err := findFFmpegBinary(); err != nil {
 			return AudioStatus{}, fmt.Errorf("ffmpeg is required for %s audio capture: %w", backend, err)
@@ -977,6 +990,8 @@ func (am *audioManager) captureLoop(ctx context.Context, backend, spec string, w
 	var err error
 	if backend == "file" {
 		err = am.runWAVLoop(ctx, wavSamples, state)
+	} else if backend == "sim" {
+		err = am.runSimLoop(ctx, state)
 	} else {
 		err = am.runFFmpegLoop(ctx, backend, spec, state)
 	}
@@ -1031,6 +1046,53 @@ func (am *audioManager) runWAVLoop(ctx context.Context, samples []float64, state
 			copy(window[audioFFTSize-audioHopSize:], hop)
 			state.processWindow(ctx, window, now.UTC())
 		}
+	}
+}
+
+func (am *audioManager) runSimLoop(ctx context.Context, state *dspState) error {
+	if am.ctrl == nil {
+		return errors.New("sim:// audio requires a controller")
+	}
+	sim := am.ctrl.Simulator()
+	if sim == nil {
+		return errors.New("sim:// audio requires an attached simulator")
+	}
+	stream := sim.NewAudioStream(ctx)
+	defer stream.Close()
+
+	rawHop := make([]byte, audioHopSize*2)
+	window := make([]float64, audioFFTSize)
+	filled := 0
+
+	for {
+		_, readErr := io.ReadFull(stream, rawHop)
+		if readErr != nil {
+			if ctx.Err() != nil || errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return nil
+			}
+			return readErr
+		}
+		am.emitRawPCM(rawHop)
+		if filled < audioFFTSize {
+			offset := filled
+			for i := 0; i < audioHopSize && offset+i < audioFFTSize; i++ {
+				s := int16(binary.LittleEndian.Uint16(rawHop[i*2 : i*2+2]))
+				window[offset+i] = float64(s) / 32768.0
+			}
+			filled += audioHopSize
+			if filled >= audioFFTSize {
+				state.processWindow(ctx, window, time.Now().UTC())
+			}
+			continue
+		}
+
+		copy(window, window[audioHopSize:])
+		base := audioFFTSize - audioHopSize
+		for i := 0; i < audioHopSize; i++ {
+			s := int16(binary.LittleEndian.Uint16(rawHop[i*2 : i*2+2]))
+			window[base+i] = float64(s) / 32768.0
+		}
+		state.processWindow(ctx, window, time.Now().UTC())
 	}
 }
 
@@ -1192,6 +1254,17 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 				liveFeed = st.Report.Feed[0]
 			}
 			cuttingActive = st.Report.State == "Run" && liveRPM >= 1000 && liveFeed > 0
+		}
+		if backend == "sim" {
+			if sim := d.am.ctrl.Simulator(); sim != nil {
+				cs := sim.ChaosSnapshot()
+				if cs.SpindleTrueRPM >= 1000 || cs.ChatterActive || cs.BoggingActive {
+					cuttingActive = true
+				}
+				if targetRPM < 3000 && cs.SpindleTarget >= 3000 {
+					targetRPM = cs.SpindleTarget
+				}
+			}
 		}
 	}
 	if !cuttingActive {

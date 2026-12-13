@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -138,19 +139,37 @@ func (a *cli) serve(args []string) error {
 	db := flags.String("db", appconfig.DataPath("state.db"), "SQLite state file")
 	directory := flags.String("directory", "/sd/headless-tests", "dedicated storage directory")
 	autonomy := flags.String("autonomy", "", "initial agent autonomy level: observe, propose, supervised_probe, supervised_run, autonomous_sim")
-	cameraURL := flags.String("camera-url", "", "optional shop camera source (http(s):// snapshot URL, avfoundation:0, or v4l2:/dev/video0)")
-	audioInput := flags.String("audio-input", "", "optional daemon audio input for acoustic chatter FFT (e.g. avfoundation::0, alsa:default, pulse:default, or file:/path/to.wav)")
+	cameraURL := flags.String("camera-url", "", "optional shop camera source (http(s):// snapshot URL, avfoundation:0, v4l2:/dev/video0, or sim://)")
+	audioInput := flags.String("audio-input", "", "optional daemon audio input for acoustic chatter FFT (e.g. sim://, avfoundation::0, alsa:default, pulse:default, or file:/path/to.wav)")
 	audioAutoStart := flags.Bool("audio-autostart", false, "start daemon acoustic chatter audio capture automatically on startup")
 	allowOffline := flags.Bool("allow-offline", true, "start HTTP/UI and local storage even when the machine is powered off, and auto-connect when it powers on")
+	simProfile := flags.String("sim-profile", "fast", "embedded simulator fidelity profile: fast or carvera-air")
+	simTimeScale := flags.Float64("sim-time-scale", 20.0, "embedded simulator physics and delay time scale (e.g. 1.0 real-time, 20.0 fast)")
+	simReplay := flags.String("sim-replay", "", "optional path to a saved FlightRecording JSON file to replay through the embedded simulator")
 	if err := parseFlags(flags, args); err != nil {
 		return err
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected arguments")
 	}
-	validatedCameraURL, err := validateCameraURL(*cameraURL)
-	if err != nil {
-		return err
+	normalizedSimProfile := strings.ToLower(strings.TrimSpace(*simProfile))
+	switch normalizedSimProfile {
+	case "", "fast", "carvera-air", "carvera-air-2.2.0c":
+	default:
+		return fmt.Errorf("--sim-profile must be fast or carvera-air (got %q)", *simProfile)
+	}
+	if math.IsNaN(*simTimeScale) || math.IsInf(*simTimeScale, 0) || *simTimeScale <= 0 {
+		return errors.New("--sim-time-scale must be a positive number")
+	}
+	var validatedCameraURL string
+	if trimmedCam := strings.TrimSpace(*cameraURL); strings.HasPrefix(trimmedCam, "sim://") {
+		validatedCameraURL = trimmedCam
+	} else {
+		var camErr error
+		validatedCameraURL, camErr = validateCameraURL(*cameraURL)
+		if camErr != nil {
+			return camErr
+		}
 	}
 	var saved carvera.MachineProfile
 	if *profileFile != "" {
@@ -216,13 +235,17 @@ func (a *cli) serve(args []string) error {
 	}
 	var simFaults simulator.Faults
 	if *target == "" {
-		surfaceZ := -16.0
-		simFaults.ProbeTargets = &simulator.ProbeTargets{
-			BallRadius:    1.0,
-			SurfaceZ:      &surfaceZ,
-			SurfaceSlopeX: 0.0025,
-			SurfaceSlopeY: -0.0035,
-			SurfaceRef:    [2]float64{-120.0, -90.0},
+		if normalizedSimProfile == "carvera-air" || normalizedSimProfile == "carvera-air-2.2.0c" {
+			simFaults = simulator.CarveraAir220cFaults(*simTimeScale)
+		} else {
+			surfaceZ := -16.0
+			simFaults.ProbeTargets = &simulator.ProbeTargets{
+				BallRadius:    1.0,
+				SurfaceZ:      &surfaceZ,
+				SurfaceSlopeX: 0.0025,
+				SurfaceSlopeY: -0.0035,
+				SurfaceRef:    [2]float64{-120.0, -90.0},
+			}
 		}
 	}
 	c, err := carvera.Open(ctx, carvera.Config{ModelDirectory: *modelDirectory, ExpectedModel: saved.Model, ExpectedFirmware: saved.Firmware, ConfigurationDirectory: *configDirectory, FirmwareDirectory: *firmwareDirectory, Target: *target, Capability: cap, Database: *db, Directory: *directory, Protocol: *wireProtocol, AutonomyLevel: carvera.AutonomyLevel(*autonomy), AudioInput: *audioInput, AudioAutoStart: *audioAutoStart, CameraSource: validatedCameraURL, AllowOffline: *allowOffline, SimulatorFaults: simFaults})
@@ -230,6 +253,28 @@ func (a *cli) serve(args []string) error {
 		return err
 	}
 	defer c.Close()
+	if sim := c.Simulator(); sim != nil {
+		c.AttachSimulator(sim)
+		if replayPath := strings.TrimSpace(*simReplay); replayPath != "" {
+			raw, readErr := os.ReadFile(replayPath)
+			if readErr != nil {
+				return fmt.Errorf("--sim-replay: %w", readErr)
+			}
+			var rec carvera.FlightRecording
+			if unmarshalErr := json.Unmarshal(raw, &rec); unmarshalErr != nil {
+				return fmt.Errorf("--sim-replay: invalid FlightRecording JSON: %w", unmarshalErr)
+			}
+			replaySpeed := 1.0
+			flags.Visit(func(f *flag.Flag) {
+				if f.Name == "sim-time-scale" {
+					replaySpeed = *simTimeScale
+				}
+			})
+			if startErr := sim.StartReplay(carvera.FlightRecordingToReplay(rec, nil), replaySpeed); startErr != nil {
+				return fmt.Errorf("--sim-replay: %w", startErr)
+			}
+		}
+	}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err

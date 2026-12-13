@@ -152,6 +152,24 @@ func TestTokenAuthAcrossAllWaveRoutes(t *testing.T) {
 		{"workholding-presets", http.MethodGet, "/workspace/workholding/presets", nil, false},
 		{"machining-setup", http.MethodGet, "/machining/setup", nil, false},
 		{"status", http.MethodGet, "/status", nil, false},
+
+		// Digital Twin & Simulator Chaos routes
+		{"simulator-state", http.MethodGet, "/simulator/state", nil, false},
+		{"simulator-faults", http.MethodPost, "/simulator/faults", map[string]any{"time_scale": 20.0}, false},
+		{"twin-fingerprint", http.MethodGet, "/twin/fingerprint", nil, false},
+		{"twin-fingerprint-calibrate", http.MethodPost, "/twin/fingerprint/calibrate", nil, false},
+		{"twin-stability-lobes", http.MethodPost, "/twin/stability-lobes", map[string]any{"material": "aluminum_6061"}, false},
+		{"twin-virtual-fai", http.MethodPost, "/twin/virtual-fai", map[string]any{
+			"program": sampleProg, "material": "aluminum_6061", "resolution_mm": 2.0, "trials": 50,
+			"features": []map[string]any{{"name": "Slot Width", "kind": "slot", "nominal_mm": 10.0, "tolerance_plus_mm": 0.1, "tolerance_minus_mm": 0.1, "position_mm": []float64{30, 20, -1}}},
+		}, false},
+		{"twin-gauntlet", http.MethodPost, "/twin/gauntlet", map[string]any{
+			"program": sampleProg, "material": "aluminum_6061", "resolution_mm": 2.0, "restart_samples": 1,
+		}, false},
+		{"twin-pareto", http.MethodPost, "/twin/pareto-optimize", map[string]any{
+			"program": sampleProg, "material": "aluminum_6061", "resolution_mm": 2.0,
+		}, false},
+		{"twin-shadow", http.MethodGet, "/twin/shadow", nil, false},
 	}
 
 	for _, tc := range routes {

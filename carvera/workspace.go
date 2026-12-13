@@ -33,8 +33,12 @@ func (c *Controller) workspace() (workspace.Setup, error) {
 }
 func (c *Controller) SaveWorkspace(s workspace.Setup) (workspace.Setup, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.saveWorkspaceLocked(s, false, false)
+	saved, err := c.saveWorkspaceLocked(s, false, false)
+	c.mu.Unlock()
+	if err == nil && c.shouldSyncSimulatorWorkpiece() {
+		c.syncSimulatorWorkpiece()
+	}
+	return saved, err
 }
 func (c *Controller) saveWorkspaceLocked(s workspace.Setup, allowReport, allowIntended bool) (workspace.Setup, error) {
 	if c.jawRunning || c.toolChangeRunning || c.machiningJob {
@@ -118,36 +122,53 @@ func (c *Controller) WorkspaceModels() workspace.ModelCache {
 // Report operations change local records only; they send no machine commands.
 func (c *Controller) ReportWorkspaceClamp(revision int, id, action string, confirmed bool) (workspace.Setup, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	s, e := c.workspace()
 	if e != nil {
+		c.mu.Unlock()
 		return s, e
 	}
 	if s.Revision != revision {
+		c.mu.Unlock()
 		return s, fmt.Errorf("%w: setup revision changed", ErrBusy)
 	}
 	if action != "report-clamped" && action != "report-released" {
+		c.mu.Unlock()
 		return s, errors.New("invalid clamp report action")
 	}
 	p, e := workspace.PreviewJaws(workspace.JawRequest{Setup: s, ViseID: id, Action: action, OperatorReported: confirmed})
 	if e != nil {
+		c.mu.Unlock()
 		return s, e
 	}
-	return c.saveWorkspaceLocked(p.Setup, true, false)
+	saved, err := c.saveWorkspaceLocked(p.Setup, true, false)
+	syncWP := err == nil && c.sim != nil && c.simWorkpieceSync
+	c.mu.Unlock()
+	if syncWP {
+		c.syncSimulatorWorkpiece()
+	}
+	return saved, err
 }
 func (c *Controller) CommitWorkspaceCandidate(revision int, candidate workspace.JawCandidate) (workspace.Setup, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	s, e := c.workspace()
 	if e != nil {
+		c.mu.Unlock()
 		return s, e
 	}
 	if s.Revision != revision {
+		c.mu.Unlock()
 		return s, fmt.Errorf("%w: setup revision changed", ErrBusy)
 	}
 	next, e := workspace.CommitCandidate(s, candidate)
 	if e != nil {
+		c.mu.Unlock()
 		return s, e
 	}
-	return c.saveWorkspaceLocked(next, false, true)
+	saved, err := c.saveWorkspaceLocked(next, false, true)
+	syncWP := err == nil && c.sim != nil && c.simWorkpieceSync
+	c.mu.Unlock()
+	if syncWP {
+		c.syncSimulatorWorkpiece()
+	}
+	return saved, err
 }

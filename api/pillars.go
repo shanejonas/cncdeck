@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -157,13 +159,32 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			}
 			segIdx = n
 		}
-		filePath, ct, err := s.Machine.FlightMediaSegmentPath(r.PathValue("jobId"), segIdx, "video")
+		jobID := r.PathValue("jobId")
+		download := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("filter")), "spindle") {
+			mp4Path, stats, fallback, err := s.Machine.EnsureSpindleFilteredVideo(r.Context(), jobID, segIdx)
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			if fallback {
+				w.Header().Set("X-CNCdeck-Audio-Filter", "raw-fallback")
+			} else {
+				w.Header().Set("X-CNCdeck-Audio-Filter", "spindle")
+				w.Header().Set("X-CNCdeck-Noise-Reduction-DB", fmt.Sprintf("%.1f", stats.NoiseFloorReductionDB))
+				if stats.Method != "" {
+					w.Header().Set("X-CNCdeck-Filter-Method", stats.Method)
+				}
+			}
+			serveMediaFileContent(w, r, mp4Path, "video/mp4", download)
+			return
+		}
+		filePath, ct, err := s.Machine.FlightMediaSegmentPath(jobID, segIdx, "video")
 		if err != nil {
 			respond(w, nil, err)
 			return
 		}
-		w.Header().Set("Content-Type", ct)
-		http.ServeFile(w, r, filePath)
+		serveMediaFileContent(w, r, filePath, ct, download)
 	})
 	mux.HandleFunc("GET /telemetry/recordings/{jobId}/audio", func(w http.ResponseWriter, r *http.Request) {
 		segIdx := -1
@@ -175,13 +196,28 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			}
 			segIdx = n
 		}
-		filePath, ct, err := s.Machine.FlightMediaSegmentPath(r.PathValue("jobId"), segIdx, "audio")
+		jobID := r.PathValue("jobId")
+		download := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("filter")), "spindle") {
+			wavPath, stats, err := s.Machine.EnsureSpindleFilteredAudio(jobID, segIdx)
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			w.Header().Set("X-CNCdeck-Audio-Filter", "spindle")
+			w.Header().Set("X-CNCdeck-Noise-Reduction-DB", fmt.Sprintf("%.1f", stats.NoiseFloorReductionDB))
+			if stats.Method != "" {
+				w.Header().Set("X-CNCdeck-Filter-Method", stats.Method)
+			}
+			serveMediaFileContent(w, r, wavPath, "audio/wav", download)
+			return
+		}
+		filePath, ct, err := s.Machine.FlightMediaSegmentPath(jobID, segIdx, "audio")
 		if err != nil {
 			respond(w, nil, err)
 			return
 		}
-		w.Header().Set("Content-Type", ct)
-		http.ServeFile(w, r, filePath)
+		serveMediaFileContent(w, r, filePath, ct, download)
 	})
 	mux.HandleFunc("GET /telemetry/recordings/{jobId}/bundle.zip", func(w http.ResponseWriter, r *http.Request) {
 		jobID := strings.TrimSpace(r.PathValue("jobId"))
@@ -575,6 +611,25 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			"operation": op,
 		})
 	})
+}
+
+func serveMediaFileContent(w http.ResponseWriter, r *http.Request, filePath, contentType string, download bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		respond(w, nil, carvera.ErrMediaNotFound)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		respond(w, nil, carvera.ErrMediaNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	if download {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(filePath)))
+	}
+	http.ServeContent(w, r, filepath.Base(filePath), info.ModTime(), f)
 }
 
 func cutToolFromDefinition(td carvera.ToolDefinition) (workspace.CutTool, bool) {

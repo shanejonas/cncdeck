@@ -39,6 +39,7 @@ func (s Server) Handler() http.Handler {
 	s.agenticRoutes(mux)
 	s.pillarRoutes(mux)
 	s.moonshotRoutes(mux)
+	s.registerTwinRoutes(mux)
 	mux.HandleFunc("GET /firmware/updates", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Machine.CheckFirmware(r.Context(), firmware.Source(r.URL.Query().Get("source")))
 		respond(w, v, e)
