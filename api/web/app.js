@@ -1,5 +1,5 @@
 import {findLibraryTool,isProbeTool,toolName,toolShortLabel} from './machining.js';
-import {activeJobCard,clearanceIssuesList,isActiveJobState,jobHistory,jobName,jobReviewSummary,jobStateLabel,machiningJobs,resolveWaitingTool,restartPlanSummary,updateJobProgress} from './jobs.js';
+import {activeJobCard,clearanceIssuesList,isActiveJobState,jobHistory,jobName,jobReviewSummary,jobStateLabel,machiningJobs,resolveWaitingTool,restartPlanSummary,untrackedSDJobCard,updateJobProgress} from './jobs.js';
 import {agenticView,approvalDrawerBody,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
 import {blankToolDefinition,toolLibraryPanel} from './tool-library.js';
@@ -384,7 +384,13 @@ async function readPendant(includeReadiness = true) {
   }
   await Promise.all(tasks);
 }
-function showError(error) { $('#error').textContent = error.message || String(error); $('#error').hidden=false; }
+function sentenceCaseError(raw) {
+  const txt = String(raw || '').trim();
+  if (!txt) return '';
+  if (/^[a-z]/.test(txt)) return txt[0].toUpperCase() + txt.slice(1);
+  return txt;
+}
+function showError(error) { $('#error').textContent = sentenceCaseError(error?.message || error); $('#error').hidden=false; }
 function notify(message) { $('#notice').textContent=message; $('#notice').hidden=false; }
 function clearMessages() { $('#error').hidden=true; $('#notice').hidden=true; }
 function showLogin() {
@@ -545,6 +551,14 @@ function runView() {
   if (activeJob) {
     return `<div class="run-cockpit is-cutting">
       ${activeJobCard(activeJob, state.machining, s, state.toolLibrary)}
+      ${monitoringPanels}
+      ${mergedHistory}
+    </div>`;
+  }
+  const sdCard = untrackedSDJobCard(s, state.toolLibrary);
+  if (sdCard) {
+    return `<div class="run-cockpit is-cutting">
+      ${sdCard}
       ${monitoringPanels}
       ${mergedHistory}
     </div>`;
@@ -846,7 +860,7 @@ async function loadPage() {
       state.profile=await optionalProfile();
       try { await readToolLibrary(); } catch(e) { if(e.status!==404) throw e; }
       try { state.probeCalibration=await api('/metrology/probe-calibration'); } catch(e) { if(e.status===404) state.probeCalibration=null; }
-      if(state.status?.connected) {
+      if(state.status?.connected && state.status?.report?.state === 'Idle') {
         try { state.tools=await api('/tools'); } catch { state.tools=null; }
       } else {
         state.tools=null;
@@ -940,7 +954,7 @@ function configureJobReviewFixAction(text) {
 function jobReviewError(message) {
   const alert=$('#job-review-error');
   alert.hidden=false;
-  alert.textContent=message;
+  alert.textContent=sentenceCaseError(message);
 }
 async function openJobReview(id) {
   const request=++jobReviewRequest;
@@ -1116,9 +1130,11 @@ function refreshMachineToolDialog() {
   const valid = Number.isInteger(tool) && (custom ? tool >= 1 && tool <= 99 : toolChoice.value !== '');
   const detail = $('#machine-tool-detail');
   detail.hidden = !valid;
-  detail.textContent = installed ? toolName(tool, state.toolLibrary)+' is already installed.' : 'Check that the path to the tool change position is clear.';
+  detail.textContent = installed
+    ? `${toolName(tool, state.toolLibrary)} is already active — confirming will re-measure TLO (swap the bit first if needed).`
+    : 'Check that the path to the tool change position is clear.';
   const ready = state.status?.connected && !state.status.stale && state.status.report?.state==='Idle';
-  $('#machine-tool-submit').disabled = state.busy || !ready || !valid || installed;
+  $('#machine-tool-submit').disabled = state.busy || !ready || !valid;
 }
 toolChoice.addEventListener('change',()=>{
   refreshMachineToolDialog();
@@ -1636,6 +1652,10 @@ document.addEventListener('click',event=>{
       }
     }
     if(action==='finish-cutter'){
+      document.querySelectorAll('button[data-action="finish-cutter"]').forEach(btn => {
+        btn.disabled = true;
+        btn.textContent = 'Confirming & probing TLO…';
+      });
       await api('/machining/cutter/continue','POST',{confirmed:true});
       await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
     }

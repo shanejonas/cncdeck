@@ -1059,6 +1059,72 @@ M30
 	}
 }
 
+func TestSimulateCutDetectsSteepTightUnpeckedHelixAndClearsWithPecks(t *testing.T) {
+	setup := testSimSetup(60.0, 72.0, 20.0)
+	tool := CutTool{
+		Number:        1,
+		Kind:          "endmill",
+		DiameterMM:    3.175,
+		FluteLengthMM: 12,
+		StickoutMM:    18,
+		Flutes:        1,
+		ToolMaterial:  "carbide",
+	}
+
+	// 1. Reproduce real Op 1 Hole 2 stall: 3.30 mm hole (0.0625 mm orbit radius)
+	// helically plunged 10 mm deep with 0.10 mm pitch (14.3 deg ramp) and ZERO peck retracts.
+	var unpecked strings.Builder
+	unpecked.WriteString("G21 G90 G17 G54\nM3 S12000\nG0 Z5\nG0 X0 Y0.0625\nG1 Z0 F260\n")
+	z := 0.0
+	for i := 0; i < 100; i++ {
+		z -= 0.05
+		unpecked.WriteString(fmt.Sprintf("G3 X0 Y-0.0625 Z%.4f I0 J-0.0625 F260\n", z))
+		z -= 0.05
+		unpecked.WriteString(fmt.Sprintf("G3 X0 Y0.0625 Z%.4f I0 J0.0625 F260\n", z))
+	}
+	unpecked.WriteString("G0 Z15\nM5\nM30\n")
+
+	uRes, err := SimulateCut(setup, []byte(unpecked.String()), CutSimOptions{
+		ResolutionMM: 1.0,
+		Material:     "6061-T6",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(unpecked) failed: %v", err)
+	}
+	if uRes.WarningCounts["steep_tight_helix"] < 1 {
+		t.Fatalf("expected steep_tight_helix warning for 10mm unpecked 0.0625mm-orbit helix, got counts=%v", uRes.WarningCounts)
+	}
+
+	// 2. Same hole depth with full chip-clearing peck retracts every 2.0 mm must clear steep_tight_helix.
+	var pecked strings.Builder
+	pecked.WriteString("G21 G90 G17 G54\nM3 S12000\nG0 Z5\nG0 X0 Y0.0625\n")
+	z = 0.0
+	for peck := 0; peck < 5; peck++ {
+		pecked.WriteString(fmt.Sprintf("G1 X0 Y0.0625 Z%.4f F300\n", z))
+		for i := 0; i < 20; i++ {
+			z -= 0.05
+			pecked.WriteString(fmt.Sprintf("G3 X0 Y-0.0625 Z%.4f I0 J-0.0625 F100\n", z))
+			z -= 0.05
+			pecked.WriteString(fmt.Sprintf("G3 X0 Y0.0625 Z%.4f I0 J0.0625 F100\n", z))
+		}
+		pecked.WriteString("G0 X0 Y0 Z2\nG0 X0 Y0.0625 Z2\n")
+	}
+	pecked.WriteString("G0 Z15\nM5\nM30\n")
+
+	pRes, err := SimulateCut(setup, []byte(pecked.String()), CutSimOptions{
+		ResolutionMM: 1.0,
+		Material:     "6061-T6",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(pecked) failed: %v", err)
+	}
+	if pRes.WarningCounts["steep_tight_helix"] != 0 {
+		t.Fatalf("expected 0 steep_tight_helix warnings with 2mm chip-clearing pecks, got counts=%v", pRes.WarningCounts)
+	}
+}
+
 
 
 

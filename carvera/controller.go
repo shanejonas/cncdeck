@@ -590,7 +590,7 @@ func (c *Controller) dispatch(ctx context.Context, t *transaction, op intent, ar
 			return ErrForbidden
 		}
 		switch arg {
-		case "$H", "$X", "M851 S100", "M852":
+		case "$H", "$X", "M999", "M851 S100", "M852":
 		default:
 			if !manualJogSyntax.MatchString(arg) {
 				return errors.New("invalid machine control command")
@@ -826,6 +826,13 @@ func (c *Controller) verifyExpectedIdentity(ctx context.Context) error {
 	return nil
 }
 func (c *Controller) Diagnostic(ctx context.Context) (string, error) {
+	if snap := c.session.snapshot(); snap.Report != nil {
+		st := snap.Report.State
+		sdActiveRun := st == "Run" && len(snap.Report.Progress) >= 4 && snap.Report.Progress[3] == 1
+		if st == "Tool" || sdActiveRun {
+			return "", fmt.Errorf("diagnostic query unavailable while machine is in %s state", st)
+		}
+	}
 	ctx, cancel := c.timeout(ctx)
 	defer cancel()
 	var raw string

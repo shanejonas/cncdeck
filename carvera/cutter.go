@@ -41,7 +41,11 @@ func (c *Controller) prepareTool(ctx context.Context, tool int, confirmed, calib
 		c.release()
 		return Record{}, err
 	}
-	if t.ActiveTool == nil || t.TargetTool == nil || (*t.TargetTool != -1 && *t.TargetTool != *t.ActiveTool) {
+	if t.ActiveTool == nil || t.TargetTool == nil {
+		c.release()
+		return Record{}, errors.New("tool status is unavailable")
+	}
+	if calibrateOnly && (*t.TargetTool != -1 && *t.TargetTool != *t.ActiveTool) {
 		c.release()
 		return Record{}, errors.New("another tool change is pending")
 	}

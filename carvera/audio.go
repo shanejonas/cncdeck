@@ -1048,7 +1048,30 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 	rmsDB := computeRMSdB(window)
 	chatterIndex, peakHz, toothHz := analyzeChatterSpectrum(d.smoothed[:], rpm, flutes)
 	chatterIndex = applyChatterRMSFloor(chatterIndex, rmsDB)
-	chatterActive := chatterIndex >= threshold
+
+	// On live microphone capture connected to a machine, suppress chatter
+	// alerts and auto-nudge whenever the spindle is not actively cutting
+	// (e.g. Idle, Tool change wait, or M490.2 tool-setter probing with RPM=0).
+	cuttingActive := true
+	if d.am.backend != "file" && d.am.ctrl != nil {
+		st := d.am.ctrl.Status()
+		if st.Connected && st.Report != nil {
+			liveRPM := 0.0
+			if len(st.Report.Spindle) > 0 && finite(st.Report.Spindle[0]) {
+				liveRPM = st.Report.Spindle[0]
+			}
+			liveFeed := 0.0
+			if len(st.Report.Feed) > 0 && finite(st.Report.Feed[0]) {
+				liveFeed = st.Report.Feed[0]
+			}
+			cuttingActive = st.Report.State == "Run" && liveRPM >= 1000 && liveFeed > 0
+		}
+	}
+	if !cuttingActive {
+		chatterIndex = 0
+		peakHz = 0
+	}
+	chatterActive := cuttingActive && chatterIndex >= threshold
 	bins := downsampleSpectrumBins(d.smoothed[:])
 
 	d.am.mu.Lock()

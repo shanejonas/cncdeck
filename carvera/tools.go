@@ -3,11 +3,13 @@ package carvera
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"cncdeck/protocol"
 )
@@ -63,6 +65,13 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 	if err != nil {
 		return r, err
 	}
+	if start.Report != nil {
+		st := start.Report.State
+		sdActiveRun := st == "Run" && ((len(start.Report.Feed) > 0 && start.Report.Feed[0] > 0) || (len(start.Report.Progress) >= 4 && start.Report.Progress[3] == 1))
+		if st == "Tool" || st == "Alarm" || sdActiveRun {
+			return r, fmt.Errorf("tool inspection requires Idle state (machine is %s)", st)
+		}
+	}
 	r.Identity, err = c.Identity(ctx)
 	if err != nil {
 		return r, err
@@ -70,29 +79,46 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 	if !strings.HasPrefix(r.Identity["model"], "CA1,") || !communityProfile(r.Identity["version"]) {
 		return r, errors.New("tool inspection supports CA1 community 2.2.0c")
 	}
-	modal, err := c.inspectionText(ctx, queryModal)
-	if err != nil {
-		return r, err
-	}
-	r.Reports["$G"] = modal
-	for _, line := range strings.Split(modal, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "[G") && strings.HasSuffix(line, "]") {
-			if r.Modal != nil {
-				return r, errors.New("multiple modal reports")
+	for attempt := 0; attempt < 2; attempt++ {
+		modal, err := c.inspectionText(ctx, queryModal)
+		if err != nil {
+			return r, err
+		}
+		r.Reports["$G"] = modal
+		r.Modal = nil
+		r.Units = ""
+		r.CoordinateSystem = ""
+		for _, line := range strings.Split(modal, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[G") && strings.HasSuffix(line, "]") {
+				if r.Modal != nil {
+					return r, errors.New("multiple modal reports")
+				}
+				r.Modal = strings.Fields(strings.Trim(line, "[]"))
 			}
-			r.Modal = strings.Fields(strings.Trim(line, "[]"))
 		}
-	}
-	for _, word := range r.Modal {
-		if word == "G21" {
-			r.Units = "mm"
+		for _, word := range r.Modal {
+			if word == "G21" {
+				r.Units = "mm"
+			}
+			if word == "G20" {
+				r.Units = "inch"
+			}
+			if isWCS(word) {
+				r.CoordinateSystem = word
+			}
 		}
-		if word == "G20" {
-			r.Units = "inch"
+		if r.Units != "" && r.CoordinateSystem != "" {
+			break
 		}
-		if isWCS(word) {
-			r.CoordinateSystem = word
+		if attempt == 0 {
+			// Carvera occasionally returns an empty/partial $G reply right as
+			// $H or M6 finishes; retry once after a short settle pause.
+			select {
+			case <-ctx.Done():
+				return r, ctx.Err()
+			case <-time.After(150 * time.Millisecond):
+			}
 		}
 	}
 	if r.Units == "" || r.CoordinateSystem == "" {

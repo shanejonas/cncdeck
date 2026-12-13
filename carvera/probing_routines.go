@@ -728,9 +728,6 @@ func (c *Controller) probedOriginMatchesLiveStatus(po ProbedWCSOrigin) bool {
 	if po.LastRecordID == "" || (!po.ProbedAxes[0] && !po.ProbedAxes[1] && !po.ProbedAxes[2]) {
 		return false
 	}
-	if !po.UpdatedAt.IsZero() && time.Since(po.UpdatedAt) > 24*time.Hour {
-		return false
-	}
 	activeWCS := c.ActiveWCS()
 	if activeWCS == "" {
 		activeWCS = "G54"

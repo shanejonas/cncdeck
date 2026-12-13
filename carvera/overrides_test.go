@@ -258,3 +258,45 @@ func TestMDIRunStateSpindleAndAuxiliaryMCodes(t *testing.T) {
 		t.Fatalf("expected Idle at 0 RPM after M5, got state=%q spindle=%v err=%v", st.Report.State, st.Report.Spindle, err)
 	}
 }
+
+func TestMDIAlarmRecovery(t *testing.T) {
+	ctx := context.Background()
+	c, sim := openMachiningController(t, simulator.Faults{})
+	setupProfile(t, c)
+
+	// Trigger Alarm via halt.
+	if _, err := c.Control(ctx, "halt"); err != nil {
+		t.Fatalf("halt failed: %v", err)
+	}
+	st, err := c.Refresh(ctx)
+	if err != nil || st.Report.State != "Alarm" {
+		t.Fatalf("expected Alarm state after halt, got %+v err=%v", st, err)
+	}
+
+	// Motion MDI must stay blocked in Alarm.
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "G53 G1 Z-5 F100", Confirmed: true}); err == nil {
+		t.Fatal("expected motion MDI to fail in Alarm state")
+	}
+
+	// E-stop active blocks M999 recovery.
+	sim.SetFaults(simulator.Faults{Version: "2.2.0c", EmergencyStop: true})
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "M999", Confirmed: true}); err == nil {
+		t.Fatal("expected M999 to fail while E-stop is active")
+	}
+
+	// Releasing E-stop allows M999 to clear Alarm back to Idle.
+	sim.SetFaults(simulator.Faults{Version: "2.2.0c"})
+	rec, err := c.RunMDI(ctx, MDIRequest{Command: "M999", Confirmed: true})
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("expected M999 to clear Alarm, got %+v err=%v", rec, err)
+	}
+	st, err = c.Refresh(ctx)
+	if err != nil || st.Report.State != "Idle" {
+		t.Fatalf("expected Idle after M999, got %+v err=%v", st, err)
+	}
+
+	// Alarm recovery commands are rejected once back in Idle.
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "$X", Confirmed: true}); err == nil {
+		t.Fatal("expected $X to be rejected in Idle state")
+	}
+}

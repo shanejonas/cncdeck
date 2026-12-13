@@ -69,6 +69,8 @@ type Faults struct {
 	RetryUploadPacket          uint32
 	CorruptDownload            bool
 	SilentStatus               bool
+	BlockDiagnoseDuringJob     bool // Match real Carvera 2.2.0c ignoring console "diagnose" while Run/Tool.
+	HaltRequiresM999           bool // Match Smoothieware HALT states where $X replies ok but stays in Alarm until M999.
 }
 type Server struct {
 	protocol        string
@@ -259,7 +261,7 @@ func (p *peer) status() {
 		return
 	}
 	p.s.mu.Lock()
-	state, pc, pos, rpm := p.s.state, p.s.progress, p.s.position, p.s.spindleRPM
+	state, pc, pos, rpm, playing := p.s.state, p.s.progress, p.s.position, p.s.spindleRPM, p.s.playing
 	offset := p.s.wcsOffsets[p.s.activeWCS]
 	feedOv, spindleOv := p.s.feedOverride, p.s.spindleOverride
 	p.s.mu.Unlock()
@@ -275,7 +277,7 @@ func (p *peer) status() {
 	if f.ToolOffset != nil {
 		tlo = *f.ToolOffset
 	}
-	_ = p.send(protocol.Status, []byte(fmt.Sprintf("<%s|MPos:%.4f,%.4f,%.4f,0,0|WPos:%.4f,%.4f,%.4f,0,0|F:0,100,%d|S:%.1f,10000,%d|T:%d,%.4f,%d|P:%d,%d,1,1,%d|R:0.0000|C:2,1,0,1>\n", state, pos[0], pos[1], pos[2], pos[0]-offset[0], pos[1]-offset[1], pos[2]-offset[2]-tlo, feedOv, rpm, spindleOv, tool, tlo, target, pc*20, pc, pc*20)))
+	_ = p.send(protocol.Status, []byte(fmt.Sprintf("<%s|MPos:%.4f,%.4f,%.4f,0,0|WPos:%.4f,%.4f,%.4f,0,0|F:0,100,%d|S:%.1f,10000,%d|T:%d,%.4f,%d|P:%d,%d,1,%d,%d|R:0.0000|C:2,1,0,1>\n", state, pos[0], pos[1], pos[2], pos[0]-offset[0], pos[1]-offset[1], pos[2]-offset[2]-tlo, feedOv, rpm, spindleOv, tool, tlo, target, pc*20, pc, boolInt(playing), pc*20)))
 }
 func (s *Server) serve(c net.Conn) {
 	defer s.wg.Done()
@@ -425,6 +427,12 @@ func (p *peer) handle(f protocol.Frame) {
 	case cmd == "model":
 		p.text("model = CA1, 2, 0, 0\n")
 	case cmd == "diagnose":
+		p.s.mu.Lock()
+		blockDiag := p.s.faults.BlockDiagnoseDuringJob && (p.s.state == "Run" || p.s.state == "Tool")
+		p.s.mu.Unlock()
+		if blockDiag {
+			return
+		}
 		p.diagnostic()
 	case cmd == "$G":
 		p.s.mu.Lock()
@@ -503,15 +511,23 @@ func (p *peer) handle(f protocol.Frame) {
 		p.text(fmt.Sprintf("X:%d Y:%d Z:%d \nok\n", boolInt(h), boolInt(h), boolInt(h)))
 	case cmd == "$H" || strings.HasPrefix(cmd, "G53 G1 ") || strings.HasPrefix(cmd, "G53 G0 ") || strings.HasPrefix(cmd, "G1 ") || strings.HasPrefix(cmd, "G0 "):
 		p.move(cmd)
-	case cmd == "$X":
+	case cmd == "$X" || cmd == "M999":
 		p.s.mu.Lock()
 		alarm := p.s.state == "Alarm" && !p.s.faults.EmergencyStop
-		if alarm {
+		needsM999 := cmd == "$X" && p.s.faults.HaltRequiresM999
+		if alarm && !needsM999 {
 			p.s.state = "Idle"
 		}
 		p.s.mu.Unlock()
-		if alarm {
-			p.text("[Caution: Unlocked]\nok\n")
+		if alarm && needsM999 {
+			p.text("ok\n")
+			p.status()
+		} else if alarm {
+			if cmd == "M999" {
+				p.text("WARNING: After HALT you should home as position is currently unknown\nok\n")
+			} else {
+				p.text("[Caution: Unlocked]\nok\n")
+			}
 			p.status()
 		} else {
 			p.text("error: alarm could not be cleared\n")

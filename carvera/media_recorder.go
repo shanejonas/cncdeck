@@ -1014,7 +1014,10 @@ func spindleActiveForMedia(s TelemetrySample) bool {
 	if s.State != "Run" {
 		return false
 	}
-	return s.SpindleRPM >= mediaSpindleActiveMinRPM || s.TargetRPM >= mediaSpindleActiveMinRPM
+	if s.SpindlePWM != nil && finite(*s.SpindlePWM) && *s.SpindlePWM <= 0.02 {
+		return false
+	}
+	return s.SpindleRPM >= mediaSpindleActiveMinRPM
 }
 
 func (mr *mediaRecorder) onTelemetry(sample TelemetrySample) {

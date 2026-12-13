@@ -1069,7 +1069,7 @@ def scenario_metrology_tools_sheets(pw) -> None:
             page.get_by_role("button", name="Begin input check").click()
             for state in ("closed", "open", "closed"):
                 page.get_by_role("button", name=f"Confirm {state} — take readings").click()
-            expect(page.locator("#error")).to_contain_text("input did not change")
+            expect(page.locator("#error")).to_contain_text("Input did not change")
             expect(page.get_by_role("heading", name="cover · failed")).to_be_visible()
             # Clear the intentional 400 from constant input check failure
             bad_responses[:] = [b for b in bad_responses if "/input-checks/" not in b]

@@ -361,14 +361,22 @@ func (c *Controller) SetEXTLive(ctx context.Context, enabled bool) (VacuumStatus
 		if err := c.ack(t, manualCommand, cmd); err != nil {
 			return err
 		}
-		diag, err := c.queryDiagnosticInTx(t)
-		if err != nil {
-			return err
+		if before.State == "Idle" {
+			diag, err := c.queryDiagnosticInTx(t)
+			if err != nil {
+				return err
+			}
+			if diag.EXT == nil || *diag.EXT != enabled {
+				return errors.New("EXT did not report the requested state")
+			}
+			verifiedEXT = cloneBoolPtr(diag.EXT)
+		} else {
+			// Carvera firmware blocks console "diagnose" while an SD job is in
+			// Run/Tool/Pause/Hold, causing a 5s deadline timeout that drops the
+			// live TCP session. Trust the firmware's "ok" reply for M851/M852.
+			v := enabled
+			verifiedEXT = &v
 		}
-		if diag.EXT == nil || *diag.EXT != enabled {
-			return errors.New("EXT did not report the requested state")
-		}
-		verifiedEXT = cloneBoolPtr(diag.EXT)
 		return nil
 	})
 	if err != nil {
@@ -507,6 +515,11 @@ func (c *Controller) startVacuumCooldown(d time.Duration) {
 				return
 			}
 			if c.ctx.Err() != nil {
+				return
+			}
+			// Never turn off dust extraction while the spindle is actively cutting.
+			snap := c.session.snapshot()
+			if snap.Connected && snap.Report != nil && snap.Report.State == "Run" {
 				return
 			}
 			_, _ = c.SetEXTLive(c.ctx, false)

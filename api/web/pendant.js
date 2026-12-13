@@ -72,6 +72,9 @@ export function pendantView(state, { fmt, date }) {
   const connected = !!s?.connected && !s?.stale;
   const isIdle = connected && r?.state === 'Idle' && (r?.spindle?.[0] ?? 0) === 0 && !state.manual;
   const isAlarm = connected && r?.state === 'Alarm' && !state.manual;
+  const isStationaryRun = connected && r?.state === 'Run' && (r?.feed?.[0] ?? 0) === 0 && !state.manual;
+  const mdiEnabled = isIdle || isAlarm || isStationaryRun;
+  const alarmCode = r?.fields?.H ? `H:${r.fields.H}` : '';
   const isHeld = connected && ['Hold', 'Pause'].includes(r?.state);
   const jogEnabled = isIdle && (s?.capability === 'simulator' || ready?.homed !== false);
   const extOn = state.vacuum?.ext_on ?? diag?.ext_on ?? null;
@@ -142,7 +145,7 @@ export function pendantView(state, { fmt, date }) {
       </button>
       ${holdButton}
       <button type="button" class="secondary pendant-util-btn" data-action="manual-home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
-      ${isAlarm ? '<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm">Clear Alarm</button>' : ''}
+      ${isAlarm ? `<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm">Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}</button>` : ''}
     </section>
 
     <section class="panel pendant-dro-panel" aria-label="Digital readout and machine status">
@@ -263,8 +266,8 @@ export function pendantView(state, { fmt, date }) {
         <div class="pendant-mdi-body section-space">
           <form id="mdi-form" class="mdi-form">
             <div class="mdi-input-row">
-              <input id="mdi-command" name="command" type="text" aria-label="MDI G-code command" placeholder="e.g. G54, G0 Z10, M3 S10000" autocomplete="off" ${isIdle ? '' : 'disabled'}>
-              <button type="submit" class="secondary" ${isIdle ? '' : 'disabled'}>Send MDI</button>
+              <input id="mdi-command" name="command" type="text" aria-label="MDI G-code command" placeholder="${isAlarm ? 'e.g. M999 or $X to clear alarm' : 'e.g. G54, G0 Z10, M3 S10000'}" autocomplete="off" ${mdiEnabled ? '' : 'disabled'}>
+              <button type="submit" class="secondary" ${mdiEnabled ? '' : 'disabled'}>Send MDI</button>
             </div>
             <label class="inline-check">
               <input id="mdi-allow-spindle" name="allow_spindle" type="checkbox">

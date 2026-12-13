@@ -201,7 +201,7 @@ export function updateJobProgress(status, jobs = null) {
       continue;
     }
 
-    const activeState = ['running', 'paused', 'tool_change_wait'].includes(jobState);
+    const activeState = ['running', 'paused', 'tool_change_wait', 'sd_active'].includes(jobState);
     const liveValid = status?.connected && !status.stale && activeState &&
       ['Run', 'Pause', 'Hold', 'Wait', 'Tool'].includes(report?.state) &&
       Number.isFinite(rawPercent) && rawPercent >= 0 && rawPercent <= 100;
@@ -270,6 +270,30 @@ export function updateJobProgress(status, jobs = null) {
   }
 }
 
+export function untrackedSDJobCard(status, toolLibrary = null) {
+  const r = status?.report;
+  const active = status?.connected && !status?.stale &&
+    ['Run', 'Tool', 'Pause', 'Hold'].includes(r?.state) &&
+    Number(r?.progress?.[3]) === 1;
+  if (!active) return '';
+  const pct = Number.isFinite(r?.progress?.[1]) ? Math.max(0, Math.min(100, r.progress[1])) : 0;
+  const line = Number.isFinite(r?.progress?.[0]) ? Math.round(r.progress[0]) : null;
+  const elapsed = Number.isFinite(r?.progress?.[2]) ? r.progress[2] : null;
+  const isToolWait = r?.state === 'Tool';
+  const targetTool = Number.isFinite(r?.tool?.[2]) && r.tool[2] >= 0 ? Math.round(r.tool[2]) : null;
+  const waitingLabel = targetTool != null ? toolName(targetTool, toolLibrary) : 'the requested tool';
+  const metaParts = [];
+  if (line != null) metaParts.push(`Line ${formatCount(line)}`);
+  if (elapsed != null && elapsed > 0) metaParts.push(`Elapsed ${formatRuntime(elapsed)}`);
+  return `<section class="panel job-active" data-current-job="sd_active" data-job-id="">
+    <header class="job-panel-heading"><div><h2>Controller SD program</h2><p>Active on machine controller</p></div><span class="job-state">${esc(isToolWait ? 'Waiting for tool change' : r.state)}</span></header>
+    ${isToolWait ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then confirm below or press the button on the mill to probe TLO and continue.</p>` : ''}
+    <div class="job-progress"><progress max="100" value="${Math.round(pct)}" aria-label="Controller SD program progress"></progress><span>${Math.round(pct)}%</span></div>
+    <p class="job-progress-meta mono fine"${metaParts.length ? '' : ' hidden'}>${esc(metaParts.join(' · '))}</p>
+    <div class="actions">${isToolWait ? `<button data-action="finish-cutter">Confirm ${esc(targetTool != null ? `T${targetTool}` : 'tool')} installed</button>` : ''}<button class="danger" data-action="halt-machining">Halt</button></div>
+  </section>`;
+}
+
 export function activeJobCard(job, setup = null, status = null, toolLibrary = null) {
   const waitingTool = job.state === 'tool_change_wait' ? resolveWaitingTool(job, setup, status) : null;
   const waitingLabel = waitingTool != null ? toolName(waitingTool, toolLibrary) : 'the requested tool';
@@ -323,16 +347,15 @@ function activeCutterError(cutter, status) {
   const text = formatCutterError(cutter?.error);
   if (!text) return '';
   if (cutter?.state === 'completed') return '';
+  const updatedMs = Date.parse(cutter?.updated_at || '');
+  if (Number.isFinite(updatedMs) && Date.now() - updatedMs > 10 * 60 * 1000) return '';
   const r = status?.report;
   const liveTool = r?.tool?.[0];
   const hasValidTlo = Number.isFinite(r?.tool?.[1]);
   const isIdle = status?.connected && !status?.stale && r?.state === 'Idle';
   if (isIdle && hasValidTlo) {
-    // If the target tool from that record is now loaded with a valid TLO, or
-    // the error is from an older session (>10 min ago), suppress the stale alert.
+    // If the target tool from that record is now loaded with a valid TLO, suppress the stale alert.
     if (cutter?.result?.tool != null && Number(cutter.result.tool) === Number(liveTool)) return '';
-    const updatedMs = Date.parse(cutter?.updated_at || '');
-    if (Number.isFinite(updatedMs) && Date.now() - updatedMs > 10 * 60 * 1000) return '';
   }
   return text;
 }
@@ -344,7 +367,8 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
   const connected = !!status?.connected && !status?.stale;
   const tool=status?.report?.tool?.[0];
   const reqTools=Array.isArray(prepared?.required_tools)?prepared.required_tools:[];
-  const needs=reqTools.length?reqTools[0]:null;
+  const schedFirst=Array.isArray(prepared?.tool_schedule)&&prepared.tool_schedule.length?prepared.tool_schedule[0]?.tool:null;
+  const needs=Number.isFinite(Number(schedFirst))&&Number(schedFirst)>0?Number(schedFirst):(reqTools.length?reqTools[0]:null);
   const cutterReady=tool>=1 && tool<=99 && Number.isFinite(status?.report?.tool?.[1]);
   const shouldPrepare=needs>=1 && needs<=99 && needs!==tool && (reqTools.length===1 || !cutterReady || !reqTools.includes(tool));
   const toolAction=shouldPrepare?`Prepare T${needs}`:'Change tool';
@@ -446,7 +470,7 @@ export function jobHistory(jobs, date, recordings = [], replayMarkup = '') {
   }
   rows.sort((a, b) => jobTimestampMs(b.job, b.rec) - jobTimestampMs(a.job, a.rec));
   if (!rows.length && !replayMarkup) return '';
-  const canRestart = job => !!job.file && ['halted', 'canceled', 'failed', 'ready', 'completed'].includes(job.state);
+  const canRestart = job => !!job.file && ['halted', 'canceled', 'failed', 'unknown', 'ready', 'completed'].includes(job.state);
   const formatTelemetrySummary = rec => {
     if (!rec) return '<span class="fine">—</span>';
     const parts = [];
@@ -473,7 +497,7 @@ export function jobHistory(jobs, date, recordings = [], replayMarkup = '') {
         const stateText = labels[job.state] ?? job.state;
         const stateCls = job.state === 'completed' ? 'good' : (job.state === 'failed' || job.state === 'halted' ? 'bad' : 'neutral');
         return `<tr>
-          <td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(ts)}</span>${job.error ? `<span class="job-error">${esc(job.error)}</span>` : ''}</td>
+          <td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(ts)}</span>${job.error ? `<span class="job-error">${esc(formatCutterError(job.error))}</span>` : ''}</td>
           <td class="nowrap"><span class="badge ${stateCls}">${esc(stateText)}</span></td>
           <td>${formatTelemetrySummary(rec)}</td>
           <td class="mono nowrap">${rec ? (alertCount > 0 ? `<span class="badge warn">${alertCount}</span>` : '0') : '—'}</td>

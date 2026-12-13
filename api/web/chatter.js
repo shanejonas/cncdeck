@@ -545,12 +545,10 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       if (attached) connectStream();
     } else {
       abortStream();
-      if (wasRunning || !lastFrame) {
-        lastFrame = null;
-        waterfallCanvas = null;
-        waterfallCtx = null;
-        drawIdleCanvas();
-      }
+      lastFrame = null;
+      waterfallCanvas = null;
+      waterfallCtx = null;
+      drawIdleCanvas();
     }
   }
 
@@ -656,6 +654,9 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
         }
         if (signal.aborted || !attached || !state.running) return;
         await new Promise(resolve => setTimeout(resolve, 1500));
+        if (signal.aborted || !attached) return;
+        await refreshStatus();
+        if (!state.running) return;
       }
     } finally {
       if (streamAbort === ctrl) streamAbort = null;

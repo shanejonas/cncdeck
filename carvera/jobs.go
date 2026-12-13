@@ -453,6 +453,9 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	startedAt := time.Now()
 	seenRunning := false
 	vacuumStarted := false
+	resumeVacuumPending := false
+	toolWaitTarget := 0
+	disconnected := false
 	var postToolWaitUntil time.Time
 	var runMaterial string
 	if setup, setupErr := c.Workspace(); setupErr == nil {
@@ -462,7 +465,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	c.BeginFlightRecordingWithContext(job.ID, job.Name, job.SHA256, runMaterial, toolsSnap)
 	defer func() {
 		_, _ = c.FinishFlightRecording(job.ID)
-		if vacuumStarted {
+		if vacuumStarted && !disconnected {
 			c.VacuumOnJobEnd(c.ctx)
 		}
 	}()
@@ -472,9 +475,6 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			return c.ctx.Err()
 		case <-time.After(50 * time.Millisecond):
 		}
-		if c.session.snapshot().Generation != generation || !c.session.snapshot().Connected {
-			return ErrDisconnected
-		}
 		current, err := c.Record(job.ID)
 		if err != nil {
 			return err
@@ -483,12 +483,41 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			release()
 			return c.transition(op.ID, current.State, current.Error, nil)
 		}
+		if c.session.snapshot().Generation != generation || !c.session.snapshot().Connected {
+			if seenRunning && c.cfg.Timeout >= 2*time.Second {
+				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx); ok {
+					generation = nextGen
+					_ = c.transition(job.ID, current.State, "reconnected to active machine job", nil)
+					continue
+				}
+			}
+			disconnected = true
+			return ErrDisconnected
+		}
 		inToolProbeWindow := current.State == "tool_change_wait" || (!postToolWaitUntil.IsZero() && time.Now().Before(postToolWaitUntil))
 		status, err := c.jobStatusRefresh(c.ctx, generation, seenRunning, inToolProbeWindow)
 		if err != nil {
+			if seenRunning && c.cfg.Timeout >= 2*time.Second && errors.Is(err, ErrDisconnected) {
+				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx); ok {
+					generation = nextGen
+					_ = c.transition(job.ID, current.State, "reconnected to active machine job", nil)
+					continue
+				}
+			}
+			if errors.Is(err, ErrDisconnected) {
+				disconnected = true
+			}
 			return err
 		}
 		if status.Generation != generation {
+			if seenRunning && c.cfg.Timeout >= 2*time.Second {
+				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx); ok {
+					generation = nextGen
+					_ = c.transition(job.ID, current.State, "reconnected to active machine job", nil)
+					continue
+				}
+			}
+			disconnected = true
 			return ErrDisconnected
 		}
 		if status.Report == nil || status.Stale {
@@ -512,12 +541,27 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 					vacuumStarted = true
 					c.VacuumOnJobStart(c.ctx)
 				} else if wasToolWait {
+					// Delay M851 S100 until M490.2 tool-length probing finishes
+					// (when spindle spins up), because Carvera blocks console
+					// commands during M490.2 and a 5s timeout drops the TCP link.
+					resumeVacuumPending = true
+				}
+			}
+			if resumeVacuumPending {
+				spindleSpinning := len(status.Report.Spindle) > 0 && status.Report.Spindle[0] > 0
+				toolSwapped := toolWaitTarget > 0 && len(status.Report.Tool) >= 1 && int(status.Report.Tool[0]) == toolWaitTarget
+				if spindleSpinning || (toolSwapped && c.cfg.Timeout < 2*time.Second) || (!postToolWaitUntil.IsZero() && time.Now().After(postToolWaitUntil)) {
+					resumeVacuumPending = false
 					c.VacuumOnJobResume(c.ctx)
 				}
 			}
 		case "Tool":
 			seenRunning = true
 			postToolWaitUntil = time.Now().Add(60 * time.Second)
+			resumeVacuumPending = false
+			if len(status.Report.Tool) >= 3 && status.Report.Tool[2] > 0 {
+				toolWaitTarget = int(status.Report.Tool[2])
+			}
 			if current.State != "tool_change_wait" {
 				if vacuumStarted {
 					c.VacuumOnToolWait(c.ctx)
@@ -530,6 +574,12 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 				_ = c.transition(job.ID, "paused", state+" observed", nil)
 			}
 		case "Idle":
+			// During the M490.2 tool-setter retract window, Carvera briefly
+			// reports Idle with Progress[3]==1 (SD playing) before spinning up
+			// the spindle; avoid calling confirmJobEnd mid-probe.
+			if inToolProbeWindow && len(status.Report.Progress) >= 4 && status.Report.Progress[3] == 1 {
+				continue
+			}
 			if seenRunning && current.State != "cancel_requested" {
 				finished, err := c.confirmJobEnd(generation)
 				if err != nil {
@@ -557,6 +607,38 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			return fmt.Errorf("start never observed: %w", context.DeadlineExceeded)
 		}
 	}
+}
+
+// waitForActiveJobReconnect waits up to 15 seconds for a transient TCP drop to
+// recover when an SD-card job is already running, and confirms via live status
+// that the controller is still executing (Run/Tool/Pause/Hold/Wait).
+func (c *Controller) waitForActiveJobReconnect(ctx context.Context) (uint64, bool) {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := c.session.snapshot()
+		if snap.Connected && snap.Generation > 0 {
+			st, err := c.jobStatusRefresh(ctx, snap.Generation, true, false)
+			if err == nil && st.Connected && st.Report != nil && !st.Stale {
+				switch st.Report.State {
+				case "Run", "Tool", "Pause", "Hold", "Wait":
+					return st.Generation, true
+				case "Idle":
+					if len(st.Report.Progress) >= 4 && st.Report.Progress[3] == 1 {
+						return st.Generation, true
+					}
+					return 0, false
+				default:
+					return 0, false
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return 0, false
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	return 0, false
 }
 
 // jobStatusRefresh polls live status during an active job with extended retry

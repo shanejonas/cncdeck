@@ -19,7 +19,11 @@ This skill defines the agent-in-the-loop workflow for turning real Carvera Air m
    - When real cutting ran *lighter* than predicted (`headroom_abundant`), step `kc11_scale` downward conservatively (never dropping below `0.72 × previous_scale` in one run — roughly a 1.35×–1.40× feed increase per iteration).
    - When real cutting hit *chatter*, *RPM droop*, or *high spindle load* (`chatter_limited` / `spindle_load_limited`), tighten `kc11_scale`, `max_force_n`, `max_deflection_mm`, and `avoid_chatter_hz` immediately.
 4. **Zero warnings before saving a revised program.**
-   Every tuned program must pass `simulate_cut` with zero errors/warnings (`rapid_into_uncut_stock`, `through_cut_into_parallels`, `excessive_plunge_rate`, `corner_engagement_spike`, `spindle_power_limit`, `excessive_deflection`).
+   Every tuned program must pass `simulate_cut` with zero errors/warnings (`rapid_into_uncut_stock`, `through_cut_into_parallels`, `excessive_plunge_rate`, `steep_tight_helix`, `corner_engagement_spike`, `spindle_power_limit`, `excessive_deflection`).
+5. **Empirical Carvera Air telemetry rules.**
+   - Carvera retains `S[1]` (`target_rpm`) after `M5` while `PWM == 0.000`—never treat `PWM == 0` moves as cutting load or RPM droop.
+   - Exclude the ~1.5 s spindle spin-up surge (`PWM = 0.90`) from peak-load and `kc11_scale` estimates; prefer full-stock cuts (not sliced `0.05 mm` skim continuations simulated against unmachined stock) when updating `kc11_scale`.
+   - Empirical free-air PWM baselines on our Carvera Air: `7k RPM ≈ 0.40`, `10k RPM ≈ 0.58`, `12k RPM ≈ 0.70`.
 
 ---
 

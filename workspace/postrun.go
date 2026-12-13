@@ -204,9 +204,38 @@ type parsedOperation struct {
 }
 
 var (
-	opCommentRe = regexp.MustCompile(`^\s*\(\s*([^()]{2,80})\s*\)\s*$`)
-	m6ToolRe    = regexp.MustCompile(`(?i)\bT(\d+)\b`)
+	opCommentRe   = regexp.MustCompile(`^\s*\(\s*([^()]{2,120})\s*\)\s*$`)
+	toolCommentRe = regexp.MustCompile(`(?i)^T\d+\b`)
+	m6ToolRe      = regexp.MustCompile(`(?i)\bT(\d+)\b`)
+	motionWordRe  = regexp.MustCompile(`(?i)(?:^|\s)G0?[0-3](?:\s|$)`)
 )
+
+func extractOperationCommentLabel(raw string) (string, bool) {
+	label := strings.TrimSpace(raw)
+	if label == "" || toolCommentRe.MatchString(label) {
+		return "", false
+	}
+	low := strings.ToLower(label)
+	// Canonical CamCraft / CNCdeck header: "(OPERATION: Op1_Chamfer_Outer - 2D CHAMFER - G54)"
+	if strings.HasPrefix(low, "operation:") {
+		rest := strings.TrimSpace(label[len("operation:"):])
+		if dash := strings.Index(rest, " - "); dash > 0 {
+			rest = strings.TrimSpace(rest[:dash])
+		}
+		if rest != "" {
+			return rest, true
+		}
+	}
+	if strings.HasPrefix(low, "op") || strings.Contains(low, "rough") || strings.Contains(low, "finish") ||
+		strings.Contains(low, "face") || strings.Contains(low, "pocket") || strings.Contains(low, "contour") ||
+		strings.Contains(low, "drill") || strings.Contains(low, "chamfer") || strings.Contains(low, "bore") ||
+		strings.Contains(low, "slot") || strings.Contains(low, "engrav") || strings.Contains(low, "thread") ||
+		strings.Contains(low, "vcarve") || strings.Contains(low, "v-carve") || strings.Contains(low, "hemi") ||
+		strings.Contains(low, "skim") {
+		return label, true
+	}
+	return "", false
+}
 
 func parseGCodeOperations(lines []string) []parsedOperation {
 	if len(lines) == 0 {
@@ -246,12 +275,7 @@ func parseGCodeOperations(lines []string) []parsedOperation {
 		}
 		upper := strings.ToUpper(trimmed)
 		if m := opCommentRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			label := strings.TrimSpace(m[1])
-			low := strings.ToLower(label)
-			if strings.HasPrefix(low, "op") || strings.Contains(low, "rough") || strings.Contains(low, "finish") ||
-				strings.Contains(low, "face") || strings.Contains(low, "pocket") || strings.Contains(low, "contour") ||
-				strings.Contains(low, "drill") || strings.Contains(low, "chamfer") || strings.Contains(low, "bore") ||
-				strings.Contains(low, "slot") || strings.Contains(low, "engrav") {
+			if label, ok := extractOperationCommentLabel(m[1]); ok {
 				if hasMotionInCurrent {
 					flush(lineNum - 1)
 					curStart = lineNum
@@ -294,7 +318,7 @@ func parseGCodeOperations(lines []string) []parsedOperation {
 				}
 			}
 		}
-		if strings.HasPrefix(upper, "G0") || strings.HasPrefix(upper, "G1") || strings.HasPrefix(upper, "G2") || strings.HasPrefix(upper, "G3") {
+		if motionWordRe.MatchString(codePart) {
 			hasMotionInCurrent = true
 		}
 	}
@@ -409,15 +433,41 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	var peakDeltaPWM, minBaselinePWM float64
 	var hasBaseline bool
 	var maxDroop float64
+	var reachedSpeed bool
+	var prevTargetRPM float64
+	var spinupStartedAt time.Time
 	for _, s := range input.Telemetry {
-		if load, ok := sampleLoadValue(s); ok && s.State == "Run" && s.SpindleRPM >= 500 {
-			allLoads = append(allLoads, load)
-			if load > report.Summary.PeakLoadPct {
-				report.Summary.PeakLoadPct = load
+		spindleDriven := s.SpindlePWM == nil || !finite(*s.SpindlePWM) || *s.SpindlePWM > 0.02
+		if s.State != "Run" || s.SpindleRPM < 500 || !spindleDriven {
+			reachedSpeed = false
+			spinupStartedAt = time.Time{}
+		} else {
+			if s.TargetRPM > prevTargetRPM+100 {
+				reachedSpeed = false
+				spinupStartedAt = s.At
+			}
+			if !reachedSpeed && s.TargetRPM > 0 && s.SpindleRPM < s.TargetRPM*0.90 && spinupStartedAt.IsZero() {
+				spinupStartedAt = s.At
+			}
+			settled := spinupStartedAt.IsZero() || s.At.IsZero() || s.At.Sub(spinupStartedAt) >= 4*time.Second
+			if (s.TargetRPM <= 0 || s.SpindleRPM >= s.TargetRPM*0.97) && settled {
+				reachedSpeed = true
+				spinupStartedAt = time.Time{}
 			}
 		}
-		if s.DeltaPWM != nil && finite(*s.DeltaPWM) && *s.DeltaPWM > peakDeltaPWM {
-			peakDeltaPWM = *s.DeltaPWM
+		if s.TargetRPM > 0 {
+			prevTargetRPM = s.TargetRPM
+		}
+		if reachedSpeed {
+			if load, ok := sampleLoadValue(s); ok && s.State == "Run" && s.SpindleRPM >= 500 {
+				allLoads = append(allLoads, load)
+				if load > report.Summary.PeakLoadPct {
+					report.Summary.PeakLoadPct = load
+				}
+			}
+			if s.DeltaPWM != nil && finite(*s.DeltaPWM) && *s.DeltaPWM > peakDeltaPWM {
+				peakDeltaPWM = *s.DeltaPWM
+			}
 		}
 		if s.BaselinePWM != nil && finite(*s.BaselinePWM) && *s.BaselinePWM > 0 && (!hasBaseline || *s.BaselinePWM < minBaselinePWM) {
 			minBaselinePWM = *s.BaselinePWM
@@ -432,7 +482,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				peakTemp = *s.SpindleTempC
 			}
 		}
-		if s.State == "Run" && s.TargetRPM >= 3000 && s.SpindleRPM >= 500 && s.SpindleRPM < s.TargetRPM {
+		if reachedSpeed && s.State == "Run" && spindleDriven && s.TargetRPM >= 3000 && s.SpindleRPM >= 500 && s.SpindleRPM < s.TargetRPM {
 			droop := (s.TargetRPM - s.SpindleRPM) / s.TargetRPM * 100.0
 			if droop > maxDroop {
 				maxDroop = droop

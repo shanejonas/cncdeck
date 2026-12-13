@@ -193,8 +193,10 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		return p, errors.New("locate stock and set G54 for the current setup")
 	}
 
+	// When the machine is already verified Idle, a leftover TargetTool from a
+	// previously halted M6 does not mean a tool change is in progress; check
+	// ActiveTool and verified TLO consistency instead.
 	if t.ActiveTool == nil || *t.ActiveTool < 1 || *t.ActiveTool > 99 ||
-		t.TargetTool == nil || (*t.TargetTool != -1 && *t.TargetTool != *t.ActiveTool) ||
 		t.CurrentMeasurement == nil || t.ReferenceMeasurement == nil ||
 		*t.CurrentMeasurement >= 0 || *t.ReferenceMeasurement >= 0 ||
 		!nearFloat(*t.CurrentMeasurement-*t.ReferenceMeasurement, *t.CoordinateTLO, .003) {

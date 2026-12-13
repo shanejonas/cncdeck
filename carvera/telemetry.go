@@ -235,6 +235,8 @@ type activeFlightRecording struct {
 	chatterSeconds    float64
 	autoNudgeCount    int
 	lastAcousticAt    time.Time
+	lastSampleState   string
+	lastParkedAt      time.Time
 	alerts            []WatchdogAlert
 	samples           []TelemetrySample
 	acoustics         []AcousticSample
@@ -432,19 +434,50 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	var faults []pendingFault
 
 	hub.mu.Lock()
-	// Track per-RPM-band no-load PWM baseline and derive DeltaPWM + SpindleLoadPct
-	// from remaining ESC PWM headroom: Load% = clamp((PWM - BasePWM) / (1 - BasePWM) * 100, 0, 100).
 	effectiveTarget := sample.TargetRPM
 	if sample.SpindleOverridePct > 0 {
 		effectiveTarget = sample.TargetRPM * (sample.SpindleOverridePct / 100.0)
 	}
-	if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0 && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 {
+	// Carvera firmware retains the last S target RPM even after M5 turns the
+	// spindle off (PWM == 0.000). Treat the spindle as commanded ON only when
+	// PWM is unavailable (simulator/legacy) or strictly above 0.02.
+	spindleDriven := sample.SpindlePWM == nil || !finite(*sample.SpindlePWM) || *sample.SpindlePWM > 0.02
+
+	// Track spindle spin-up windows (job start, M5->M3 op transitions, RPM step-up)
+	// so normal motor ramp-up (including PWM=0.90 acceleration surges) does not
+	// trigger false RPM droop alerts or pollute steady-state peak load metrics.
+	if sample.State != "Run" || effectiveTarget < policy.MinTargetRPM || !spindleDriven {
+		hub.reachedTarget = false
+		hub.spinupGraceUntil = time.Time{}
+	} else {
+		enteredRun := hub.lastState != "Run"
+		targetRaised := effectiveTarget > hub.lastTargetRPM+100
+		restartedFromStop := hub.lastSpindleRPM < 500 && sample.SpindleRPM <= 500 && hub.reachedTarget
+		if enteredRun || targetRaised || restartedFromStop {
+			hub.reachedTarget = false
+			hub.spinupGraceUntil = sample.At.Add(spindleSpinupGrace)
+			hub.droopStreak = 0
+			hub.droopLatched = false
+		}
+		if sample.SpindleRPM >= effectiveTarget*(1.0-policy.RPMDroopPercent/100.0) {
+			hub.reachedTarget = true
+		}
+	}
+	accelerating := sample.SpindleRPM > hub.lastSpindleRPM+50
+	nearTarget := effectiveTarget >= 1000 && sample.SpindleRPM >= effectiveTarget*0.92
+	deadStopEnergizing := sample.SpindleRPM < 500 && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil.Add(-(spindleSpinupGrace - spindleDeadStopGrace)))
+	inSpinupGrace := !hub.reachedTarget && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil) && (deadStopEnergizing || accelerating)
+	spinupSurge := !nearTarget && (inSpinupGrace || accelerating)
+	steadyCuttingSpindle := sample.State == "Run" && spindleDriven && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge && (hub.reachedTarget || nearTarget)
+
+	// Track per-RPM-band no-load PWM baseline and derive DeltaPWM + SpindleLoadPct
+	// from remaining ESC PWM headroom: Load% = clamp((PWM - BasePWM) / (1 - BasePWM) * 100, 0, 100).
+	if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0 && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge {
 		band := int(math.Round(effectiveTarget/500.0)) * 500
 		if hub.pwmBaselineByRPM == nil {
 			hub.pwmBaselineByRPM = map[int]float64{}
 		}
 		base, exists := hub.pwmBaselineByRPM[band]
-		nearTarget := sample.SpindleRPM >= effectiveTarget*0.92
 		if nearTarget && (!exists || *sample.SpindlePWM < base) {
 			base = *sample.SpindlePWM
 			hub.pwmBaselineByRPM[band] = base
@@ -473,60 +506,47 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	// Append to active job flight recording if running.
 	if hub.active != nil {
 		rec := hub.active
-		rec.sampleCount++
-		if sample.SpindleRPM > rec.peakRPM {
-			rec.peakRPM = sample.SpindleRPM
-		}
-		if sample.SpindleTempC != nil && finite(*sample.SpindleTempC) && *sample.SpindleTempC > rec.peakTempC {
-			rec.peakTempC = *sample.SpindleTempC
-		}
-		if sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > rec.peakPWM {
-			rec.peakPWM = *sample.SpindlePWM
-		}
-		if sample.BaselinePWM != nil && finite(*sample.BaselinePWM) && (!rec.hasBaselinePWM || *sample.BaselinePWM < rec.baselinePWM) {
-			rec.baselinePWM = *sample.BaselinePWM
-			rec.hasBaselinePWM = true
-		}
-		if sample.DeltaPWM != nil && finite(*sample.DeltaPWM) && *sample.DeltaPWM > rec.peakDeltaPWM {
-			rec.peakDeltaPWM = *sample.DeltaPWM
-		}
-		if sample.SpindleLoadPct != nil && finite(*sample.SpindleLoadPct) && *sample.SpindleLoadPct > rec.peakLoadPct {
-			rec.peakLoadPct = *sample.SpindleLoadPct
-		}
-		if sample.State == "Run" && sample.TargetRPM > 0 && hub.reachedTarget {
-			if !rec.hasLoadSample || sample.SpindleRPM < rec.minRPMUnderLoad {
-				rec.minRPMUnderLoad = sample.SpindleRPM
-				rec.hasLoadSample = true
+		parkedState := sample.State == "Tool" || sample.State == "Idle" || sample.State == "Pause" || sample.State == "Hold"
+		skipParkedDuplicate := parkedState && rec.lastSampleState == sample.State && !rec.lastParkedAt.IsZero() && sample.At.Sub(rec.lastParkedAt) < 30*time.Second
+		if !skipParkedDuplicate {
+			rec.sampleCount++
+			rec.lastSampleState = sample.State
+			if parkedState {
+				rec.lastParkedAt = sample.At
+			} else {
+				rec.lastParkedAt = time.Time{}
+			}
+			if sample.SpindleRPM > rec.peakRPM {
+				rec.peakRPM = sample.SpindleRPM
+			}
+			if sample.SpindleTempC != nil && finite(*sample.SpindleTempC) && *sample.SpindleTempC > rec.peakTempC {
+				rec.peakTempC = *sample.SpindleTempC
+			}
+			if steadyCuttingSpindle && sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > rec.peakPWM {
+				rec.peakPWM = *sample.SpindlePWM
+			}
+			if sample.BaselinePWM != nil && finite(*sample.BaselinePWM) && (!rec.hasBaselinePWM || *sample.BaselinePWM < rec.baselinePWM) {
+				rec.baselinePWM = *sample.BaselinePWM
+				rec.hasBaselinePWM = true
+			}
+			if steadyCuttingSpindle && sample.DeltaPWM != nil && finite(*sample.DeltaPWM) && *sample.DeltaPWM > rec.peakDeltaPWM {
+				rec.peakDeltaPWM = *sample.DeltaPWM
+			}
+			if steadyCuttingSpindle && sample.SpindleLoadPct != nil && finite(*sample.SpindleLoadPct) && *sample.SpindleLoadPct > rec.peakLoadPct {
+				rec.peakLoadPct = *sample.SpindleLoadPct
+			}
+			if sample.State == "Run" && spindleDriven && sample.TargetRPM > 0 && hub.reachedTarget {
+				if !rec.hasLoadSample || sample.SpindleRPM < rec.minRPMUnderLoad {
+					rec.minRPMUnderLoad = sample.SpindleRPM
+					rec.hasLoadSample = true
+				}
+			}
+			rec.samples = append(rec.samples, cloneTelemetrySample(sample))
+			if len(rec.samples) >= flightRecordingRawSoftCap {
+				rec.samples = decimateSamples(rec.samples, flightRecordingRawCompactLen)
 			}
 		}
-		rec.samples = append(rec.samples, cloneTelemetrySample(sample))
-		if len(rec.samples) >= flightRecordingRawSoftCap {
-			rec.samples = decimateSamples(rec.samples, flightRecordingRawCompactLen)
-		}
 	}
-
-	// Track spindle spin-up windows (job start, M5->M3 op transitions, RPM step-up)
-	// so normal motor ramp-up does not trigger false RPM droop alerts.
-	if sample.State != "Run" || effectiveTarget < policy.MinTargetRPM {
-		hub.reachedTarget = false
-		hub.spinupGraceUntil = time.Time{}
-	} else {
-		enteredRun := hub.lastState != "Run"
-		targetRaised := effectiveTarget > hub.lastTargetRPM+100
-		restartedFromStop := hub.lastSpindleRPM < 500 && sample.SpindleRPM <= 500 && hub.reachedTarget
-		if enteredRun || targetRaised || restartedFromStop {
-			hub.reachedTarget = false
-			hub.spinupGraceUntil = sample.At.Add(spindleSpinupGrace)
-			hub.droopStreak = 0
-			hub.droopLatched = false
-		}
-		if sample.SpindleRPM >= effectiveTarget*(1.0-policy.RPMDroopPercent/100.0) {
-			hub.reachedTarget = true
-		}
-	}
-	accelerating := sample.SpindleRPM > hub.lastSpindleRPM+50
-	deadStopEnergizing := sample.SpindleRPM < 500 && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil.Add(-(spindleSpinupGrace - spindleDeadStopGrace)))
-	inSpinupGrace := !hub.reachedTarget && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil) && (deadStopEnergizing || accelerating)
 
 	// Evaluate watchdog policy.
 	if policy.Enabled {
@@ -535,8 +555,8 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 			severity = "critical"
 		}
 
-		// 1. Spindle RPM droop check (active only while State == "Run" and outside spin-up).
-		if sample.State == "Run" && effectiveTarget >= policy.MinTargetRPM && !inSpinupGrace {
+		// 1. Spindle RPM droop check (active only while State == "Run", spindle is driven, and outside spin-up).
+		if sample.State == "Run" && spindleDriven && effectiveTarget >= policy.MinTargetRPM && !inSpinupGrace {
 			droopPct := ((effectiveTarget - sample.SpindleRPM) / effectiveTarget) * 100.0
 			if droopPct >= policy.RPMDroopPercent && !accelerating {
 				hub.droopStreak++

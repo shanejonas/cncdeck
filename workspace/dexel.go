@@ -733,8 +733,14 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		return eff, cal, true
 	}
 
+	var helixActive bool
+	var helixCenterX, helixCenterY, helixStartZ float64
+	var helixWarned bool
+
 	for moveIdx, m := range report.Moves {
 		if !isSimulatableMove(m) {
+			helixActive = false
+			helixWarned = false
 			continue
 		}
 
@@ -884,6 +890,12 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					Limit:       rapidStockMarginMM,
 					Coordinates: setup.Stock.Pose.Apply(worstStockPt),
 				})
+			}
+			if m.Motion == "G0" {
+				if stockPts[len(stockPts)-1][2]-stockPts[0][2] > 0.5 || xyLen > tool.DiameterMM {
+					helixActive = false
+					helixWarned = false
+				}
 			}
 			continue
 		}
@@ -1269,6 +1281,37 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 				})
 			}
 			dz := stockPts[len(stockPts)-1][2] - stockPts[0][2]
+			if dz > 0.5 {
+				helixActive = false
+				helixWarned = false
+			} else if m.Arc != nil && m.Arc.Plane == "G17" && dz < -1e-4 && xyLen > 1e-6 && tool.Kind != "threadmill" && tool.DiameterMM > 0 {
+				rampDeg := math.Atan2(-dz, xyLen) * 180.0 / math.Pi
+				cx, cy := m.Arc.Center[0], m.Arc.Center[1]
+				if !helixActive || math.Hypot(cx-helixCenterX, cy-helixCenterY) > tool.DiameterMM*0.5 {
+					helixActive = true
+					helixCenterX, helixCenterY = cx, cy
+					helixStartZ = stockPts[0][2]
+					helixWarned = false
+				}
+				continuousDepth := helixStartZ - stockPts[len(stockPts)-1][2]
+				tightGap := m.Arc.Radius < tool.DiameterMM*0.15
+				steepRamp := rampDeg > 6.0
+				if !helixWarned && continuousDepth > tool.DiameterMM*2.0 && (tightGap || steepRamp) {
+					helixWarned = true
+					addWarning(PhysicsWarning{
+						Line:        m.Line,
+						Code:        "steep_tight_helix",
+						Severity:    "warning",
+						Message:     fmt.Sprintf("Line %d (%s): continuous helical bore descends %.1f mm without a chip-clearing peck retract (orbit radius %.3f mm, %.1f° ramp) — pilot-drill or add peck retracts every ~2 mm to prevent chip packing", m.Line, m.Motion, continuousDepth, m.Arc.Radius, rampDeg),
+						Metric:      continuousDepth,
+						Limit:       tool.DiameterMM * 2.0,
+						Coordinates: warnPlatePt,
+					})
+				}
+			} else if xyLen > tool.DiameterMM {
+				helixActive = false
+				helixWarned = false
+			}
 			if dz < -1e-6 && feedVal > 0 && pathLen > 1e-9 {
 				plungeRate := feedVal * (-dz / pathLen)
 				if plungeRate > matLimits.MaxPlungeMMMin {
