@@ -463,10 +463,15 @@ func (p *peer) handle(f protocol.Frame) {
 		}
 		p.s.mu.Lock()
 		offsets := p.s.wcsOffsets
+		rotations := p.s.wcsRotations
 		p.s.mu.Unlock()
 		var b strings.Builder
 		for i := 0; i < 6; i++ {
-			fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,0]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2])
+			if rotations[i] == 0 {
+				fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,0]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2])
+			} else {
+				fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,%.4f]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2], rotations[i])
+			}
 		}
 		fmt.Fprintf(&b, "[G92:0,0,0,0,0]\n[TL0:%.4f]\n[PRB:0,0,0:0]\nok\n", tlo)
 		p.text(b.String())

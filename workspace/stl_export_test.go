@@ -257,3 +257,54 @@ func TestSTLDexelWatertightAndVolume(t *testing.T) {
 		t.Fatal("expected error for mismatched dexel grid length")
 	}
 }
+
+func TestDefaultWorkOriginInPlateUnifiedWithPlaceStockAt270Deg(t *testing.T) {
+	s := Default()
+	yaw := 270.0
+	p, err := PreviewJaws(JawRequest{Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X223-Y181", Rotation: &yaw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Setup.Stock.Size = Vec3{64.0, 76.5, 28.15}
+	p, err = PreviewJaws(JawRequest{Setup: p.Setup, ViseID: "vise-1", Action: "place-stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	placed := p.Setup
+	if placed.Stock.Pose.Yaw != 0 {
+		t.Fatalf("PlaceStock set Stock.Pose.Yaw = %.3f, want 0", placed.Stock.Pose.Yaw)
+	}
+
+	// Zero out WorkOrigin and verify DefaultWorkOriginInPlate returns identical front-left-top with Yaw=0.
+	cleared := copySetup(placed)
+	cleared.WorkOrigin = Pose{}
+	got, err := DefaultWorkOriginInPlate(cleared)
+	if err != nil {
+		t.Fatalf("DefaultWorkOriginInPlate failed: %v", err)
+	}
+	if got.Yaw != 0 {
+		t.Fatalf("DefaultWorkOriginInPlate Yaw = %.3f, want 0", got.Yaw)
+	}
+	for i := 0; i < 3; i++ {
+		if math.Abs(got.Position[i]-placed.WorkOrigin.Position[i]) > 1e-6 {
+			t.Fatalf("DefaultWorkOriginInPlate Position[%d] = %.4f, want %.4f", i, got.Position[i], placed.WorkOrigin.Position[i])
+		}
+	}
+
+	// Even with a legacy un-normalized 270° stock pose, DefaultWorkOriginInPlate must return front-left-top with Yaw=0.
+	legacy := copySetup(cleared)
+	legacy.Stock.Size = Vec3{76.5, 64.0, 28.15}
+	legacy.Stock.Pose.Yaw = 270.0
+	gotLegacy, err := DefaultWorkOriginInPlate(legacy)
+	if err != nil {
+		t.Fatalf("DefaultWorkOriginInPlate(legacy) failed: %v", err)
+	}
+	if gotLegacy.Yaw != 0 {
+		t.Fatalf("DefaultWorkOriginInPlate(legacy) Yaw = %.3f, want 0", gotLegacy.Yaw)
+	}
+	for i := 0; i < 3; i++ {
+		if math.Abs(gotLegacy.Position[i]-placed.WorkOrigin.Position[i]) > 1e-6 {
+			t.Fatalf("DefaultWorkOriginInPlate(legacy) Position[%d] = %.4f, want %.4f", i, gotLegacy.Position[i], placed.WorkOrigin.Position[i])
+		}
+	}
+}

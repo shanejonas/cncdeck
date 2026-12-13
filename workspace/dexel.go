@@ -563,6 +563,7 @@ func buildDexelGrid(stock Stock, requestedResMM float64) (DexelGrid, float64, er
 // evaluates per-move cutting engagement against Carvera Air material limits, and
 // optionally compares the finished dexel surface against a target CAD mesh.
 func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult, error) {
+	NormalizeStockOrientation(&setup)
 	if !validPose(setup.WorkOrigin) {
 		return CutSimResult{}, errors.New("invalid work origin pose")
 	}
@@ -1435,7 +1436,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	res.Grid = grid
 
 	if opts.TargetPart != nil {
-		targetPose := setup.Stock.Pose
+		targetPose := Pose{Position: setup.Stock.Pose.Position, Yaw: 0}
 		if opts.TargetPose != nil {
 			targetPose = *opts.TargetPose
 		}

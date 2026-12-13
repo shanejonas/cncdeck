@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"cncdeck/protocol"
 	"cncdeck/simulator"
 )
 
@@ -582,5 +583,100 @@ func TestBossCenterResolvedPlateAndWorkspaceOrigin(t *testing.T) {
 	}
 	if !originsAfterRestart["G54"].CurrentSession {
 		t.Fatalf("expected G54 CurrentSession=true after restart while live machine holds matching offset, got %+v", originsAfterRestart["G54"])
+	}
+}
+
+func TestProbeTravelZUpperZeroFallbackAndNonG54RotatedLiveMatch(t *testing.T) {
+	// P1-5: When profile has negative Minimum and nil Maximum (real Carvera Air config.txt),
+	// checkTravelPoints must enforce upper = 0.0 and reject Z > 0 retracts.
+	zMin := -121.0
+	xMin := -302.0
+	yMin := -212.0
+	profile := &MachineProfile{
+		Axes: map[string]AxisLimits{
+			"X": {Minimum: &xMin, Maximum: nil},
+			"Y": {Minimum: &yMin, Maximum: nil},
+			"Z": {Minimum: &zMin, Maximum: nil},
+		},
+	}
+	if err := checkTravelPoints(profile, []ProbeWaypoint{
+		{Label: "retract clearance Z", Position: [3]float64{-100, -100, 2.5}},
+	}); err == nil || !strings.Contains(err.Error(), "Z maximum travel limit") {
+		t.Fatalf("expected Z > 0 retract to fail with nil Maximum and negative Minimum, got %v", err)
+	}
+	if err := checkTravelPoints(profile, []ProbeWaypoint{
+		{Label: "safe retract Z", Position: [3]float64{-100, -100, -1.0}},
+	}); err != nil {
+		t.Fatalf("expected Z = -1.0 to pass, got %v", err)
+	}
+
+	// P1-6a: Non-G54 active WCS (G55) after daemon restart when ActiveWCS() is empty.
+	ctx := context.Background()
+	surface := -30.0
+	c := setupMachine(t, "framed", simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(40.0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			SurfaceZ:   &surface,
+		},
+	})
+	setupProfile(t, c)
+	c.sim.SetPosition([3]float64{-120.0, -80.0, -20.0})
+	revG55, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "z_surface",
+		WCS:              "G55",
+		SetOrigin:        true,
+		SearchDistanceMM: 20.0,
+		ClearanceMM:      5.0,
+	})
+	if err != nil {
+		t.Fatalf("ReviewGeneralProbe G55: %v", err)
+	}
+	if _, err := c.RunGeneralProbe(ctx, revG55.ID, true); err != nil {
+		t.Fatalf("RunGeneralProbe G55: %v", err)
+	}
+
+	// Simulate daemon restart: new machiningSession and empty lastWCS (ActiveWCS() == "").
+	c.machiningSession = newID()
+	c.mu.Lock()
+	c.lastWCS = ""
+	c.mu.Unlock()
+	origins, err := c.ProbedOrigins()
+	if err != nil {
+		t.Fatalf("ProbedOrigins after restart on G55: %v", err)
+	}
+	if !origins["G55"].CurrentSession {
+		t.Fatalf("expected G55 CurrentSession=true after restart when ActiveWCS() is empty, got %+v", origins)
+	}
+
+	// P1-6b: liveOriginFromReport applies WCS rotation R (rotZ(R) * WPos + Origin = MPos).
+	wantOrigin := [3]float64{-140.0, -90.0, -70.0}
+	tlo := 40.0
+	rotDeg := 2.5
+	rad := rotDeg * math.Pi / 180.0
+	wpos := []float64{50.0, 30.0, 10.0}
+	mpos := []float64{
+		wantOrigin[0] + math.Cos(rad)*wpos[0] - math.Sin(rad)*wpos[1],
+		wantOrigin[1] + math.Sin(rad)*wpos[0] + math.Cos(rad)*wpos[1],
+		wantOrigin[2] + wpos[2] + tlo,
+	}
+	report := &protocol.Report{
+		State:   "Idle",
+		Machine: mpos,
+		Work:    wpos,
+		Tool:    []float64{999990, tlo, -1},
+		Fields:  map[string]string{"R": "2.5000"},
+	}
+	gotOrigin, ok := liveOriginFromReport(report, true)
+	if !ok {
+		t.Fatal("liveOriginFromReport returned ok=false")
+	}
+	for i := 0; i < 3; i++ {
+		if math.Abs(gotOrigin[i]-wantOrigin[i]) > 1e-6 {
+			t.Fatalf("liveOriginFromReport[%d] = %.6f, want %.6f", i, gotOrigin[i], wantOrigin[i])
+		}
 	}
 }

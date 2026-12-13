@@ -79,6 +79,7 @@ func TestRotateSetupMovesJawsAndStockTogether(t *testing.T) {
 	s = indicate(t, s, .01)
 	s = jawAction(t, s, "place-stock", "", "")
 	original := copySetup(s)
+	origSize := original.Stock.Size
 	for _, yaw := range []float64{90, 180, 270, 0} {
 		before := copySetup(s)
 		s0 := s.Vises[0].Jaws.Fixed.Pose
@@ -96,7 +97,15 @@ func TestRotateSetupMovesJawsAndStockTogether(t *testing.T) {
 		for i, x := range f.Inverse(s.Vises[0].Jaws.Adjustable.Pose.Position) {
 			closeTo(t, x, adj[i])
 		}
-		closeTo(t, s.Stock.Pose.Yaw, yaw+.01)
+		// Stock always remains plate-aligned (Yaw == 0) with Size in Plate [X, Y, Z].
+		closeTo(t, s.Stock.Pose.Yaw, 0)
+		wantSize := origSize
+		if yaw == 90 || yaw == 270 {
+			wantSize = Vec3{origSize[1], origSize[0], origSize[2]}
+		}
+		for i := 0; i < 3; i++ {
+			closeTo(t, s.Stock.Size[i], wantSize[i])
+		}
 		if s.Vises[0].Jaws.Registration.State != "stale" || s.Stock.Holding.SeatState != "needs-review" || s.Stock.Holding.ClampState != "needs-review" {
 			t.Fatal("rotation reused dependent results")
 		}
@@ -340,4 +349,74 @@ func TestSearchExplainsContactNoFit(t *testing.T) {
 	if !found {
 		t.Fatal("specific no-fit reason missing", q.Problems)
 	}
+}
+
+func TestNormalizeStockOrientationPreservesFootprintAndSeating(t *testing.T) {
+	// Build a valid 270-degree vise setup with Plate-aligned 64 x 76.5 x 28.15 stock.
+	s := Default()
+	s.Stock.Size = Vec3{64.0, 76.5, 28.15}
+	yaw := 270.0
+	p, err := PreviewJaws(JawRequest{Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X223-Y181", Rotation: &yaw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Restore Plate-aligned stock size after fixed jaw mount rotated the default stock.
+	p.Setup.Stock.Size = Vec3{64.0, 76.5, 28.15}
+	s = jawAction(t, p.Setup, "place-stock", "", "")
+	plans, err := SearchJaws(JawSearch{Setup: s, ViseID: "vise-1", Mode: "adjustable", StockSize: s.Stock.Size})
+	if err != nil || len(plans.Candidates) == 0 {
+		t.Fatalf("SearchJaws 270° failed: %v %v", err, plans.Problems)
+	}
+	s.Vises[0].Jaws.Adjustable = plans.Candidates[0].Adjustable
+	if !CheckContact(s).Valid {
+		t.Fatalf("expected valid 270° contact, got %+v", CheckContact(s))
+	}
+	wantLo, wantHi := StockBox(s.Stock).Bounds()
+
+	// Construct a legacy persisted setup with swapped Size + Yaw=270 and legacy PlacementKey.
+	legacy := copySetup(s)
+	legacy.Stock.Size = Vec3{76.5, 64.0, 28.15}
+	legacy.Stock.Pose.Yaw = 270.0
+	legacy.Stock.Holding.PlacementKey = placementKey(legacy, legacy.Vises[0])
+	legacyLo, legacyHi := StockBox(legacy.Stock).Bounds()
+	for i := 0; i < 3; i++ {
+		closeTo(t, legacyLo[i], wantLo[i])
+		closeTo(t, legacyHi[i], wantHi[i])
+	}
+
+	NormalizeStockOrientation(&legacy)
+	RefreshDependencies(&legacy)
+	closeTo(t, legacy.Stock.Pose.Yaw, 0)
+	closeTo(t, legacy.Stock.Size[0], 64.0)
+	closeTo(t, legacy.Stock.Size[1], 76.5)
+	closeTo(t, legacy.Stock.Size[2], 28.15)
+	gotLo, gotHi := StockBox(legacy.Stock).Bounds()
+	for i := 0; i < 3; i++ {
+		closeTo(t, gotLo[i], wantLo[i])
+		closeTo(t, gotHi[i], wantHi[i])
+	}
+	if legacy.Stock.Holding.SeatState != "planned" {
+		t.Fatalf("expected SeatState preserved across normalization, got %q", legacy.Stock.Holding.SeatState)
+	}
+	if !CheckContact(legacy).Valid {
+		t.Fatalf("expected normalized legacy setup to pass CheckContact, got %+v", CheckContact(legacy))
+	}
+
+	// 180° normalizes to Yaw=0 without swapping X and Y.
+	s180 := Default()
+	s180.Stock.Size = Vec3{120, 80, 20}
+	s180.Stock.Pose.Yaw = 180.0
+	NormalizeStockOrientation(&s180)
+	closeTo(t, s180.Stock.Pose.Yaw, 0)
+	closeTo(t, s180.Stock.Size[0], 120)
+	closeTo(t, s180.Stock.Size[1], 80)
+
+	// Non-orthogonal 30° is left unchanged.
+	s30 := Default()
+	s30.Stock.Size = Vec3{120, 80, 20}
+	s30.Stock.Pose.Yaw = 30.0
+	NormalizeStockOrientation(&s30)
+	closeTo(t, s30.Stock.Pose.Yaw, 30.0)
+	closeTo(t, s30.Stock.Size[0], 120)
+	closeTo(t, s30.Stock.Size[1], 80)
 }

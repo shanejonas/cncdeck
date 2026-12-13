@@ -450,3 +450,105 @@ func TestInferThreadMillPitchMMAndZeroPitchExport(t *testing.T) {
 		}
 	}
 }
+
+func TestCamCraftExport270VisePlateAlignedStockAndLegacyMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "cncdeck.db")
+	c, err := Open(context.Background(), Config{Database: dbPath, PollInterval: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Build a 270° vise setup clamping a 64 mm (Plate X) x 76.5 mm (Plate Y) x 28.15 mm (Z) stock.
+	s, err := c.Workspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	yaw := 270.0
+	p, err := workspace.PreviewJaws(workspace.JawRequest{
+		Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X223-Y181", Rotation: &yaw,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Setup.Stock.Size = workspace.Vec3{64.0, 76.5, 28.15}
+	p, err = workspace.PreviewJaws(workspace.JawRequest{
+		Setup: p.Setup, ViseID: "vise-1", Action: "place-stock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adj, err := workspace.SearchJaws(workspace.JawSearch{
+		Setup: p.Setup, ViseID: "vise-1", Mode: "adjustable", StockSize: p.Setup.Stock.Size,
+	})
+	if err != nil || len(adj.Candidates) == 0 {
+		t.Fatalf("SearchJaws 270° failed: err=%v problems=%v", err, adj.Problems)
+	}
+	p.Setup.Vises[0].Jaws.Adjustable = adj.Candidates[0].Adjustable
+	saved, err := c.SaveWorkspace(p.Setup)
+	if err != nil {
+		t.Fatalf("SaveWorkspace failed: %v", err)
+	}
+
+	// Simulate an older persisted state.db record with swapped Stock.Size + Stock.Pose.Yaw=270.
+	legacy := saved
+	legacy.Stock.Size = workspace.Vec3{76.5, 64.0, 28.15}
+	legacy.Stock.Pose.Yaw = 270.0
+	c.mu.Lock()
+	if err := c.store.setSetting("workspace", legacy); err != nil {
+		c.mu.Unlock()
+		t.Fatal(err)
+	}
+	c.mu.Unlock()
+
+	// Loading via Workspace() and ExportCamCraft() must normalize to Plate [64, 76.5, 28.15] with Yaw=0.
+	loaded, err := c.Workspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Stock.Pose.Yaw != 0 ||
+		math.Abs(loaded.Stock.Size[0]-64.0) > 1e-6 ||
+		math.Abs(loaded.Stock.Size[1]-76.5) > 1e-6 ||
+		math.Abs(loaded.Stock.Size[2]-28.15) > 1e-6 {
+		t.Fatalf("normalized Workspace Stock = size=%v yaw=%.3f, want [64 76.5 28.15] yaw=0",
+			loaded.Stock.Size, loaded.Stock.Pose.Yaw)
+	}
+
+	bundle, err := c.ExportCamCraft(context.Background())
+	if err != nil {
+		t.Fatalf("ExportCamCraft failed: %v", err)
+	}
+	if math.Abs(bundle.Context.StockSizeMM[0]-64.0) > 1e-6 ||
+		math.Abs(bundle.Context.StockSizeMM[1]-76.5) > 1e-6 ||
+		math.Abs(bundle.Context.StockSizeMM[2]-28.15) > 1e-6 {
+		t.Fatalf("CamCraft StockSizeMM = %v, want [64 76.5 28.15]", bundle.Context.StockSizeMM)
+	}
+
+	// Verify the exported fixture STL smooth insert inner faces in G54 X span exactly [0, 64.0] mm.
+	origin, err := workspace.DefaultWorkOriginInPlate(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixedInsertMinX, adjInsertMaxX float64
+	foundFixed, foundAdj := false, false
+	for _, box := range workspace.Obstacles(loaded) {
+		if box.Name == "vise-1 fixed-insert" {
+			lo, _ := box.Bounds()
+			fixedInsertMinX = origin.Inverse(lo)[0]
+			foundFixed = true
+		}
+		if box.Name == "vise-1 adjustable-insert" {
+			_, hi := box.Bounds()
+			adjInsertMaxX = origin.Inverse(hi)[0]
+			foundAdj = true
+		}
+	}
+	if !foundFixed || !foundAdj {
+		t.Fatalf("missing insert obstacles in setup: fixed=%v adj=%v", foundFixed, foundAdj)
+	}
+	gapX := fixedInsertMinX - adjInsertMaxX
+	if math.Abs(adjInsertMaxX-0.0) > 0.1 || math.Abs(fixedInsertMinX-64.0) > 0.1 || math.Abs(gapX-64.0) > 0.1 {
+		t.Fatalf("exported fixture insert gap in G54 X = [%.3f, %.3f] (span %.3f mm), want [0, 64.0] (span 64.0 mm)",
+			adjInsertMaxX, fixedInsertMinX, gapX)
+	}
+}

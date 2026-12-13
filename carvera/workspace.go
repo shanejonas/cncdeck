@@ -27,6 +27,7 @@ func (c *Controller) workspace() (workspace.Setup, error) {
 		return workspace.Default(), nil
 	}
 	s = workspace.Migrate(s)
+	workspace.NormalizeStockOrientation(&s)
 	workspace.RefreshDependencies(&s)
 	return s, err
 }
@@ -40,6 +41,7 @@ func (c *Controller) saveWorkspaceLocked(s workspace.Setup, allowReport, allowIn
 		return s, fmt.Errorf("%w: machine operation in progress", ErrBusy)
 	}
 	s = workspace.Migrate(s)
+	workspace.NormalizeStockOrientation(&s)
 	workspace.RefreshDependencies(&s)
 	if err := s.Validate(); err != nil {
 		return s, err

@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"cncdeck/protocol"
@@ -449,18 +451,8 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 	}
 	review.Waypoints = append(stageWaypoints, planGeneralProbeWaypoints(spec, probeOrigin)...)
 
-	if profilePtr != nil {
-		for _, wp := range review.Waypoints {
-			for axis, name := range []string{"X", "Y", "Z"} {
-				lim := profilePtr.Axes[name]
-				if lim.Minimum != nil && wp.Position[axis] < *lim.Minimum {
-					return review, fmt.Errorf("probe waypoint %q exceeds %s minimum travel limit (%.3f < %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Minimum)
-				}
-				if lim.Maximum != nil && wp.Position[axis] > *lim.Maximum {
-					return review, fmt.Errorf("probe waypoint %q exceeds %s maximum travel limit (%.3f > %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Maximum)
-				}
-			}
-		}
+	if err := checkTravelPoints(profilePtr, review.Waypoints); err != nil {
+		return review, err
 	}
 
 	end, err := c.Refresh(ctx)
@@ -724,25 +716,52 @@ func mergeProbedOrigin(dst *ProbedWCSOrigin, item parsedGeneralProbe, currentSes
 	dst.CurrentSession = currentSession
 }
 
+// liveOriginFromReport recovers the active WCS origin in machine coordinates
+// from a live status report, accounting for the report's active WCS rotation
+// angle R (rotZ(R) * WPos + Origin = MPos) and optionally subtracting tool
+// length offset from Z when includeTLO is true.
+func liveOriginFromReport(r *protocol.Report, includeTLO bool) (workspace.Vec3, bool) {
+	if r == nil || len(r.Machine) < 3 || len(r.Work) < 3 {
+		return workspace.Vec3{}, false
+	}
+	rotDeg := 0.0
+	if rawR := strings.TrimSpace(r.Fields["R"]); rawR != "" {
+		if parsed, err := strconv.ParseFloat(rawR, 64); err == nil && finite(parsed) {
+			rotDeg = parsed
+		}
+	}
+	rad := rotDeg * math.Pi / 180.0
+	cosR, sinR := math.Cos(rad), math.Sin(rad)
+	wx, wy := r.Work[0], r.Work[1]
+	origin := workspace.Vec3{
+		r.Machine[0] - (cosR*wx - sinR*wy),
+		r.Machine[1] - (sinR*wx + cosR*wy),
+		r.Machine[2] - r.Work[2],
+	}
+	if includeTLO {
+		if len(r.Tool) < 2 || !finite(r.Tool[1]) {
+			return workspace.Vec3{}, false
+		}
+		origin[2] -= r.Tool[1]
+	}
+	return origin, true
+}
+
 func (c *Controller) probedOriginMatchesLiveStatus(po ProbedWCSOrigin) bool {
 	if po.LastRecordID == "" || (!po.ProbedAxes[0] && !po.ProbedAxes[1] && !po.ProbedAxes[2]) {
 		return false
 	}
 	activeWCS := c.ActiveWCS()
-	if activeWCS == "" {
-		activeWCS = "G54"
-	}
-	if po.WCS != activeWCS {
+	if activeWCS != "" && po.WCS != activeWCS {
 		return false
 	}
 	status := c.session.snapshot()
 	if !status.Connected || status.Stale || status.Report == nil || len(status.Report.Machine) < 3 || len(status.Report.Work) < 3 {
 		return false
 	}
-	live := workspace.Vec3{
-		status.Report.Machine[0] - status.Report.Work[0],
-		status.Report.Machine[1] - status.Report.Work[1],
-		status.Report.Machine[2] - status.Report.Work[2],
+	live, ok := liveOriginFromReport(status.Report, false)
+	if !ok {
+		return false
 	}
 	if len(status.Report.Tool) >= 2 && finite(status.Report.Tool[1]) {
 		live[2] -= status.Report.Tool[1]

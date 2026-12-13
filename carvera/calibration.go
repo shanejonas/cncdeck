@@ -272,8 +272,15 @@ func checkTravelPoints(profile *MachineProfile, pts []ProbeWaypoint) error {
 			if lim.Minimum != nil && wp.Position[axis] < *lim.Minimum {
 				return fmt.Errorf("probe waypoint %q exceeds %s minimum travel limit (%.3f < %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Minimum)
 			}
-			if lim.Maximum != nil && wp.Position[axis] > *lim.Maximum {
-				return fmt.Errorf("probe waypoint %q exceeds %s maximum travel limit (%.3f > %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Maximum)
+			if lim.Maximum != nil {
+				if wp.Position[axis] > *lim.Maximum {
+					return fmt.Errorf("probe waypoint %q exceeds %s maximum travel limit (%.3f > %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Maximum)
+				}
+			} else if lim.Minimum != nil && *lim.Minimum < 0 {
+				const upper = 0.0
+				if wp.Position[axis] > upper {
+					return fmt.Errorf("probe waypoint %q exceeds %s maximum travel limit (%.3f > %.3f mm)", wp.Label, name, wp.Position[axis], upper)
+				}
 			}
 		}
 	}
@@ -753,7 +760,7 @@ func (c *Controller) ProbeStockAngle(ctx context.Context, spec StockAngleSpec, c
 				res.Applied = true
 			} else {
 				res.Applied = false
-				res.Note = "measured skew angle is non-zero; the active generalProbe command filter permits only R0, so WCS rotation was not written to the controller"
+				res.Note = "formatted WCS rotation command did not match the allowed generalProbe G10 L2 syntax, so WCS rotation was not written to the controller"
 			}
 		}
 		return nil

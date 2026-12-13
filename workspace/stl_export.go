@@ -135,10 +135,10 @@ func DefaultWorkOriginInPlate(s Setup) (Pose, error) {
 	if !validVec(s.Stock.Size, true) || !validPose(s.Stock.Pose) {
 		return Pose{}, errors.New("invalid stock dimensions or pose for default work origin")
 	}
-	corner := Vec3{-s.Stock.Size[0] / 2, -s.Stock.Size[1] / 2, s.Stock.Size[2]}
+	lo, hi := StockBox(s.Stock).Bounds()
 	return Pose{
-		Position: s.Stock.Pose.Apply(corner),
-		Yaw:      s.Stock.Pose.Yaw,
+		Position: Vec3{lo[0], lo[1], hi[2]},
+		Yaw:      0,
 	}, nil
 }
 

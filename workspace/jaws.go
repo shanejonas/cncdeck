@@ -364,6 +364,18 @@ func isStockFrontLeftTopOrigin(origin Pose, stock Stock) bool {
 		math.Abs(origin.Position[2]-hi[2]) <= 1e-3
 }
 
+// stockSpansInJaw projects plate-aligned stock dimensions [WidthX, LengthY, HeightZ]
+// into jaw-local axes (alongJaw, betweenJaws) for a jaw oriented at jawYaw degrees.
+// At 0°/180°, alongJaw is Size[0] (X) and betweenJaws is Size[1] (Y).
+// At 90°/270°, alongJaw is Size[1] (Y) and betweenJaws is Size[0] (X).
+func stockSpansInJaw(stockSize Vec3, jawYaw float64) (alongJaw, betweenJaws float64) {
+	q := (int(math.Round(jawYaw/90.0))%4 + 4) % 4
+	if q == 1 || q == 3 {
+		return stockSize[1], stockSize[0]
+	}
+	return stockSize[0], stockSize[1]
+}
+
 func PlaceStock(s *Setup, id string) error {
 	v, e := findVise(s, id)
 	if e != nil {
@@ -372,6 +384,7 @@ func PlaceStock(s *Setup, id string) error {
 	if !v.Jaws.Fixed.Mounted {
 		return errors.New("mount the fixed jaw first")
 	}
+	NormalizeStockOrientation(s)
 	syncOrigin := isStockFrontLeftTopOrigin(s.WorkOrigin, s.Stock)
 	h := &s.Stock.Holding
 	h.ViseID = id
@@ -379,7 +392,8 @@ func PlaceStock(s *Setup, id string) error {
 		h.SupportHeight = Fixtures().SupportHeight
 	}
 	p, basis := referencePose(*v)
-	s.Stock.Pose = Pose{Position: p.Apply(Vec3{h.AlongFace, -s.Stock.Size[1] / 2, 0}), Yaw: p.Yaw}
+	_, between := stockSpansInJaw(s.Stock.Size, p.Yaw)
+	s.Stock.Pose = Pose{Position: p.Apply(Vec3{h.AlongFace, -between / 2, 0}), Yaw: 0}
 	s.Stock.Pose.Position[2] = v.Jaws.Fixed.Pose.Position[2] + h.SupportHeight
 	s.Stock.Removed = false
 	s.Stock.SupportZ = s.Stock.Pose.Position[2]
@@ -387,7 +401,7 @@ func PlaceStock(s *Setup, id string) error {
 	s.Stock.SeatedOnVise = ""
 	if syncOrigin {
 		lo, hi := StockBox(s.Stock).Bounds()
-		s.WorkOrigin = Pose{Position: Vec3{lo[0], lo[1], hi[2]}}
+		s.WorkOrigin = Pose{Position: Vec3{lo[0], lo[1], hi[2]}, Yaw: 0}
 	}
 	h.Basis = basis
 	h.SeatState = "planned"
@@ -409,6 +423,7 @@ type ContactCheck struct {
 }
 
 func CheckContact(s Setup) ContactCheck {
+	NormalizeStockOrientation(&s)
 	r := ContactCheck{Problems: []string{}, Warnings: []string{"Contact uses configured plane assumptions. Insert installation, clamping force, deflection and actual seating are unverified."}}
 	h := s.Stock.Holding
 	if s.Stock.Removed {
@@ -430,10 +445,16 @@ func CheckContact(s Setup) ContactCheck {
 	if h.SupportHeight < Fixtures().SupportHeight-.001 {
 		r.Problems = append(r.Problems, "Support/parallels height is below the nominal jaw supports.")
 	}
+	along, between := stockSpansInJaw(s.Stock.Size, v.Jaws.Fixed.Pose.Yaw)
+	stockFrame := Pose{Position: s.Stock.Pose.Position, Yaw: v.Jaws.Fixed.Pose.Yaw}
+	if math.Abs(s.Stock.Pose.Yaw) > 0.5 {
+		along, between = s.Stock.Size[0], s.Stock.Size[1]
+		stockFrame = s.Stock.Pose
+	}
 	a := v.Jaws.Adjustable
 	mi, ma := math.Inf(1), math.Inf(-1)
-	for _, x := range []float64{-s.Stock.Size[0] / 2, s.Stock.Size[0] / 2} {
-		p := a.Pose.Inverse(s.Stock.Pose.Apply(Vec3{x, -s.Stock.Size[1] / 2, 0}))
+	for _, x := range []float64{-along / 2, along / 2} {
+		p := a.Pose.Inverse(stockFrame.Apply(Vec3{x, -between / 2, 0}))
 		gap := p[1] + inset(v.Jaws.AdjustableInset)
 		mi = math.Min(mi, gap)
 		ma = math.Max(ma, gap)
@@ -447,15 +468,15 @@ func CheckContact(s Setup) ContactCheck {
 	if v.Jaws.Inserts != "" {
 		halfWidth = SmoothInsert().Size[0] / 2
 	}
-	if math.Abs(local[0]) >= halfWidth+s.Stock.Size[0]/2 {
+	if math.Abs(local[0]) >= halfWidth+along/2 {
 		r.Problems = append(r.Problems, "Stock has no lateral overlap with the adjustable jaw.")
 	}
 	fixedLocal := v.Jaws.Fixed.Pose.Inverse(s.Stock.Pose.Position)
-	if math.Abs(fixedLocal[0]) >= halfWidth+s.Stock.Size[0]/2 {
+	if math.Abs(fixedLocal[0]) >= halfWidth+along/2 {
 		r.Problems = append(r.Problems, "Stock has no lateral overlap with the fixed jaw.")
 	}
 	overlap := func(x float64) float64 {
-		return math.Max(0, math.Min(halfWidth, x+s.Stock.Size[0]/2)-math.Max(-halfWidth, x-s.Stock.Size[0]/2))
+		return math.Max(0, math.Min(halfWidth, x+along/2)-math.Max(-halfWidth, x-along/2))
 	}
 	r.FixedOverlap = overlap(fixedLocal[0])
 	r.AdjustableOverlap = overlap(local[0])
@@ -467,7 +488,7 @@ func CheckContact(s Setup) ContactCheck {
 		if h.SupportHeight >= SmoothInsert().TopHeight {
 			r.Problems = append(r.Problems, "Stock support is above the smooth insert clamping face.")
 		}
-		if s.Stock.Size[1] < Fixtures().MinOpening {
+		if between < Fixtures().MinOpening {
 			r.Problems = append(r.Problems, "Stock is narrower than the vendor's 5 mm minimum clamping width with built-in parallels.")
 		}
 	} else {
@@ -483,6 +504,7 @@ func CheckContact(s Setup) ContactCheck {
 }
 func PreviewJaws(q JawRequest) (JawPreview, error) {
 	old := Migrate(q.Setup)
+	NormalizeStockOrientation(&old)
 	s := copySetup(old)
 	if e := s.validate(false); e != nil {
 		return JawPreview{}, e
@@ -556,7 +578,8 @@ func PreviewJaws(q JawRequest) (JawPreview, error) {
 		if !ok {
 			return JawPreview{}, errors.New("choose an adjustable left bolt hole first")
 		}
-		desired := s.Stock.Pose.Apply(Vec3{0, -s.Stock.Size[1] / 2, 0})
+		_, between := stockSpansInJaw(s.Stock.Size, j.Pose.Yaw)
+		desired := (Pose{Position: s.Stock.Pose.Position, Yaw: j.Pose.Yaw}).Apply(Vec3{0, -between / 2, 0})
 		desired[2] = s.Plate.Size[2]
 		rot := Pose{Position: desired, Yaw: j.Pose.Yaw}
 		p := rot.Inverse(h.Position)

@@ -586,6 +586,31 @@ func TestCADDiffSteppedBox(t *testing.T) {
 			t.Fatalf("rotated InTolerancePercent = %.2f%%, want > 95%%", res.CADDiff.InTolerancePercent)
 		}
 	})
+
+	t.Run("default_target_pose_plate_aligned_on_270_vise", func(t *testing.T) {
+		// Even when a legacy setup arrives with Stock.Pose.Yaw=270 (and swapped Size),
+		// SimulateCut normalizes stock to Plate axes and defaults TargetPose to Yaw=0.
+		setup := testSimSetup(sy, sx, sz)
+		setup.Stock.Pose.Yaw = 270.0
+		prog := makeRectPocketGCode(-px/2+r, px/2-r, -py/2+r, py/2-r, pocketDepth, 0.8, 300, 12000)
+
+		res, err := SimulateCut(setup, prog, CutSimOptions{
+			ResolutionMM: 0.25,
+			Material:     "delrin",
+			DefaultTool:  tool,
+			TargetPart:   &target,
+			ToleranceMM:  0.05,
+		})
+		if err != nil {
+			t.Fatalf("SimulateCut 270° default TargetPose failed: %v", err)
+		}
+		if res.Grid.StockPose.Yaw != 0 {
+			t.Fatalf("expected normalized Grid.StockPose.Yaw = 0, got %.3f", res.Grid.StockPose.Yaw)
+		}
+		if res.CADDiff == nil || res.CADDiff.InTolerancePercent <= 95.0 {
+			t.Fatalf("expected >95%% in-tolerance with plate-aligned default TargetPose, got %+v", res.CADDiff)
+		}
+	})
 }
 
 func TestDexelToolProfilesAndMultiTool(t *testing.T) {

@@ -77,10 +77,65 @@ func validateTwoSidedStock(stock TwoSidedStock) error {
 	return nil
 }
 
-// FlipTwoSidedStock rotates stock 180 degrees around the specified stock-local
-// axis ("X" reverses Y indices j -> NY-1-j; "Y" reverses X indices i -> NX-1-i),
-// maps each column's live interval to [sz - oldTop, sz - oldBottom], increments
-// OpIndex, and records FlippedAxis.
+// normalizeTwoSidedStockOrientation rotates an orthogonal stock grid (yaw within
+// 0.5° of 0, 90, 180, or 270°) into strictly plate-aligned coordinates
+// (StockPose.Yaw == 0) so axis flips always act in Plate/Machine X and Y.
+func normalizeTwoSidedStockOrientation(stock TwoSidedStock) TwoSidedStock {
+	if !finite(stock.StockPose.Yaw) || stock.StockPose.Yaw == 0 {
+		return stock
+	}
+	nearest := math.Round(stock.StockPose.Yaw / 90.0)
+	if math.Abs(stock.StockPose.Yaw-nearest*90.0) > 0.5 {
+		return stock
+	}
+	q := (int(nearest)%4 + 4) % 4
+	nx, ny := stock.NX, stock.NY
+	if q == 0 {
+		stock.StockPose.Yaw = 0
+		return stock
+	}
+	newNX, newNY := nx, ny
+	newDX, newDY := stock.DX, stock.DY
+	newSize := stock.StockSize
+	if q == 1 || q == 3 {
+		newNX, newNY = ny, nx
+		newDX, newDY = stock.DY, stock.DX
+		newSize[0], newSize[1] = stock.StockSize[1], stock.StockSize[0]
+	}
+	newTop := make([]float32, newNX*newNY)
+	newBottom := make([]float32, newNX*newNY)
+	for iy := 0; iy < ny; iy++ {
+		for ix := 0; ix < nx; ix++ {
+			var dstX, dstY int
+			switch q {
+			case 1:
+				dstX, dstY = ny-1-iy, ix
+			case 2:
+				dstX, dstY = nx-1-ix, ny-1-iy
+			case 3:
+				dstX, dstY = iy, nx-1-ix
+			}
+			srcIdx := iy*nx + ix
+			dstIdx := dstY*newNX + dstX
+			newTop[dstIdx] = stock.TopZ[srcIdx]
+			newBottom[dstIdx] = stock.BottomZ[srcIdx]
+		}
+	}
+	stock.NX = newNX
+	stock.NY = newNY
+	stock.DX = newDX
+	stock.DY = newDY
+	stock.StockSize = newSize
+	stock.StockPose.Yaw = 0
+	stock.TopZ = newTop
+	stock.BottomZ = newBottom
+	return stock
+}
+
+// FlipTwoSidedStock rotates stock 180 degrees around the specified Plate/Machine
+// axis ("X" reverses Machine Y indices j -> NY-1-j; "Y" reverses Machine X
+// indices i -> NX-1-i), maps each column's live interval to
+// [sz - oldTop, sz - oldBottom], increments OpIndex, and records FlippedAxis.
 func FlipTwoSidedStock(stock TwoSidedStock, axis string) (TwoSidedStock, error) {
 	if err := validateTwoSidedStock(stock); err != nil {
 		return TwoSidedStock{}, err
@@ -89,6 +144,7 @@ func FlipTwoSidedStock(stock TwoSidedStock, axis string) (TwoSidedStock, error) 
 	if normAxis != "X" && normAxis != "Y" {
 		return TwoSidedStock{}, fmt.Errorf("flip axis must be \"X\" or \"Y\" (got %q)", axis)
 	}
+	stock = normalizeTwoSidedStockOrientation(stock)
 
 	nx, ny := stock.NX, stock.NY
 	sz := stock.StockSize[2]
@@ -171,6 +227,8 @@ func SimulateOp2Cut(setup Setup, flipped TwoSidedStock, op2Program []byte, opts 
 	if err := validateTwoSidedStock(flipped); err != nil {
 		return Op2SimResult{}, err
 	}
+	NormalizeStockOrientation(&setup)
+	flipped = normalizeTwoSidedStockOrientation(flipped)
 	if setup.Stock.Removed {
 		return Op2SimResult{}, errors.New("cannot simulate Op 2 cut when stock is removed")
 	}

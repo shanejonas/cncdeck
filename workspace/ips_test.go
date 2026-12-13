@@ -297,3 +297,92 @@ func TestOp2ValidationErrors(t *testing.T) {
 		t.Fatal("expected error for mismatched TopZ slice length")
 	}
 }
+
+func TestFlipTwoSidedStock270ViseOp2AroundPlateX(t *testing.T) {
+	// Set up a 270° vise with plate-aligned 64 x 76.5 x 12 mm stock.
+	s := Default()
+	yaw := 270.0
+	p, err := PreviewJaws(JawRequest{Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X223-Y181", Rotation: &yaw})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Setup.Stock.Size = Vec3{64.0, 76.5, 12.0}
+	p, err = PreviewJaws(JawRequest{Setup: p.Setup, ViseID: "vise-1", Action: "place-stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := p.Setup
+	if setup.Stock.Pose.Yaw != 0 {
+		t.Fatalf("expected Stock.Pose.Yaw == 0 on 270° vise, got %.3f", setup.Stock.Pose.Yaw)
+	}
+	// Use top-center WorkOrigin for clean symmetric pocket coordinates.
+	setup.WorkOrigin = Pose{Position: Vec3{setup.Stock.Pose.Position[0], setup.Stock.Pose.Position[1], setup.Stock.Pose.Position[2] + setup.Stock.Size[2]}}
+
+	tool := CutTool{Number: 1, Kind: "endmill", DiameterMM: 4.0, FluteLengthMM: 16, Flutes: 2}
+	// Op 1 cuts a deep pocket strictly in the +X, +Y quadrant (X in [10, 22], Y in [15, 28]) to depth 8 mm.
+	op1Prog := makeRectPocketGCode(10, 22, 15, 28, 8.0, 1.5, 400, 12000)
+	op1Res, err := SimulateCut(setup, op1Prog, CutSimOptions{
+		ResolutionMM: 1.0,
+		Material:     "delrin",
+		DefaultTool:  tool,
+	})
+	if err != nil {
+		t.Fatalf("Op 1 SimulateCut failed: %v", err)
+	}
+
+	ips := NewTwoSidedFromDexel(op1Res.Grid)
+	flipped, err := FlipTwoSidedStock(ips, "X")
+	if err != nil {
+		t.Fatalf("FlipTwoSidedStock(X) failed: %v", err)
+	}
+	if flipped.StockPose.Yaw != 0 {
+		t.Fatalf("flipped StockPose.Yaw = %.3f, want 0", flipped.StockPose.Yaw)
+	}
+
+	// After flipping 180° around Plate X, the Op 1 pocket at (+X, +Y) must now be on the bottom at (+X, -Y)
+	// (Plate X preserved, Plate Y reversed!).
+	cellAt := func(st TwoSidedStock, localX, localY float64) (float32, float32) {
+		ix := int(math.Floor((localX + st.StockSize[0]*0.5) / st.DX))
+		iy := int(math.Floor((localY + st.StockSize[1]*0.5) / st.DY))
+		idx := iy*st.NX + ix
+		return st.TopZ[idx], st.BottomZ[idx]
+	}
+	_, botFlippedPosXNegY := cellAt(flipped, 16, -21)
+	_, botFlippedPosXPosY := cellAt(flipped, 16, 21)
+	_, botFlippedNegXPosY := cellAt(flipped, -16, 21)
+	if botFlippedPosXNegY < 7.0 {
+		t.Fatalf("expected flipped Op 1 pocket at (+X,-Y) with BottomZ ~8, got %.2f", botFlippedPosXNegY)
+	}
+	if botFlippedPosXPosY > 0.5 || botFlippedNegXPosY > 0.5 {
+		t.Fatalf("expected uncut BottomZ ~0 at (+X,+Y)=%.2f and (-X,+Y)=%.2f", botFlippedPosXPosY, botFlippedNegXPosY)
+	}
+
+	// Also verify legacy un-normalized 270° TwoSidedStock normalizes cleanly before flipping around Plate X.
+	legacyGrid := TwoSidedStock{
+		NX:        4,
+		NY:        3,
+		DX:        5.0,
+		DY:        5.0,
+		StockSize: Vec3{20, 15, 10},
+		StockPose: Pose{Position: Vec3{153, 111, 43.2}, Yaw: 270},
+		TopZ: []float32{
+			10, 10, 10, 10,
+			10, 10, 10, 10,
+			10, 10, 10, 4, // local (ix=3, iy=2): at 270°, plate X=+max (iy=2), plate Y=-min (ix=3 -> dstY=0)
+		},
+		BottomZ: make([]float32, 12),
+		OpIndex: 1,
+	}
+	legacyFlipped, err := FlipTwoSidedStock(legacyGrid, "X")
+	if err != nil {
+		t.Fatalf("FlipTwoSidedStock(legacy 270°) failed: %v", err)
+	}
+	if legacyFlipped.StockPose.Yaw != 0 || legacyFlipped.NX != 3 || legacyFlipped.NY != 4 {
+		t.Fatalf("legacy 270° flip did not normalize to plate grid 3x4 yaw=0: got %dx%d yaw=%.1f",
+			legacyFlipped.NX, legacyFlipped.NY, legacyFlipped.StockPose.Yaw)
+	}
+	// Plate (ix'=2, iy'=0) flipped around X -> (ix'=2, iy'=3): BottomZ = 10 - 4 = 6.
+	if legacyFlipped.BottomZ[3*3+2] != 6 {
+		t.Fatalf("legacy 270° flip moved cut cell to wrong location: BottomZ[(2,3)] = %v, want 6", legacyFlipped.BottomZ[3*3+2])
+	}
+}

@@ -10,20 +10,21 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"cncdeck/workspace"
 )
 
-var stockSeekSyntax = regexp.MustCompile(`^G38\.2 (X|Y-?)[0-9]{1,2}\.[0-9]{3} F30$`)
+var stockSeekSyntax = regexp.MustCompile(`^G38\.2 [XY]-?[0-9]{1,2}\.[0-9]{3} F30$`)
 var stockOriginSyntax = regexp.MustCompile(`^(G54|G10 L2 P1 X-?[0-9]{1,3}\.[0-9]{4} Y-?[0-9]{1,3}\.[0-9]{4} Z-?[0-9]{1,3}\.[0-9]{4} R0)$`)
 
 const (
 	stockTop = iota
-	stockMinX
-	stockMinY
-	stockMaxY
+	stockOppositeFace
+	stockAlongMin
+	stockAlongMax
 	stockStationCount
 )
 
@@ -33,10 +34,34 @@ type stockSide struct {
 	label     string
 }
 
-var stockSides = [stockStationCount]stockSide{
-	stockMinX: {axis: 0, direction: 1, label: "−X"},
-	stockMinY: {axis: 1, direction: 1, label: "−Y"},
-	stockMaxY: {axis: 1, direction: -1, label: "+Y"},
+func stockSidesForFixedYaw(jawYaw float64) (sides [stockStationCount]stockSide, alongAxis int, fixedSign float64) {
+	quarter := (int(math.Round(jawYaw/90.0))%4 + 4) % 4
+	switch quarter {
+	case 0: // Fixed jaw at +Y, adjustable at -Y, along X.
+		return [stockStationCount]stockSide{
+			stockOppositeFace: {axis: 1, direction: 1, label: "−Y"},
+			stockAlongMin:     {axis: 0, direction: 1, label: "−X"},
+			stockAlongMax:     {axis: 0, direction: -1, label: "+X"},
+		}, 0, 1
+	case 1: // Fixed jaw at -X, adjustable at +X, along Y.
+		return [stockStationCount]stockSide{
+			stockOppositeFace: {axis: 0, direction: -1, label: "+X"},
+			stockAlongMin:     {axis: 1, direction: 1, label: "−Y"},
+			stockAlongMax:     {axis: 1, direction: -1, label: "+Y"},
+		}, 1, -1
+	case 2: // Fixed jaw at -Y, adjustable at +Y, along X.
+		return [stockStationCount]stockSide{
+			stockOppositeFace: {axis: 1, direction: -1, label: "+Y"},
+			stockAlongMin:     {axis: 0, direction: 1, label: "−X"},
+			stockAlongMax:     {axis: 0, direction: -1, label: "+X"},
+		}, 0, -1
+	default: // 270°: fixed jaw at +X, adjustable at -X, along Y.
+		return [stockStationCount]stockSide{
+			stockOppositeFace: {axis: 0, direction: 1, label: "−X"},
+			stockAlongMin:     {axis: 1, direction: 1, label: "−Y"},
+			stockAlongMax:     {axis: 1, direction: -1, label: "+Y"},
+		}, 1, 1
+	}
 }
 
 type StockReview struct {
@@ -54,7 +79,10 @@ type StockReview struct {
 	ProbeTLO    float64                           `json:"probe_tlo"`
 	Plate       workspace.Pose                    `json:"plate_estimate"`
 	Session     string                            `json:"session"`
-	fixedRight  *stockRightFace
+	sides       [stockStationCount]stockSide
+	alongAxis   int
+	fixedSign   float64
+	fixedFace   *stockFixedFace
 	fixture     workspace.Setup
 	check       JawSweep
 }
@@ -68,28 +96,51 @@ type StockReading struct {
 	RightX   *float64         `json:"right_x_from_fixed_jaw_mm,omitempty"`
 }
 
-type stockRightFace struct {
-	midpoint [2]float64
-	slope    float64 // Change in machine X per mm of machine Y.
-	halfSpan float64
+type stockFixedFace struct {
+	searchAxis int        // 0 = X (jaw yaw 90/270), 1 = Y (jaw yaw 0/180)
+	searchSign float64    // +1 = fixed jaw on +side (+X/+Y), -1 = fixed jaw on -side (-X/-Y)
+	midpoint   [2]float64 // Indicated face midpoint in machine XY.
+	slope      float64    // Change in coord[searchAxis] per mm of coord[1-searchAxis].
+	halfSpan   float64
 }
 
-func rightStockFace(jaw JawReading) *stockRightFace {
-	if jaw.Fit == nil || jaw.Plan.SearchAxis != 0 || jaw.Plan.SearchSign != 1 {
+func fixedStockFace(jaw JawReading) *stockFixedFace {
+	if jaw.Fit == nil || (jaw.Plan.SearchAxis != 0 && jaw.Plan.SearchAxis != 1) ||
+		(jaw.Plan.SearchSign != 1 && jaw.Plan.SearchSign != -1) {
 		return nil
 	}
-	return &stockRightFace{
-		midpoint: jaw.Fit.FaceMidXY,
-		slope:    math.Tan(jaw.Fit.Angle*math.Pi/180) * jaw.Plan.TraverseSign,
-		halfSpan: jaw.Plan.Span / 2,
+	return &stockFixedFace{
+		searchAxis: jaw.Plan.SearchAxis,
+		searchSign: jaw.Plan.SearchSign,
+		midpoint:   jaw.Fit.FaceMidXY,
+		slope:      math.Tan(jaw.Fit.Angle*math.Pi/180) * jaw.Plan.SearchSign * jaw.Plan.TraverseSign,
+		halfSpan:   jaw.Plan.Span / 2,
 	}
 }
 
-func (face *stockRightFace) xAt(y float64) (float64, bool) {
-	if face == nil || math.Abs(y-face.midpoint[1]) > face.halfSpan {
+func (face *stockFixedFace) coordAt(along float64) (float64, bool) {
+	if face == nil {
 		return 0, false
 	}
-	return face.midpoint[0] + face.slope*(y-face.midpoint[1]), true
+	a, b := 1-face.searchAxis, face.searchAxis
+	if math.Abs(along-face.midpoint[a]) > face.halfSpan {
+		return 0, false
+	}
+	return face.midpoint[b] + face.slope*(along-face.midpoint[a]), true
+}
+
+func rightStockFace(jaw JawReading) *stockFixedFace {
+	if jaw.Plan.SearchAxis != 0 || jaw.Plan.SearchSign != 1 {
+		return nil
+	}
+	return fixedStockFace(jaw)
+}
+
+func (face *stockFixedFace) xAt(y float64) (float64, bool) {
+	if face == nil || face.searchAxis != 0 {
+		return 0, false
+	}
+	return face.coordAt(y)
 }
 
 type AppliedOrigin struct {
@@ -185,10 +236,14 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 	if math.Abs(yaw-math.Round(yaw/90)*90) > .0001 {
 		return p, errors.New("stock locating requires a rectangle aligned with machine X and Y")
 	}
+	fixedYaw := plate.Yaw + v.Jaws.Fixed.Pose.Yaw
+	if math.Abs(fixedYaw-math.Round(fixedYaw/90)*90) > .0001 {
+		return p, errors.New("stock locating requires a fixed jaw aligned with machine X or Y")
+	}
 	// The measured face fixes translation normal to the jaw. Its midpoint
 	// along the jaw still comes from the saved holes. Preserve nominal yaw.
 	face := plate.Apply(v.Jaws.Fixed.Pose.Apply(workspace.Vec3{0, workspace.SmoothInsert().Inset, 0}))
-	faceYaw := (plate.Yaw + v.Jaws.Fixed.Pose.Yaw) * math.Pi / 180
+	faceYaw := fixedYaw * math.Pi / 180
 	nx, ny := -math.Sin(faceYaw), math.Cos(faceYaw)
 	shift := (jaw.Fit.FaceMidXY[0]-face[0])*nx + (jaw.Fit.FaceMidXY[1]-face[1])*ny
 	if math.Abs(shift) > 2 {
@@ -199,7 +254,8 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 	plate.Position[2] = (*jaw.TopContact)[2] + (p.ProbeTLO - jaw.Plan.TLO) - p.Radius - v.Jaws.Fixed.Pose.Position[2] - workspace.SmoothInsert().TopHeight
 	p.Plate = plate
 	p.fixture = s
-	p.fixedRight = rightStockFace(jaw)
+	p.sides, p.alongAxis, p.fixedSign = stockSidesForFixedYaw(fixedYaw)
+	p.fixedFace = fixedStockFace(jaw)
 	box := workspace.StockBox(s.Stock)
 	box.Pose = workspace.Pose{Position: plate.Apply(box.Pose.Position), Yaw: yaw}
 	lo, hi := box.Bounds()
@@ -214,9 +270,14 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 		}
 	}
 	mid := workspace.Vec3{(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, clearanceZ}
+	if p.fixedSign < 0 {
+		if _, ok := p.fixedFace.coordAt(mid[p.alongAxis]); !ok {
+			return p, errors.New("stock midpoint lies outside the indicated fixed jaw span")
+		}
+	}
 	p.Stations[stockTop] = mid
-	for i := stockMinX; i < stockStationCount; i++ {
-		side := stockSides[i]
+	for i := stockOppositeFace; i < stockStationCount; i++ {
+		side := p.sides[i]
 		edge := lo[side.axis]
 		if side.direction < 0 {
 			edge = hi[side.axis]
@@ -245,7 +306,7 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 					hiLimit = *lim.Maximum
 				}
 				if lim.Minimum == nil || point[axis] < *lim.Minimum+1 || point[axis] > hiLimit {
-					return p, fmt.Errorf("%s stock probe path exceeds %s travel", stockStationLabel(i), name)
+					return p, fmt.Errorf("%s stock probe path exceeds %s travel", p.stationLabel(i), name)
 				}
 			}
 		}
@@ -262,15 +323,15 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 
 const stockSideDepth = 1.5
 
-func stockStationLabel(i int) string {
+func (p StockReview) stationLabel(i int) string {
 	if i == stockTop {
 		return "top"
 	}
-	return stockSides[i].label
+	return p.sides[i].label
 }
 
 func (p StockReview) sideBuffer(axis int) float64 {
-	if axis == 1 {
+	if axis == p.alongAxis {
 		return p.YBuffer
 	}
 	return p.Uncertainty
@@ -286,7 +347,7 @@ func (p StockReview) stationPath(i int, top float64) (bottom, end workspace.Vec3
 	if i == stockTop {
 		return bottom, bottom
 	}
-	side := stockSides[i]
+	side := p.sides[i]
 	bottom[2] -= p.Radius + stockSideDepth
 	end = bottom
 	end[side.axis] += p.sideTravel(side)
@@ -324,7 +385,7 @@ func (p StockReview) checkStation(i int, top float64) error {
 	for _, obstacle := range workspace.Obstacles(p.fixture) {
 		if workspace.EnvelopeHits(p.Plate.Inverse(station), p.Plate.Inverse(bottom), obstacle, p.fixture.Probe, .25) ||
 			workspace.EnvelopeHits(p.Plate.Inverse(bottom), p.Plate.Inverse(end), obstacle, p.fixture.Probe, .25) {
-			return fmt.Errorf("%s stock probe path crosses %s; check clearance above the jaws", stockStationLabel(i), obstacle.Name)
+			return fmt.Errorf("%s stock probe path crosses %s; check clearance above the jaws", p.stationLabel(i), obstacle.Name)
 		}
 	}
 	return nil
@@ -393,15 +454,15 @@ func (c *Controller) MeasureStock(ctx context.Context, id string, confirmed bool
 		if err = c.approachMove(t, p.check, p.Stations[stockTop], false); err != nil {
 			return err
 		}
-		for i := stockMinX; i < stockStationCount; i++ {
+		for i := stockOppositeFace; i < stockStationCount; i++ {
 			if err := p.checkStation(i, top[2]); err != nil {
 				return err
 			}
 		}
 		var faces [stockStationCount]float64
-		for i := stockMinX; i < stockStationCount; i++ {
+		for i := stockOppositeFace; i < stockStationCount; i++ {
 			station := p.Stations[i]
-			side := stockSides[i]
+			side := p.sides[i]
 			if err = c.approachMove(t, p.check, station, true); err != nil {
 				return err
 			}
@@ -430,19 +491,48 @@ func (c *Controller) MeasureStock(ctx context.Context, id string, confirmed bool
 				return err
 			}
 		}
-		span := faces[stockMaxY] - faces[stockMinY]
-		if span <= 0 {
-			return errors.New("the Y faces do not enclose the stock")
+		alongSpan := faces[stockAlongMax] - faces[stockAlongMin]
+		if alongSpan <= 0 {
+			return fmt.Errorf("the %c faces do not enclose the stock", "XY"[p.alongAxis])
 		}
-		origin := workspace.Vec3{faces[stockMinX], faces[stockMinY], top[2] - p.ProbeTLO}
-		if right, ok := p.fixedRight.xAt(m.Contacts[stockMinX][1]); ok {
-			width := right - origin[0]
-			if width <= 0 {
-				return errors.New("the left edge is beyond the registered fixed jaw")
+		clampAxis := 1 - p.alongAxis
+		var origin workspace.Vec3
+		origin[2] = top[2] - p.ProbeTLO
+		origin[p.alongAxis] = faces[stockAlongMin]
+
+		var clampSpan *float64
+		if p.fixedSign > 0 {
+			origin[clampAxis] = faces[stockOppositeFace]
+			if fixedCoord, ok := p.fixedFace.coordAt(m.Contacts[stockOppositeFace][p.alongAxis]); ok {
+				width := fixedCoord - origin[clampAxis]
+				if width <= 0 {
+					return errors.New("the probed opposite edge is beyond the registered fixed jaw")
+				}
+				clampSpan = &width
+				if clampAxis == 0 {
+					m.RightX = &fixedCoord
+				}
 			}
-			m.RightX, m.XSpan = &right, &width
+		} else {
+			fixedCoord, ok := p.fixedFace.coordAt(m.Contacts[stockOppositeFace][p.alongAxis])
+			if !ok {
+				return errors.New("stock contact lies outside the registered fixed jaw span")
+			}
+			width := faces[stockOppositeFace] - fixedCoord
+			if width <= 0 {
+				return errors.New("the probed opposite edge is beyond the registered fixed jaw")
+			}
+			origin[clampAxis] = fixedCoord
+			clampSpan = &width
 		}
-		m.G54, m.YSpan = &origin, &span
+		if p.alongAxis == 1 {
+			m.YSpan = &alongSpan
+			m.XSpan = clampSpan
+		} else {
+			m.XSpan = &alongSpan
+			m.YSpan = clampSpan
+		}
+		m.G54 = &origin
 		return nil
 	})
 	return c.finishMachiningRecord(rec, err, m)
@@ -622,6 +712,65 @@ func (c *Controller) StockRecords() (map[string]*Record, error) {
 	return out, nil
 }
 
+// parseWCSRotationFromOffsets extracts the WCS rotation angle (6th field) for
+// wcs from a raw $# report.
+func parseWCSRotationFromOffsets(text, wcs string) (float64, bool) {
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "[") || !strings.HasSuffix(line, "]") {
+			continue
+		}
+		key, value, ok := strings.Cut(strings.Trim(line, "[]"), ":")
+		if !ok || key != wcs {
+			continue
+		}
+		values, err := numberList(value)
+		if err != nil || len(values) < 6 || !finite(values[5]) {
+			return 0, false
+		}
+		return values[5], true
+	}
+	return 0, false
+}
+
+// liveWCSRotation checks the live controller for the active rotation angle of
+// wcs. When the machine is connected and Idle and no other command owns the
+// controller, it verifies against live $# offsets whenever checkOffsets is true
+// or the live status report reports a non-zero R field. Otherwise it falls back
+// to the live status report's R field. Returns (0, false) when offline/stale.
+func (c *Controller) liveWCSRotation(wcs string, checkOffsets bool) (float64, bool) {
+	if c.session == nil {
+		return 0, false
+	}
+	snap := c.session.snapshot()
+	if !snap.Connected || snap.Stale || snap.Report == nil {
+		return 0, false
+	}
+	statusR := 0.0
+	hasStatusR := false
+	if rawR := strings.TrimSpace(snap.Report.Fields["R"]); rawR != "" {
+		if parsed, err := strconv.ParseFloat(rawR, 64); err == nil && finite(parsed) {
+			statusR = parsed
+			hasStatusR = true
+		}
+	}
+	if (checkOffsets || math.Abs(statusR) >= 0.0005) && snap.Report.State == "Idle" && c.acquire() == nil {
+		ctx, cancel := context.WithTimeout(c.ctx, 500*time.Millisecond)
+		offsets, err := c.inspectionText(ctx, queryOffsets)
+		cancel()
+		c.release()
+		if err == nil {
+			if rot, ok := parseWCSRotationFromOffsets(offsets, wcs); ok {
+				return rot, true
+			}
+		}
+	}
+	if hasStatusR {
+		return statusR, true
+	}
+	return 0, false
+}
+
 // WorkspaceForSimulation returns the saved workspace with WorkOrigin resolved
 // from the latest completed stock-origin (or stock-reading) for the current
 // setup revision so 3D cut simulation, feed optimization, and mesh clearance
@@ -664,6 +813,13 @@ func (c *Controller) WorkspaceForSimulation() (workspace.Setup, error) {
 	if probed, err := c.ProbedOrigins(); err == nil {
 		wcs := c.ActiveWCS()
 		if wcs == "" {
+			for k, cand := range probed {
+				if cand.CurrentSession && (wcs == "" || cand.UpdatedAt.After(probed[wcs].UpdatedAt)) {
+					wcs = k
+				}
+			}
+		}
+		if wcs == "" {
 			wcs = "G54"
 		}
 		if po, ok := probed[wcs]; ok {
@@ -675,20 +831,26 @@ func (c *Controller) WorkspaceForSimulation() (workspace.Setup, error) {
 					zero[2] += pt.ReferenceTLOMM
 					useProbed = true
 				} else if snap := c.session.snapshot(); snap.Connected && !snap.Stale && snap.Report != nil && len(snap.Report.Machine) >= 3 && len(snap.Report.Work) >= 3 {
-					liveZero := workspace.Vec3{
-						snap.Report.Machine[0] - snap.Report.Work[0],
-						snap.Report.Machine[1] - snap.Report.Work[1],
-						snap.Report.Machine[2] - snap.Report.Work[2],
-					}
-					if math.Abs(liveZero[0]-po.Origin[0]) <= 1.0 && math.Abs(liveZero[1]-po.Origin[1]) <= 1.0 {
+					if liveZero, ok := liveOriginFromReport(snap.Report, false); ok &&
+						math.Abs(liveZero[0]-po.Origin[0]) <= 1.0 && math.Abs(liveZero[1]-po.Origin[1]) <= 1.0 {
 						zero = liveZero
 						useProbed = true
 					}
 				}
 				if useProbed {
 					yaw := -pt.Pose.Yaw
-					if ang, err := c.LatestStockAngle(); err == nil && ang != nil && ang.Applied && ang.WCS == wcs {
-						yaw += ang.AngleDegrees
+					ang, _ := c.LatestStockAngle()
+					hasAppliedAngle := ang != nil && ang.Applied && ang.WCS == wcs && math.Abs(ang.AngleDegrees) >= 0.0005
+					if liveR, hasLiveR := c.liveWCSRotation(wcs, hasAppliedAngle); hasLiveR {
+						if math.Abs(liveR) >= 0.0005 {
+							yaw += liveR
+						}
+					} else if hasAppliedAngle {
+						clearedAfterAngle := !setup.UpdatedAt.IsZero() && !ang.MeasuredAt.IsZero() &&
+							setup.UpdatedAt.After(ang.MeasuredAt) && math.Abs(setup.WorkOrigin.Yaw) < 0.0005
+						if !clearedAfterAngle {
+							yaw += ang.AngleDegrees
+						}
 					}
 					setup.WorkOrigin = workspace.Pose{
 						Position: pt.Pose.Inverse(zero),
