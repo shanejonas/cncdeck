@@ -1,0 +1,311 @@
+package carvera
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func makeTestJPEGBytes(t *testing.T, r, g, b uint8) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 160, 120))
+	c := color.RGBA{R: r, G: g, B: b, A: 255}
+	for y := 0; y < 120; y++ {
+		for x := 0; x < 160; x++ {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 75}); err != nil {
+		t.Fatalf("encode test jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeTestSineWAV(t *testing.T, path string, seconds float64, freqHz float64) {
+	t.Helper()
+	nSamples := int(math.Round(seconds * audioSampleRateHz))
+	pcm := make([]byte, nSamples*2)
+	for i := 0; i < nSamples; i++ {
+		v := 0.35 * math.Sin(2.0*math.Pi*freqHz*float64(i)/audioSampleRateHz)
+		s := int16(math.Round(v * 32767.0))
+		binary.LittleEndian.PutUint16(pcm[i*2:i*2+2], uint16(s))
+	}
+	hdr := buildWAVHeader(uint32(len(pcm)), audioSampleRateHz, 1, 16)
+	var buf bytes.Buffer
+	buf.Write(hdr)
+	buf.Write(pcm)
+	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+		t.Fatalf("write test wav: %v", err)
+	}
+}
+
+func TestSpindleGatedOpSplitVideoAndWAVRecordingAndDebugBundle(t *testing.T) {
+	jpegBytes := makeTestJPEGBytes(t, 42, 120, 200)
+	camSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		_, _ = w.Write(jpegBytes)
+	}))
+	defer camSrv.Close()
+
+	tmpDir := t.TempDir()
+	micWAV := filepath.Join(tmpDir, "mic_input.wav")
+	writeTestSineWAV(t, micWAV, 1.0, 600.0)
+	dbPath := filepath.Join(tmpDir, "state.db")
+	mediaDir := filepath.Join(tmpDir, "media")
+
+	c, err := Open(context.Background(), Config{
+		Target:           "127.0.0.1:1",
+		Protocol:         "framed",
+		ExpectedModel:    "CA1,Carvera Air",
+		ExpectedFirmware: "2.2.0c",
+		Capability:       Machining,
+		Database:         dbPath,
+		MediaDirectory:   mediaDir,
+		CameraSource:     camSrv.URL,
+		AudioInput:       "file:" + micWAV,
+		Timeout:          2 * time.Second,
+		PollInterval:     time.Hour,
+		AllowOffline:     true,
+	})
+	if err != nil {
+		t.Fatalf("Open controller: %v", err)
+	}
+	defer c.Close()
+
+	// Verify policy persistence defaults & round-trip.
+	pol, err := c.MediaRecordingPolicy()
+	if err != nil {
+		t.Fatalf("MediaRecordingPolicy: %v", err)
+	}
+	if !pol.Enabled || !pol.SpindleActiveOnly || !pol.SplitByOperation {
+		t.Fatalf("unexpected default policy: %+v", pol)
+	}
+
+	gcode := strings.Join([]string{
+		"G90 G21",
+		"(Op1_Face_Top)",
+		"M6 T11",
+		"M3 S12000",
+		"G0 X-20 Y0 Z5",
+		"G1 Z-1.0 F120",
+		"G1 X20 Y0 F500",
+		"G0 Z10",
+		"M5",
+		"(Op2_Pocket_Wall)",
+		"M6 T1",
+		"M3 S12000",
+		"G0 X-10 Y5 Z5",
+		"G1 Z-1.0 F100",
+		"G1 X10 Y5 F400",
+		"G0 Z10",
+		"M5",
+		"M30",
+	}, "\n")
+
+	op, err := c.Prepare(context.Background(), "op_split_test.nc", []byte(gcode), "media-test-1")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	job, err := c.Record(op.JobID)
+	if err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+
+	c.BeginFlightRecordingWithContext(job.ID, job.Name, job.SHA256, "aluminum_6061", nil)
+
+	// 1. Spindle off -> must remain paused (zero dead air recorded).
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         time.Now().UTC(),
+		State:      "Idle",
+		LineNumber: 1,
+		SpindleRPM: 0,
+		TargetRPM:  0,
+	})
+	st := c.MediaRecorderStatus()
+	if st.Recording || !st.Paused {
+		t.Fatalf("expected recorder paused while spindle off, got %+v", st)
+	}
+
+	// 2. Op1_Face_Top active cutting -> starts segment 0.
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         time.Now().UTC(),
+		State:      "Run",
+		LineNumber: 7,
+		ActiveTool: 11,
+		SpindleRPM: 12000,
+		TargetRPM:  12000,
+		FeedMMMin:  500,
+	})
+	time.Sleep(450 * time.Millisecond)
+
+	// LiveCameraSnapshot should succeed cleanly while video is recording.
+	snap, ct, err := c.LiveCameraSnapshot(context.Background(), camSrv.URL)
+	if err != nil || ct != "image/jpeg" || len(snap) < 100 {
+		t.Fatalf("LiveCameraSnapshot during recording failed: err=%v ct=%q len=%d", err, ct, len(snap))
+	}
+
+	// 3. Tool change pause -> stops segment 0 cleanly (no overnight dead air).
+	c.MediaPause(job.ID, "tool_change_wait")
+	st = c.MediaRecorderStatus()
+	if st.Recording {
+		t.Fatalf("expected recorder paused during tool_change_wait, got %+v", st)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// 4. Op2_Pocket_Wall active cutting -> starts segment 1.
+	c.RecordTelemetrySample(TelemetrySample{
+		At:         time.Now().UTC(),
+		State:      "Run",
+		LineNumber: 15,
+		ActiveTool: 1,
+		SpindleRPM: 12000,
+		TargetRPM:  12000,
+		FeedMMMin:  400,
+	})
+	time.Sleep(450 * time.Millisecond)
+
+	rec, err := c.FinishFlightRecording(job.ID)
+	if err != nil {
+		t.Fatalf("FinishFlightRecording: %v", err)
+	}
+	if rec.Media == nil {
+		t.Fatalf("expected FlightRecording.Media populated")
+	}
+	if !rec.Media.SplitByOperation {
+		t.Fatalf("expected SplitByOperation=true for 2-op job, got %+v", rec.Media)
+	}
+	if len(rec.Media.Segments) != 2 {
+		t.Fatalf("expected 2 operation segments, got %d (%+v)", len(rec.Media.Segments), rec.Media.Segments)
+	}
+	if rec.Media.Segments[0].OperationName != "Op1_Face_Top" || rec.Media.Segments[1].OperationName != "Op2_Pocket_Wall" {
+		t.Fatalf("unexpected segment op names: %q, %q", rec.Media.Segments[0].OperationName, rec.Media.Segments[1].OperationName)
+	}
+	if rec.Media.AudioBytes <= mediaWAVHeaderSize {
+		t.Fatalf("expected recorded WAV bytes > 44, got %d (warnings=%v)", rec.Media.AudioBytes, rec.Media.Warnings)
+	}
+
+	// Verify both per-op WAV files exist and have valid RIFF/WAVE headers.
+	for i := 0; i < 2; i++ {
+		ap, act, err := c.FlightMediaSegmentPath(job.ID, i, "audio")
+		if err != nil || act != "audio/wav" {
+			t.Fatalf("seg %d audio missing: err=%v ct=%q", i, err, act)
+		}
+		raw, err := os.ReadFile(ap)
+		if err != nil || len(raw) <= mediaWAVHeaderSize || string(raw[0:4]) != "RIFF" || string(raw[8:12]) != "WAVE" {
+			t.Fatalf("seg %d invalid WAV header/size: len=%d err=%v", i, len(raw), err)
+		}
+	}
+
+	// Verify per-op MP4s (with muxed AAC mic audio) when ffmpeg is installed on this machine.
+	ffmpegPath, ffmpegErr := findFFmpegBinary()
+	if ffmpegErr == nil {
+		if rec.Media.VideoBytes <= 0 {
+			t.Fatalf("expected non-zero MP4 video bytes when ffmpeg is available, warnings=%v", rec.Media.Warnings)
+		}
+		if !rec.Media.VideoHasAudio {
+			t.Fatalf("expected VideoHasAudio=true after muxing mic WAV into MP4, warnings=%v", rec.Media.Warnings)
+		}
+		for i := 0; i < 2; i++ {
+			vp, vct, err := c.FlightMediaSegmentPath(job.ID, i, "video")
+			if err != nil || vct != "video/mp4" {
+				t.Fatalf("seg %d video missing: err=%v ct=%q", i, err, vct)
+			}
+			raw, err := os.ReadFile(vp)
+			if err != nil || len(raw) < 256 || !bytes.Contains(raw[:64], []byte("ftyp")) {
+				t.Fatalf("seg %d invalid MP4 file: len=%d err=%v", i, len(raw), err)
+			}
+			probeOut, _ := exec.Command(ffmpegPath, "-hide_banner", "-i", vp).CombinedOutput()
+			probeText := string(probeOut)
+			if !strings.Contains(probeText, "Video: h264") || !strings.Contains(probeText, "Audio: aac") {
+				t.Fatalf("seg %d expected both H.264 video and AAC audio streams in muxed MP4, got:\n%s", i, probeText)
+			}
+		}
+	}
+
+	// Path traversal must be rejected.
+	if _, _, err := c.FlightMediaPath("../etc/passwd", "video"); err == nil {
+		t.Fatalf("expected path traversal rejection")
+	}
+
+	// Export complete debug bundle zip and inspect contents.
+	var zipBuf bytes.Buffer
+	manifest, err := c.WriteJobDebugBundle(context.Background(), job.ID, &zipBuf)
+	if err != nil {
+		t.Fatalf("WriteJobDebugBundle: %v", err)
+	}
+	if !manifest.HasAudio {
+		t.Fatalf("expected manifest.HasAudio=true")
+	}
+	if ffmpegErr == nil && !manifest.HasVideo {
+		t.Fatalf("expected manifest.HasVideo=true when ffmpeg is installed")
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatalf("open bundle zip: %v", err)
+	}
+	entries := map[string]bool{}
+	for _, f := range zr.File {
+		entries[f.Name] = true
+	}
+	for _, want := range []string{
+		"manifest.json",
+		"program.nc",
+		"flight_recording.json",
+		"postrun_analysis.json",
+		"workspace.json",
+		"ops/01_Op1_Face_Top.wav",
+		"ops/02_Op2_Pocket_Wall.wav",
+	} {
+		if !entries[want] {
+			t.Fatalf("bundle zip missing %q (got entries: %v)", want, entries)
+		}
+	}
+	if ffmpegErr == nil {
+		for _, want := range []string{"ops/01_Op1_Face_Top.mp4", "ops/02_Op2_Pocket_Wall.mp4"} {
+			if !entries[want] {
+				t.Fatalf("bundle zip missing video %q (got entries: %v)", want, entries)
+			}
+		}
+	}
+}
+
+func TestPruneOldMediaDirsEnforcesRetentionCap(t *testing.T) {
+	base := t.TempDir()
+	oldDir := filepath.Join(base, "job-old")
+	keepDir := filepath.Join(base, "job-new")
+	_ = os.MkdirAll(oldDir, 0700)
+	_ = os.MkdirAll(keepDir, 0700)
+	// Write 2 MiB in oldDir and 2 MiB in keepDir; cap at 2 MiB -> oldDir pruned, keepDir kept.
+	chunk := make([]byte, 2*1024*1024)
+	oldFile := filepath.Join(oldDir, "video.mp4")
+	newFile := filepath.Join(keepDir, "video.mp4")
+	_ = os.WriteFile(oldFile, chunk, 0600)
+	_ = os.WriteFile(newFile, chunk, 0600)
+	past := time.Now().Add(-2 * time.Hour)
+	_ = os.Chtimes(oldFile, past, past)
+	_ = os.Chtimes(oldDir, past, past)
+
+	pruneOldMediaDirs(base, 2, "job-new")
+
+	if _, err := os.Stat(oldDir); !os.IsNotExist(err) {
+		t.Fatalf("expected old media dir to be pruned, stat err=%v", err)
+	}
+	if _, err := os.Stat(newFile); err != nil {
+		t.Fatalf("expected active media dir to be preserved, stat err=%v", err)
+	}
+}

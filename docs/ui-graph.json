@@ -266,6 +266,8 @@
         "monitor_telemetry_and_watchdog",
         "replay_flight_recording",
         "analyze_flight_recording",
+        "download_job_debug_bundle",
+        "configure_media_recording_policy",
         "monitor_acoustic_chatter",
         "auto_start_acoustic_chatter",
         "configure_vacuum_policy",
@@ -277,6 +279,7 @@
         "owned-file-form",
         "vacuum-policy-form",
         "watchdog-policy-form",
+        "media-policy-form",
         "vision-capture-form"
       ],
       "actions": [
@@ -540,6 +543,9 @@
     "apply-fai-wear-comp": "api/web/metrology.js",
     "inspect-flight-recording": "api/web/jobs.js",
     "analyze-flight-recording": "api/web/telemetry.js",
+    "download-debug-bundle": "api/web/telemetry.js",
+    "download-flight-mp4": "api/web/telemetry.js",
+    "download-flight-wav": "api/web/telemetry.js",
     "close-flight-recording": "api/web/telemetry.js",
     "delete-job": "api/web/jobs.js"
   },

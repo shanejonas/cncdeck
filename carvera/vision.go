@@ -512,7 +512,7 @@ func (c *Controller) CaptureVisualCheckpoint(ctx context.Context, cameraURL stri
 		return VisualCheckpoint{}, errors.New("notes must be at most 1000 characters")
 	}
 
-	data, contentType, err := fetchVisionImage(ctx, cameraURL)
+	data, contentType, err := c.LiveCameraSnapshot(ctx, cameraURL)
 	if err != nil {
 		return VisualCheckpoint{}, err
 	}

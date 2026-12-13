@@ -153,6 +153,154 @@ func (s *Server) registerPillarTools() {
 		},
 	)
 
+	s.addTool(
+		"get_media_recording_status",
+		"Read the per-job webcam MP4 and microphone WAV recording policy and live recorder status.",
+		nil,
+		func(_ context.Context, _ json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			return toolJSON(s.ctrl.MediaRecorderStatus())
+		},
+	)
+
+	s.addTool(
+		"set_media_recording_policy",
+		"Configure automatic per-job webcam MP4 and microphone WAV capture (including spindle-active-only gating, video FPS, and retention cap).",
+		objSchema(map[string]any{
+			"enabled":             map[string]any{"type": "boolean", "description": "Enable automatic per-job A/V recording."},
+			"record_video":        map[string]any{"type": "boolean", "description": "Record H.264 MP4 from the configured shop camera."},
+			"record_audio":        map[string]any{"type": "boolean", "description": "Record 16 kHz mono WAV from the configured microphone."},
+			"spindle_active_only": map[string]any{"type": "boolean", "description": "Record only while the spindle is running (pauses during tool changes and holds)."},
+			"split_by_operation":  map[string]any{"type": "boolean", "description": "Split multi-operation jobs into separate per-operation MP4 and WAV files under ops/ (default true)."},
+			"video_fps":           map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Target webcam recording framerate (default 12 fps)."},
+			"max_storage_mb":      map[string]any{"type": "integer", "minimum": 100, "maximum": 512000, "description": "Disk cap in MiB before pruning oldest job media directories (default 10240 MiB)."},
+		}),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			cur, err := s.ctrl.MediaRecordingPolicy()
+			if err != nil {
+				cur = carvera.DefaultMediaRecordingPolicy()
+			}
+			var patch struct {
+				Enabled           *bool `json:"enabled"`
+				RecordVideo       *bool `json:"record_video"`
+				RecordAudio       *bool `json:"record_audio"`
+				SpindleActiveOnly *bool `json:"spindle_active_only"`
+				SplitByOperation  *bool `json:"split_by_operation"`
+				VideoFPS          *int  `json:"video_fps"`
+				MaxStorageMB      *int  `json:"max_storage_mb"`
+			}
+			if err := decodeArgs(raw, &patch); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if patch.Enabled != nil {
+				cur.Enabled = *patch.Enabled
+			}
+			if patch.RecordVideo != nil {
+				cur.RecordVideo = *patch.RecordVideo
+			}
+			if patch.RecordAudio != nil {
+				cur.RecordAudio = *patch.RecordAudio
+			}
+			if patch.SpindleActiveOnly != nil {
+				cur.SpindleActiveOnly = *patch.SpindleActiveOnly
+			}
+			if patch.SplitByOperation != nil {
+				cur.SplitByOperation = *patch.SplitByOperation
+			}
+			if patch.VideoFPS != nil {
+				cur.VideoFPS = *patch.VideoFPS
+			}
+			if patch.MaxStorageMB != nil {
+				cur.MaxStorageMB = *patch.MaxStorageMB
+			}
+			saved, err := s.ctrl.SetMediaRecordingPolicy(cur)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(saved)
+		},
+	)
+
+	s.addTool(
+		"get_flight_media",
+		"Inspect recorded webcam video (video.mp4), microphone audio (audio.wav), cutting-segment timestamps, and HTTP/local paths for a completed job.",
+		objSchema(map[string]any{
+			"job_id": map[string]any{"type": "string", "description": "Job record ID."},
+		}, "job_id"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				JobID string `json:"job_id"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			jobID := strings.TrimSpace(args.JobID)
+			if jobID == "" {
+				return toolErrMsg("job_id is required")
+			}
+			rec, err := s.ctrl.GetFlightRecording(jobID)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			videoPath, _, vErr := s.ctrl.FlightMediaPath(jobID, "video")
+			audioPath, _, aErr := s.ctrl.FlightMediaPath(jobID, "audio")
+			out := map[string]any{
+				"job_id":     jobID,
+				"job_name":   rec.JobName,
+				"media":      rec.Media,
+				"has_video":  vErr == nil,
+				"has_audio":  aErr == nil,
+				"video_url":  fmt.Sprintf("/telemetry/recordings/%s/video", jobID),
+				"audio_url":  fmt.Sprintf("/telemetry/recordings/%s/audio", jobID),
+				"bundle_url": fmt.Sprintf("/telemetry/recordings/%s/bundle.zip", jobID),
+			}
+			if vErr == nil {
+				out["video_path"] = videoPath
+			}
+			if aErr == nil {
+				out["audio_path"] = audioPath
+			}
+			return toolJSON(out)
+		},
+	)
+
+	s.addTool(
+		"export_job_debug_bundle",
+		"Package a job's G-code, flight telemetry/FFT JSON, post-run physics analysis, workspace & tool snapshots, visual checkpoints, video.mp4, and audio.wav into a single debug bundle .zip file on disk.",
+		objSchema(map[string]any{
+			"job_id":      map[string]any{"type": "string", "description": "Job record ID."},
+			"output_path": map[string]any{"type": "string", "description": "Optional destination path for the .zip archive (defaults inside the job media directory)."},
+		}, "job_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				JobID      string `json:"job_id"`
+				OutputPath string `json:"output_path"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			manifest, writtenPath, err := s.ctrl.ExportJobDebugBundle(ctx, args.JobID, args.OutputPath)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(map[string]any{
+				"path":     writtenPath,
+				"manifest": manifest,
+			})
+		},
+	)
+
 	// -------------------------------------------------------------------------
 	// Learned Cutting Physics Calibrations (keyed by material + physical tool)
 	// -------------------------------------------------------------------------

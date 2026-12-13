@@ -4,7 +4,7 @@ import {agenticView,approvalDrawerBody,updateApprovalBadge,updateAutonomyPill} f
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
 import {blankToolDefinition,toolLibraryPanel} from './tool-library.js';
 import {fetchCameraDataURL,fetchImageAsDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
-import {flightReplayMarkup,telemetryPanelView,updateTelemetryCharts,vacuumPolicyView} from './telemetry.js';
+import {attachReplayControllers,flightReplayMarkup,telemetryPanelView,updateTelemetryCharts,vacuumPolicyView} from './telemetry.js';
 import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
 import {attachHeatmapInteractions,blankFaiFeature,buildFaiProbeSpecFromRow,metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
 import {createGamepadController,pendantView} from './pendant.js';
@@ -57,10 +57,14 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,recordings:[],selectedRecording:null,postRunReport:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,postRunReport:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
-let workspaceUI=null, workspaceLoading=false, workspaceMode='';
+let workspaceUI=null, workspaceLoading=false, workspaceMode='', replayFFTDispose=null, lastReplayMediaKey='';
+function isReplayMediaPlaying() {
+  const player = $('#flight-media-player');
+  return !!(player && !player.paused && !player.ended);
+}
 const chatterMonitor = createChatterMonitor({
   api,
   headers,
@@ -220,8 +224,8 @@ function syncGamepad() {
 function rememberFields() {
   for(const field of document.querySelectorAll('#content input[id],#content select[id]')) {
     if(field.type === 'file' || field.type === 'range' || field.type === 'checkbox' || field.type === 'radio') continue;
-    if(field.id === 'job-queue-select') continue;
-    if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#vacuum-policy-form,#watchdog-policy-form,#probe-cal-form,#fai-run-form,#vision-capture-form,#machine-chatter-panel')) continue;
+    if(field.id === 'job-queue-select' || field.id === 'flight-media-op-select') continue;
+    if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#vacuum-policy-form,#watchdog-policy-form,#media-policy-form,#probe-cal-form,#fai-run-form,#vision-capture-form,#machine-chatter-panel')) continue;
     drafts.set(field.id,field.value);
   }
 }
@@ -355,6 +359,7 @@ async function readVacuumAndTelemetry(includeRecordings = false, refreshVacuum =
   }
   if (includeRecordings) {
     tasks.push(api('/telemetry/recordings').then(r => { state.recordings = Array.isArray(r) ? r : []; }).catch(() => {}));
+    tasks.push(api('/telemetry/media-policy').then(m => { state.mediaPolicy = m; }).catch(() => {}));
   }
   await Promise.all(tasks);
 }
@@ -535,7 +540,7 @@ function runView() {
     ${vacuumPolicyView(state, {time})}
   </div>`;
   const historyJobs=(state.jobs||[]).toReversed().filter(j=>!isActiveJobState(j.state)&&j.state!=='ready'&&!['created','uploading','verifying','deleting'].includes(j.state));
-  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport});
+  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary});
   const mergedHistory=jobHistory(historyJobs, date, state.recordings, replay);
   if (activeJob) {
     return `<div class="run-cockpit is-cutting">
@@ -744,6 +749,19 @@ function render() {
   }
   workspaceUI?.dispose();workspaceUI=null;workspaceMode='';
   rememberFields();
+  const nextReplayKey = (state.page === 'run' && state.selectedRecording)
+    ? `${state.selectedRecording.job_id}:${state.selectedMediaSeg}`
+    : '';
+  if (nextReplayKey && nextReplayKey === lastReplayMediaKey && !state.pendingMediaSeek) {
+    const existingPlayer = $('#flight-media-player');
+    if (existingPlayer && (existingPlayer.currentTime > 0.05 || (!existingPlayer.paused && !existingPlayer.ended))) {
+      state.pendingMediaSeek = {
+        sec: existingPlayer.currentTime || 0,
+        autoplay: !existingPlayer.paused && !existingPlayer.ended,
+      };
+    }
+  }
+  lastReplayMediaKey = nextReplayKey;
   const views={
     pendant:()=>pendantView(state,{fmt,date}),
     run:runView,
@@ -766,8 +784,47 @@ function render() {
   if(fineSliders) fineSliders.open=drafts.get('pendant-fine-sliders')===true;
   for(const b of $('#content').querySelectorAll('button')) { if(state.busy && b.dataset.action!=='halt-machining') b.disabled=true; }
   $('#refresh').disabled=state.busy; updateLive(); syncCameraTimer(); syncGamepad();
-  if(state.page==='run'){ chatterMonitor.attach(); hydrateCheckpointImages(); }
+  if(replayFFTDispose){replayFFTDispose();replayFFTDispose=null;}
+  if(state.page==='run'){
+    chatterMonitor.attach();
+    hydrateCheckpointImages();
+    hydrateAuthMediaPlayers();
+    replayFFTDispose=attachReplayControllers($('#content'), state.selectedRecording, {
+      selectedMediaSeg: state.selectedMediaSeg,
+      pendingSeek: state.pendingMediaSeek,
+      onPendingSeekConsumed() { state.pendingMediaSeek = null; },
+      onSelectSegment(segIdx, sec, autoplay) {
+        state.selectedMediaSeg = segIdx;
+        state.pendingMediaSeek = { sec, autoplay };
+        render();
+      },
+    });
+  }
   if(state.page==='inspect' && state.subtabs.inspect==='metrology'){ attachHeatmapInteractions($('#content')); }
+}
+const authMediaURLs = new Map();
+function revokeAuthMediaURLs() {
+  for (const url of authMediaURLs.values()) URL.revokeObjectURL(url);
+  authMediaURLs.clear();
+}
+function hydrateAuthMediaPlayers() {
+  for (const el of document.querySelectorAll('#tele-replay-panel [data-auth-src]')) {
+    const path = el.dataset.authSrc;
+    if (!path) continue;
+    if (authMediaURLs.has(path)) {
+      el.src = authMediaURLs.get(path);
+      continue;
+    }
+    fetch(path, { headers: headers(), credentials: 'omit', redirect: 'error' })
+      .then(r => (r.ok ? r.blob() : null))
+      .then(blob => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        authMediaURLs.set(path, url);
+        if (el.isConnected) el.src = url;
+      })
+      .catch(() => {});
+  }
 }
 async function loadPage() {
   const generation=++pageLoad, page=state.page;
@@ -1206,7 +1263,7 @@ document.addEventListener('submit',event=>{
     });
     return;
   }
-  if(!['tool-form','input-form','diff-form','upload-form','owned-file-form','firmware-form','job-upload-form','autonomy-form','tool-library-form','setup-sheet-form','mdi-form','vacuum-policy-form','watchdog-policy-form','probe-cal-form','fai-run-form','vision-capture-form'].includes(form.id)) return;
+  if(!['tool-form','input-form','diff-form','upload-form','owned-file-form','firmware-form','job-upload-form','autonomy-form','tool-library-form','setup-sheet-form','mdi-form','vacuum-policy-form','watchdog-policy-form','media-policy-form','probe-cal-form','fai-run-form','vision-capture-form'].includes(form.id)) return;
   event.preventDefault(); const data=new FormData(form);
   if(form.id==='tool-form') runAction(async()=>{const q={expected_tool:Number(data.get('tool')),tolerance_mm:Number(data.get('tolerance'))};if(data.get('tlo')!=='')q.expected_tlo_mm=Number(data.get('tlo'));if(data.get('probe'))q.probe_type=data.get('probe');state.toolCheck=await api(q.probe_type?'/probes/check':'/tools/check','POST',q);state.tools=state.toolCheck.inspection;});
   if(form.id==='input-form') runAction(async()=>{const name=data.get('input');if(state.input?.state==='sampling' && !await confirmAction('Replace the current check?','The existing check will be left incomplete. You will start the new check from its first physical state.'))return;state.input=await api('/input-checks','POST',{input:name});});
@@ -1354,6 +1411,21 @@ document.addEventListener('submit',event=>{
     await readMetrology();
     notify('First-article inspection completed.');
   });
+  if(form.id==='media-policy-form') runAction(async()=>{
+    const cur=state.mediaPolicy?.policy || {};
+    const next={
+      enabled: data.get('enabled')==='on',
+      record_video: cur.record_video !== false,
+      record_audio: cur.record_audio !== false,
+      spindle_active_only: data.get('spindle_active_only')==='on',
+      split_by_operation: data.get('split_by_operation')==='on',
+      video_fps: Number(data.get('video_fps')||12),
+      max_storage_mb: Number(data.get('max_storage_mb')||10240),
+    };
+    const saved=await api('/telemetry/media-policy','PUT',next);
+    state.mediaPolicy={...(state.mediaPolicy||{}), policy: saved};
+    notify('Job debug bundle media recording settings saved.');
+  });
   if(form.id==='vision-capture-form') runAction(async()=>{
     const stage=String(data.get('stage')||'manual');
     const notes=String(data.get('notes')||'').trim();
@@ -1421,7 +1493,7 @@ document.addEventListener('click',event=>{
   }
   if(action==='show-config') {state.selectedConfig=state.configurations.find(c=>c.id===b.dataset.id);render();return;}
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
-  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;render();return;}
+  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;state.selectedMediaSeg=0;state.pendingMediaSeek=null;revokeAuthMediaURLs();render();return;}
   if(action==='export-fai-csv'||action==='export-fai-md') {
     const rep=(state.faiReports||[]).find(r=>r.id===b.dataset.reportId);
     if(!rep) return;
@@ -1734,6 +1806,8 @@ document.addEventListener('click',event=>{
       const jobId=b.dataset.jobId;
       if(!jobId) return;
       state.selectedRecording=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}`);
+      state.selectedMediaSeg=state.selectedRecording?.media?.segments?.[0]?.index ?? 0;
+      state.pendingMediaSeek=null;
       if(state.postRunReport?.job_id!==jobId) state.postRunReport=null;
     }
     if(action==='analyze-flight-recording'){
@@ -1741,6 +1815,43 @@ document.addEventListener('click',event=>{
       if(!jobId) return;
       state.postRunReport=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}/analysis`);
       notify('Post-run physics analysis updated.');
+    }
+    if(action==='download-debug-bundle'){
+      const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
+      if(!jobId) return;
+      const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/bundle.zip`,{headers:headers(),credentials:'omit',redirect:'error'});
+      if(!res.ok){
+        const text=await res.text();
+        let data=null; try{data=JSON.parse(text);}catch{}
+        throw new Error(data?.error||text.trim()||`Bundle download failed (${res.status})`);
+      }
+      const blob=await res.blob();
+      const url=URL.createObjectURL(blob), a=document.createElement('a');
+      a.href=url; a.download=`cncdeck-debug-${jobId}.zip`; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url),2000);
+      notify(`Downloaded debug bundle for ${state.selectedRecording?.job_name || jobId}.`);
+    }
+    if(action==='download-flight-mp4' || action==='download-flight-wav'){
+      const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
+      if(!jobId) return;
+      const isVideo = action==='download-flight-mp4';
+      const segIdx=Number(b.dataset.segIndex);
+      const query=Number.isInteger(segIdx) && segIdx>=0 ? `?seg=${encodeURIComponent(segIdx)}` : '';
+      const endpoint = isVideo ? 'video' : 'audio';
+      const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/${endpoint}${query}`,{headers:headers(),credentials:'omit',redirect:'error'});
+      if(!res.ok){
+        const text=await res.text();
+        let data=null; try{data=JSON.parse(text);}catch{}
+        throw new Error(data?.error||text.trim()||`${isVideo ? 'MP4' : 'WAV'} download failed (${res.status})`);
+      }
+      const blob=await res.blob();
+      const url=URL.createObjectURL(blob), a=document.createElement('a');
+      const seg=Number.isInteger(segIdx) && segIdx>=0 ? (state.selectedRecording?.media?.segments||[]).find(s=>s.index===segIdx) : null;
+      const segFile = isVideo ? seg?.video_file : seg?.audio_file;
+      const baseName=segFile ? segFile.split('/').at(-1) : `cncdeck-${isVideo ? 'video' : 'audio'}-${jobId}.${isVideo ? 'mp4' : 'wav'}`;
+      a.href=url; a.download=baseName; a.click();
+      setTimeout(()=>URL.revokeObjectURL(url),2000);
+      notify(`Downloaded ${baseName}.`);
     }
     if(action==='apply-fai-wear-comp'){
       const selEl=b.dataset.toolSelect ? document.getElementById(b.dataset.toolSelect) : null;
@@ -1792,6 +1903,11 @@ document.addEventListener('change',event=>{
   if(t.id==='job-queue-select'){
     state.selectedJobId=t.value;
     render();
+    return;
+  }
+  if(t.id==='flight-media-op-select'){
+    const idx=Number(t.value);
+    if(Number.isInteger(idx) && idx>=0) { state.selectedMediaSeg=idx; state.pendingMediaSeek=null; render(); }
     return;
   }
   if(t.id==='chatter-flutes') t.dataset.userEdited='1';
@@ -2050,7 +2166,7 @@ async function poll() {
       updateGlobalRunBar();
       const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
       chatterMonitor.maybeAutoStartForJob(activeJob);
-      if(state.page==='run'&&!state.busy&&!editingFormInsideContent()&&(oldMachine!==machineDisplayState()||oldFiles!==filesDisplayState()||oldVac!==JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active])))render();
+      if(state.page==='run'&&!state.busy&&!editingFormInsideContent()&&!isReplayMediaPlaying()&&(oldMachine!==machineDisplayState()||oldFiles!==filesDisplayState()||oldVac!==JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active])))render();
     } else if(state.page==='pendant' && !state.busy && !contJogActive){
       const pendantTasks=[readPendant(refreshReadiness)];
       if((state.jobs||[]).some(j=>isActiveJobState(j.state))){

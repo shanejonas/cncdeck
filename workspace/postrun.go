@@ -168,6 +168,34 @@ type PostRunReport struct {
 	ProposedCalibrations []CalibrationProposal `json:"proposed_calibrations"`
 }
 
+// OperationRange identifies one G-code operation's name, tool, and 1-based line range.
+type OperationRange struct {
+	Name      string `json:"name"`
+	Tool      int    `json:"tool"`
+	StartLine int    `json:"start_line"`
+	EndLine   int    `json:"end_line"`
+}
+
+// ParseGCodeOperations splits a G-code program into logical operations using
+// CamCraft/Fusion operation header comments and tool calls (M6 T# or T#).
+func ParseGCodeOperations(program []byte) []OperationRange {
+	if len(program) == 0 {
+		return nil
+	}
+	lines := strings.Split(strings.ReplaceAll(string(program), "\r\n", "\n"), "\n")
+	raw := parseGCodeOperations(lines)
+	out := make([]OperationRange, len(raw))
+	for i, op := range raw {
+		out[i] = OperationRange{
+			Name:      op.Name,
+			Tool:      op.Tool,
+			StartLine: op.StartLine,
+			EndLine:   op.EndLine,
+		}
+	}
+	return out
+}
+
 type parsedOperation struct {
 	Name      string
 	Tool      int

@@ -52,6 +52,8 @@ type Config struct {
 	AutonomyLevel          AutonomyLevel
 	AudioInput             string
 	AudioAutoStart         bool
+	CameraSource           string
+	MediaDirectory         string
 	AllowOffline           bool
 }
 type Controller struct {
@@ -60,6 +62,7 @@ type Controller struct {
 	store                *store
 	Events               *Events
 	audio                *audioManager
+	media                *mediaRecorder
 	sim                  *simulator.Server
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -205,6 +208,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		}
 	}
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.media = newMediaRecorder(c)
 	c.session = newSession(address, cfg.Timeout, cfg.StaleAfter, c.Events)
 	c.session.legacy = cfg.Protocol == "legacy"
 	c.session.allowTextCommands = c.cfg.Capability == Simulation
@@ -272,6 +276,9 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 }
 func (c *Controller) Close() {
 	c.cancel()
+	if c.media != nil {
+		c.media.close()
+	}
 	if c.audio != nil {
 		c.audio.close()
 	}

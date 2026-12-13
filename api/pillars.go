@@ -115,6 +115,96 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		v, err := s.Machine.AnalyzeFlightRecording(r.Context(), r.PathValue("jobId"))
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /telemetry/media-policy", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, s.Machine.MediaRecorderStatus(), nil)
+	})
+	mux.HandleFunc("PUT /telemetry/media-policy", func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.MediaRecordingPolicy
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SetMediaRecordingPolicy(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/media", func(w http.ResponseWriter, r *http.Request) {
+		jobID := r.PathValue("jobId")
+		rec, err := s.Machine.GetFlightRecording(jobID)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		videoPath, _, videoErr := s.Machine.FlightMediaPath(jobID, "video")
+		audioPath, _, audioErr := s.Machine.FlightMediaPath(jobID, "audio")
+		respond(w, map[string]any{
+			"job_id":     jobID,
+			"job_name":   rec.JobName,
+			"media":      rec.Media,
+			"has_video":  videoErr == nil && videoPath != "",
+			"has_audio":  audioErr == nil && audioPath != "",
+			"video_url":  fmt.Sprintf("/telemetry/recordings/%s/video", jobID),
+			"audio_url":  fmt.Sprintf("/telemetry/recordings/%s/audio", jobID),
+			"bundle_url": fmt.Sprintf("/telemetry/recordings/%s/bundle.zip", jobID),
+		}, nil)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/video", func(w http.ResponseWriter, r *http.Request) {
+		segIdx := -1
+		if raw := strings.TrimSpace(r.URL.Query().Get("seg")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				respond(w, nil, errors.New("seg must be a non-negative integer"))
+				return
+			}
+			segIdx = n
+		}
+		filePath, ct, err := s.Machine.FlightMediaSegmentPath(r.PathValue("jobId"), segIdx, "video")
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		http.ServeFile(w, r, filePath)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/audio", func(w http.ResponseWriter, r *http.Request) {
+		segIdx := -1
+		if raw := strings.TrimSpace(r.URL.Query().Get("seg")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				respond(w, nil, errors.New("seg must be a non-negative integer"))
+				return
+			}
+			segIdx = n
+		}
+		filePath, ct, err := s.Machine.FlightMediaSegmentPath(r.PathValue("jobId"), segIdx, "audio")
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		http.ServeFile(w, r, filePath)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/bundle.zip", func(w http.ResponseWriter, r *http.Request) {
+		jobID := strings.TrimSpace(r.PathValue("jobId"))
+		_, recErr := s.Machine.GetFlightRecording(jobID)
+		_, _, jobErr := s.Machine.JobProgram(r.Context(), jobID)
+		if recErr != nil && jobErr != nil {
+			respond(w, nil, recErr)
+			return
+		}
+		safeName := strings.Map(func(ch rune) rune {
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+				return ch
+			}
+			return '_'
+		}, jobID)
+		if safeName == "" {
+			safeName = "job"
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="cncdeck-debug-%s.zip"`, safeName))
+		w.WriteHeader(http.StatusOK)
+		_, _ = s.Machine.WriteJobDebugBundle(r.Context(), jobID, w)
+	})
 
 	// -------------------------------------------------------------------------
 	// Learned Cutting Physics Calibrations (keyed by material + tool signature)

@@ -82,7 +82,7 @@ func (s Server) authorizeHTTP(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; media-src 'self' blob:; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 	deny := func(message string, code int) bool { http.Error(w, message, code); return false }
 	if len(s.AllowedHosts) > 0 && !slices.Contains(s.AllowedHosts, strings.ToLower(r.Host)) {
 		return deny("unrecognized Host header", http.StatusForbidden)
@@ -102,7 +102,13 @@ func (s Server) authorizeHTTP(w http.ResponseWriter, r *http.Request) bool {
 		}
 	}
 	if !public && (origin != "" || site != "") {
-		if s.DisableWeb || site == "cross-site" || site == "same-site" || site == "none" || r.Header.Get("X-CNCdeck-Client") != "web" {
+		// Allow same-origin native <video>/<audio> streaming when token auth is disabled.
+		dest := r.Header.Get("Sec-Fetch-Dest")
+		isMediaElement := s.Token == "" && r.Method == "GET" && site == "same-origin" &&
+			(dest == "video" || dest == "audio") &&
+			strings.HasPrefix(r.URL.Path, "/telemetry/recordings/") &&
+			(strings.HasSuffix(r.URL.Path, "/video") || strings.HasSuffix(r.URL.Path, "/audio"))
+		if !isMediaElement && (s.DisableWeb || site == "cross-site" || site == "same-site" || site == "none" || r.Header.Get("X-CNCdeck-Client") != "web") {
 			return deny("use the same-origin CNCdeck web interface", http.StatusForbidden)
 		}
 	}

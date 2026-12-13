@@ -355,7 +355,7 @@ func (s Server) agenticRoutes(mux *http.ServeMux) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "camera snapshot URL is not configured", "result": nil})
 			return
 		}
-		data, mediaType, err := mcp.FetchCameraSnapshot(r.Context(), rawURL)
+		data, mediaType, err := s.Machine.LiveCameraSnapshot(r.Context(), rawURL)
 		if err != nil {
 			code := http.StatusBadGateway
 			if errors.Is(err, context.DeadlineExceeded) {

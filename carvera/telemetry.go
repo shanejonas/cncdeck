@@ -114,6 +114,7 @@ type FlightRecording struct {
 	Alerts            []WatchdogAlert   `json:"alerts"`
 	Samples           []TelemetrySample `json:"samples"`
 	AcousticSamples   []AcousticSample  `json:"acoustic_samples,omitempty"`
+	Media             *FlightMedia      `json:"media,omitempty"`
 }
 
 // DefaultWatchdogPolicy returns the default spindle stall and temperature
@@ -591,6 +592,9 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	if c.Events != nil {
 		c.Events.Publish("telemetry", sample)
 	}
+	if c.media != nil {
+		c.media.onTelemetry(sample)
+	}
 
 	if len(faults) == 0 {
 		return
@@ -744,6 +748,9 @@ func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA2
 		acoustics:     []AcousticSample{},
 	}
 	hub.mu.Unlock()
+	if c.media != nil {
+		c.media.onJobBegin(jobID, jobName, strings.TrimSpace(programSHA256))
+	}
 }
 
 // RecordAcousticSample attaches a throttled (~2 Hz) acoustic FFT observation to
@@ -809,6 +816,11 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 	hub.active = nil
 	hub.mu.Unlock()
 
+	var mediaMeta *FlightMedia
+	if c.media != nil {
+		mediaMeta = c.media.onJobFinish(jobID)
+	}
+
 	alerts := make([]WatchdogAlert, len(active.alerts))
 	for i, a := range active.alerts {
 		alerts[i] = cloneWatchdogAlert(a)
@@ -836,6 +848,7 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 		Alerts:            alerts,
 		Samples:           decimateSamples(active.samples, flightRecordingMaxSamples),
 		AcousticSamples:   decimateAcousticSamples(active.acoustics, flightRecordingMaxSamples),
+		Media:             mediaMeta,
 	}
 
 	payload, err := json.Marshal(rec)

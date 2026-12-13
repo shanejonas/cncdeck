@@ -311,6 +311,42 @@ type audioManager struct {
 	cachedDevicesAt time.Time
 
 	subs map[chan AudioFrame]struct{}
+
+	pcmSinkMu sync.RWMutex
+	pcmSink   func([]byte)
+}
+
+func (am *audioManager) setPCMSink(fn func([]byte)) {
+	am.pcmSinkMu.Lock()
+	am.pcmSink = fn
+	am.pcmSinkMu.Unlock()
+}
+
+func (am *audioManager) emitRawPCM(pcm []byte) {
+	if len(pcm) == 0 {
+		return
+	}
+	am.pcmSinkMu.RLock()
+	fn := am.pcmSink
+	am.pcmSinkMu.RUnlock()
+	if fn != nil {
+		fn(pcm)
+	}
+}
+
+func (am *audioManager) isRunning() bool {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	return am.running
+}
+
+func (am *audioManager) configuredSource() string {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.activeInput != "" {
+		return am.activeInput
+	}
+	return am.configuredInput
 }
 
 func newAudioManager(c *Controller, configuredInput string) *audioManager {
@@ -866,6 +902,7 @@ func (am *audioManager) runWAVLoop(ctx context.Context, samples []float64, state
 	state.processWindow(ctx, window, time.Now().UTC())
 
 	hop := make([]float64, audioHopSize)
+	pcmBuf := make([]byte, audioHopSize*2)
 	tick := time.NewTicker(64 * time.Millisecond) // 1024 samples / 16000 Hz = 64ms
 	defer tick.Stop()
 
@@ -875,6 +912,12 @@ func (am *audioManager) runWAVLoop(ctx context.Context, samples []float64, state
 			return nil
 		case now := <-tick.C:
 			fill(hop)
+			for i, v := range hop {
+				clamped := math.Max(-1.0, math.Min(1.0, v))
+				s16 := int16(math.Round(clamped * 32767.0))
+				binary.LittleEndian.PutUint16(pcmBuf[i*2:i*2+2], uint16(s16))
+			}
+			am.emitRawPCM(pcmBuf)
 			copy(window, window[audioHopSize:])
 			copy(window[audioFFTSize-audioHopSize:], hop)
 			state.processWindow(ctx, window, now.UTC())
@@ -918,6 +961,7 @@ func (am *audioManager) runFFmpegLoop(ctx context.Context, backend, spec string,
 		if readErr != nil {
 			break
 		}
+		am.emitRawPCM(rawHop)
 		if filled < audioFFTSize {
 			offset := filled
 			for i := 0; i < audioHopSize && offset+i < audioFFTSize; i++ {

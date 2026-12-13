@@ -187,4 +187,30 @@ func TestPostRunAnalysisCalibrationAndProgramEndpoints(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 deleting missing calibration, got %d", rec.Code)
 	}
+
+	// Media recording policy GET/PUT + Debug Bundle zip download endpoint.
+	rec = doJSON(t, h, http.MethodGet, "/telemetry/media-policy", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"split_by_operation":true`) {
+		t.Fatalf("GET /telemetry/media-policy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodPut, "/telemetry/media-policy", carvera.MediaRecordingPolicy{
+		Enabled:           true,
+		RecordVideo:       true,
+		RecordAudio:       true,
+		SpindleActiveOnly: true,
+		SplitByOperation:  true,
+		VideoFPS:          15,
+		MaxStorageMB:      4096,
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"video_fps":15`) {
+		t.Fatalf("PUT /telemetry/media-policy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodGet, "/telemetry/recordings/"+jobID+"/media", nil)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"bundle_url"`) {
+		t.Fatalf("GET /telemetry/recordings/{id}/media status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = doJSON(t, h, http.MethodGet, "/telemetry/recordings/"+jobID+"/bundle.zip", nil)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "application/zip" || rec.Body.Len() < 100 {
+		t.Fatalf("GET /telemetry/recordings/{id}/bundle.zip status=%d ct=%q len=%d", rec.Code, rec.Header().Get("Content-Type"), rec.Body.Len())
+	}
 }

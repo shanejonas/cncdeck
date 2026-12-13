@@ -522,6 +522,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 				if vacuumStarted {
 					c.VacuumOnToolWait(c.ctx)
 				}
+				c.MediaPause(job.ID, "tool_change_wait")
 				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
 			}
 		case "Pause", "Hold", "Wait":

@@ -35,6 +35,7 @@ Run these read-only MCP tools (or equivalent HTTP endpoints):
   - `hotspots`: top 12 NC lines ranked by load, droop, or chatter severity (with exact G-code line text, predicted engagement/power, and measured load/chatter).
   - `proposed_calibrations`: ready-to-review `CuttingCalibration` proposals keyed by `tool_signature` with `suggested_rpms` and `estimated_feed_multiplier`.
 - `list_cutting_calibrations` (or resource `cncdeck://calibrations`) → inspect existing calibrations for this material and tool signature.
+- `get_flight_media(job_id)` / `export_job_debug_bundle(job_id)` → inspect recorded spindle-gated webcam `video.mp4`, 16 kHz mono microphone `audio.wav` (with exact cutting-segment timestamp offsets), or export the full job debug bundle `.zip` containing G-code, telemetry, analysis, checkpoints, video, and WAV audio.
 - Optionally `list_visual_checkpoints` → visually inspect chips, surface finish, or built-up edge from shop camera snapshots.
 
 ### 2. Diagnose Each Operation's Bottleneck

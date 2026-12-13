@@ -271,7 +271,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrFAIReportNotFound),
 			errors.Is(err, carvera.ErrSurfaceMapNotFound),
 			errors.Is(err, carvera.ErrCheckpointNotFound),
-			errors.Is(err, carvera.ErrCalibrationNotFound):
+			errors.Is(err, carvera.ErrCalibrationNotFound),
+			errors.Is(err, carvera.ErrMediaNotFound):
 			code = http.StatusNotFound
 		case errors.Is(err, carvera.ErrDisconnected):
 			code = http.StatusServiceUnavailable

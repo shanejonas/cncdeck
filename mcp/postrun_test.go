@@ -180,7 +180,33 @@ func TestMCPPostRunCalibrationsAndProgramLibrary(t *testing.T) {
 		t.Fatalf("optimize_gcode_feeds with program_id failed: %s", tr.Content[0].Text)
 	}
 
-	// 5. delete_cutting_calibration & delete_program
+	// 5. Media recording status/policy, flight media & debug bundle export
+	tr, _ = callTool(t, srv, "get_media_recording_status", nil)
+	if tr.IsError || !strings.Contains(tr.Content[0].Text, "split_by_operation") {
+		t.Fatalf("get_media_recording_status failed: %s", tr.Content[0].Text)
+	}
+	tr, _ = callTool(t, srv, "set_media_recording_policy", map[string]any{
+		"spindle_active_only": true,
+		"split_by_operation":  true,
+		"video_fps":           12,
+	})
+	if tr.IsError {
+		t.Fatalf("set_media_recording_policy failed: %s", tr.Content[0].Text)
+	}
+	tr, _ = callTool(t, srv, "get_flight_media", map[string]any{"job_id": programID})
+	if tr.IsError || !strings.Contains(tr.Content[0].Text, "bundle_url") {
+		t.Fatalf("get_flight_media failed: %s", tr.Content[0].Text)
+	}
+	bundlePath := t.TempDir() + "/debug.zip"
+	tr, _ = callTool(t, srv, "export_job_debug_bundle", map[string]any{
+		"job_id":      programID,
+		"output_path": bundlePath,
+	})
+	if tr.IsError || !strings.Contains(tr.Content[0].Text, "postrun_analysis.json") {
+		t.Fatalf("export_job_debug_bundle failed: %s", tr.Content[0].Text)
+	}
+
+	// 6. delete_cutting_calibration & delete_program
 	tr, _ = callTool(t, srv, "delete_cutting_calibration", map[string]any{"id": prop.ID})
 	if tr.IsError {
 		t.Fatalf("delete_cutting_calibration failed: %s", tr.Content[0].Text)
