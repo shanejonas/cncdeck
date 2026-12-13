@@ -1,7 +1,7 @@
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 }[c]));
-export const xyz = values => values.map(v => v.toFixed(3)).join(', ') + ' mm';
+export const xyz = values => values.map(v => v.toFixed(3)).join(', ') + '\u00a0mm';
 
 function formatDiameter(value) {
   const n = Number(value);

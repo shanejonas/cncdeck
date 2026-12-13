@@ -64,6 +64,8 @@ export function mountSetupProbeInspector(host, ctx) {
   let reliefScale = 5;
   let jogOpen = false;
   let jogStep = 1;
+  let advOpen = false;
+  let gridAdvOpen = false;
   let status = ctx.getStatus?.() || null;
   let busy = false;
   let busyLabel = '';
@@ -82,13 +84,7 @@ export function mountSetupProbeInspector(host, ctx) {
   function stockFootprintXY() {
     const stock = ctx.getSetup?.()?.stock;
     const sz = stock?.size || [80, 60, 20];
-    let sx = Number(sz[0]) || 80;
-    let sy = Number(sz[1]) || 60;
-    const yaw = Math.round((((Number(stock?.pose?.yaw_degrees) || 0) % 180) + 180) % 180);
-    if (Math.abs(yaw - 90) < 45) {
-      [sx, sy] = [sy, sx];
-    }
-    return [sx, sy];
+    return [Number(sz[0]) || 80, Number(sz[1]) || 60];
   }
 
   function stockDefaults(wcsOverride) {
@@ -200,8 +196,15 @@ export function mountSetupProbeInspector(host, ctx) {
   }
 
   function renderCardError(key) {
-    if (!cardError[key]) return '';
-    return `<p class="ws-problem sp-card-error" role="alert">${esc(cardError[key])}</p>`;
+    const raw = String(cardError[key] || '').trim();
+    if (!raw) return '';
+    const msg = /^[a-z]/.test(raw) ? raw[0].toUpperCase() + raw.slice(1) : raw;
+    const needsHome = /\bhom(?:e|ed|ing)\b/i.test(msg);
+    const isIdle = !!status?.connected && !status?.stale && status?.report?.state === 'Idle';
+    const homeBtn = needsHome
+      ? `<div class="actions sp-error-actions"><button type="button" class="secondary" data-action="manual-home" ${isIdle && !busy ? '' : 'disabled'}>Home XYZ</button></div>`
+      : '';
+    return `<div class="ws-problem sp-card-error" role="alert"><p>${esc(msg)}</p>${homeBtn}</div>`;
   }
 
   function renderLiveHeader() {
@@ -236,7 +239,7 @@ export function mountSetupProbeInspector(host, ctx) {
         </div>
       </div>
       <div class="actions">
-        <button type="button" class="secondary" data-sp-action="home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
+        <button type="button" class="secondary" data-action="manual-home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
         <button type="button" class="danger" data-sp-action="halt" ${connected ? '' : 'disabled'}>Halt</button>
         <a class="button quiet" href="#pendant">Full Pendant →</a>
       </div>
@@ -307,7 +310,7 @@ export function mountSetupProbeInspector(host, ctx) {
           <span>Auto-stage from modeled stock${canAuto ? '' : (routineSupportsAutoStage(pf.routine) ? ` (${stockState.reason})` : ' (manual start required for internal bores/pockets)')}</span>
         </label>
         ${routineFields ? `<div class="ws-fields ${routineGridClass}">${routineFields}</div>` : ''}
-        <details class="sp-adv-details">
+        <details id="sp-probe-adv-details" class="sp-adv-details"${advOpen ? ' open' : ''}>
           <summary>Advanced options</summary>
           <div class="ws-fields two">
             <div><label for="sp-search">Search (mm)</label><input id="sp-search" name="search_distance_mm" type="number" min="1" max="50" step="any" value="${esc(pf.search_distance_mm)}" required></div>
@@ -450,7 +453,7 @@ export function mountSetupProbeInspector(host, ctx) {
           <div><label for="sp-surf-nx">Points X</label><input id="sp-surf-nx" name="nx" type="number" min="2" max="25" step="1" value="${esc(d.nx)}" required></div>
           <div><label for="sp-surf-ny">Points Y</label><input id="sp-surf-ny" name="ny" type="number" min="2" max="25" step="1" value="${esc(d.ny)}" required></div>
         </div>
-        <details class="sp-adv-details">
+        <details id="sp-grid-adv-details" class="sp-adv-details"${gridAdvOpen ? ' open' : ''}>
           <summary>Grid options</summary>
           <div class="ws-fields two">
             <div><label for="sp-surf-wcs">WCS</label><select id="sp-surf-wcs" name="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${d.wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
@@ -468,6 +471,10 @@ export function mountSetupProbeInspector(host, ctx) {
 
   function render() {
     if (disposed || !host) return;
+    const prevAdv = host.querySelector('#sp-probe-adv-details');
+    if (prevAdv) advOpen = !!prevAdv.open;
+    const prevGridAdv = host.querySelector('#sp-grid-adv-details');
+    if (prevGridAdv) gridAdvOpen = !!prevGridAdv.open;
     host.innerHTML = `<div class="sp-root">
       ${renderLiveHeader()}
       ${renderGeneralProbing()}
@@ -486,9 +493,9 @@ export function mountSetupProbeInspector(host, ctx) {
       ctx.api('/machining/setup').catch(() => null),
     ]);
     if (disposed) return;
-    probeCal = cal;
-    if (Number.isFinite(cal?.calibrated_ball_diameter_mm) && cal.calibrated_ball_diameter_mm > 0) {
-      probeForm.ball_diameter_mm = Number(cal.calibrated_ball_diameter_mm.toFixed(4));
+    probeCal = (cal && cal.calibrated !== false && Number.isFinite(cal.calibrated_ball_diameter_mm)) ? cal : null;
+    if (Number.isFinite(probeCal?.calibrated_ball_diameter_mm) && probeCal.calibrated_ball_diameter_mm > 0) {
+      probeForm.ball_diameter_mm = Number(probeCal.calibrated_ball_diameter_mm.toFixed(4));
     }
     if (angle && Number.isFinite(angle.angle_degrees)) {
       stockAngle = angle;
@@ -581,6 +588,12 @@ export function mountSetupProbeInspector(host, ctx) {
       apply_rotation: fd.get('apply_rotation') === 'on',
     };
   }
+
+  host.addEventListener('toggle', event => {
+    const det = event.target;
+    if (det.id === 'sp-probe-adv-details') advOpen = det.open;
+    if (det.id === 'sp-grid-adv-details') gridAdvOpen = det.open;
+  }, true);
 
   host.addEventListener('input', event => {
     const t = event.target;
@@ -735,6 +748,19 @@ export function mountSetupProbeInspector(host, ctx) {
       return;
     }
     const act = btn.dataset.spAction || btn.dataset.action;
+    if (act === 'manual-home') {
+      setTimeout(() => {
+        let cleared = false;
+        for (const k of ['probe', 'angle', 'surface']) {
+          if (/\bhom(?:e|ed|ing)\b/i.test(String(cardError[k] || ''))) {
+            cardError[k] = '';
+            cleared = true;
+          }
+        }
+        if (cleared) render();
+      }, 0);
+      return;
+    }
     if (act === 'toggle-jog') { jogOpen = !jogOpen; render(); return; }
     if (act === 'fill-stock-bounds') { mapBoundsDirty = false; mapDraft = stockDefaults(); render(); return; }
     if (act === 'jump-xyz-corner') {
@@ -813,13 +839,6 @@ export function mountSetupProbeInspector(host, ctx) {
       });
       return;
     }
-    if (act === 'home') {
-      runBusy('Homing XYZ…', async () => {
-        await ctx.api('/machining/manual/home', 'POST', { confirmed: true });
-        status = await ctx.api('/status');
-      });
-      return;
-    }
     if (act === 'halt') {
       ctx.api('/control/halt', 'POST').then(async () => {
         status = await ctx.api('/status');
@@ -846,7 +865,16 @@ export function mountSetupProbeInspector(host, ctx) {
       const prevTool = status?.report?.tool?.[0];
       status = next;
       const r = next?.report;
-      const stateChanged = prevState !== r?.state || prevTool !== r?.tool?.[0];
+      let clearedHomeErr = false;
+      if (r?.homed === true) {
+        for (const k of ['probe', 'angle', 'surface']) {
+          if (/\bhom(?:e|ed|ing)\b/i.test(String(cardError[k] || ''))) {
+            cardError[k] = '';
+            clearedHomeErr = true;
+          }
+        }
+      }
+      const stateChanged = prevState !== r?.state || prevTool !== r?.tool?.[0] || clearedHomeErr;
       const cutterActive = r?.state === 'Tool' || ['running', 'tool_change_wait'].includes(machiningSetup?.cutter?.state);
       if (stateChanged || cutterActive) {
         ctx.api('/machining/setup').then(ms => {

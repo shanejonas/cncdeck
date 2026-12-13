@@ -250,21 +250,26 @@ export function createScene(host, fixtures) {
     const body=new THREE.Mesh(bodyGeo,bodyMat);body.position.z=bodyZ+bodyH*0.5;root.add(body);
     const ring=new THREE.Mesh(new THREE.TorusGeometry(spindleR+0.4,.85,10,32),ringMat);ring.position.z=bodyZ+4;root.add(ring);
 
-    const laserMat=new THREE.LineBasicMaterial({color:0x34d399,transparent:true,opacity:.72,depthTest:false});
+    const laserMat=new THREE.LineBasicMaterial({color:0x34d399,transparent:true,opacity:.78,depthTest:true});
     const laserGeo=new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0),new THREE.Vector3(0,0,-20)]);
     const laser=new THREE.Line(laserGeo,laserMat);root.add(laser);
     const reticle=new THREE.Group();
-    const crossMat=new THREE.LineBasicMaterial({color:0x34d399,transparent:true,opacity:.85,depthTest:false});
+    const crossMat=new THREE.LineBasicMaterial({color:0x34d399,transparent:true,opacity:.88,depthTest:false});
     const crossGeo=new THREE.BufferGeometry().setFromPoints([
       new THREE.Vector3(-7,0,0),new THREE.Vector3(7,0,0),
       new THREE.Vector3(0,-7,0),new THREE.Vector3(0,7,0)
     ]);
     reticle.add(new THREE.LineSegments(crossGeo,crossMat));
-    const reticleRingMat=new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:.85,side:THREE.DoubleSide,depthTest:false});
+    const reticleRingMat=new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:.88,side:THREE.DoubleSide,depthTest:false});
     reticle.add(new THREE.Mesh(new THREE.RingGeometry(Math.max(2.2,r),Math.max(3.1,r+0.9),24),reticleRingMat));
+    const reticleDotMat=new THREE.MeshBasicMaterial({color:0x34d399,transparent:true,opacity:.96,side:THREE.DoubleSide,depthTest:false});
+    const reticleDot=new THREE.Mesh(new THREE.CircleGeometry(1.15,18),reticleDotMat);
+    reticleDot.position.z=0.05;
+    reticle.add(reticleDot);
+    reticle.renderOrder=20;
     root.add(reticle);
     spindleGroup.add(root);
-    spindleRig={root,tipMat,colletMat,ringMat,laser,laserMat,reticle,crossMat,reticleRingMat,isProbe:spec.isProbe};
+    spindleRig={root,tipMat,colletMat,ringMat,laser,laserMat,reticle,crossMat,reticleRingMat,reticleDotMat,isProbe:spec.isProbe};
     return spindleRig;
   }
   function stockPlateAABB(){
@@ -313,22 +318,21 @@ export function createScene(host, fixtures) {
     rig.laserMat.color.setHex(hex);
     rig.crossMat.color.setHex(hex);
     rig.reticleRingMat.color.setHex(hex);
+    rig.reticleDotMat.color.setHex(hex);
     const plateTop=setup?.plate?.size?.[2]??17.8;
     const stockBox=stockPlateAABB();
-    let hitZ=plateTop;
-    if(stockBox && pointInsideStockXY(plateVec3[0],plateVec3[1],stockBox) && plateVec3[2]>=stockBox.bottomZ-0.5){
-      hitZ=Math.min(plateVec3[2],stockBox.topZ);
-    }
-    const dropZ=Math.min(0,hitZ-plateVec3[2]);
-    const showGuide=dropZ<-0.5;
-    rig.laser.visible=showGuide;
-    rig.reticle.visible=showGuide;
+    const overStock=!!(stockBox && pointInsideStockXY(plateVec3[0],plateVec3[1],stockBox));
+    const surfaceZ=overStock ? stockBox.topZ : plateTop;
+    const dropZ=Math.min(0,surfaceZ-plateVec3[2]);
+    const aboveSurface=plateVec3[2]>=surfaceZ-0.5;
+    rig.laser.visible=aboveSurface && dropZ<-0.25;
+    rig.reticle.visible=aboveSurface;
     const pos=rig.laser.geometry.attributes.position;
     pos.setXYZ(0,0,0,0);
     pos.setXYZ(1,0,0,dropZ);
     pos.needsUpdate=true;
     rig.laser.geometry.computeBoundingSphere();
-    rig.reticle.position.set(0,0,dropZ+.35);
+    rig.reticle.position.set(0,0,dropZ+0.25);
     if(shouldRender&&camera)render();
   }
   function addToolpath(group,moves,progressIndex=-1){
@@ -902,6 +906,8 @@ export function createScene(host, fixtures) {
     const probedOrigin=setup.work_origin_probed&&Array.isArray(setup.work_origin?.position)?setup.work_origin.position:null;
     const baseX=probedOrigin?probedOrigin[0]:(aabb?(centeredOrigin?aabb.centerX:aabb.minX):(stockPos[0]-(centeredOrigin?0:spanX*0.5)));
     const baseY=probedOrigin?probedOrigin[1]:(aabb?(centeredOrigin?aabb.centerY:aabb.minY):(stockPos[1]-(centeredOrigin?0:spanY*0.5)));
+    const woYawRad=(Number(setup.work_origin?.yaw_degrees)||0)*Math.PI/180;
+    const cosY=Math.cos(woYawRad),sinY=Math.sin(woYawRad);
     const topZ=aabb?aabb.topZ:(stockPos[2]+stockSize[2]);
 
     const vertCount=nx*ny;
@@ -911,11 +917,13 @@ export function createScene(host, fixtures) {
 
     for(let row=0;row<ny;row++){
       const zRow=grid.z_mm[row]||[];
-      const py=baseY+originY+row*dy;
+      const ly=originY+row*dy;
       const rowOff=row*nx;
       for(let col=0;col<nx;col++){
         const idx=rowOff+col;
-        const px=baseX+originX+col*dx;
+        const lx=originX+col*dx;
+        const px=baseX+cosY*lx-sinY*ly;
+        const py=baseY+sinY*lx+cosY*ly;
         const rawZ=Number(zRow[col]);
         const z=Number.isFinite(rawZ)?rawZ:fallbackZ;
         const pz=topZ+0.4+(z-minZ)*exaggeration;
@@ -1053,6 +1061,8 @@ export function createScene(host, fixtures) {
     const probedOrigin=setup.work_origin_probed&&Array.isArray(wOrigin)?wOrigin:null;
     const baseX=probedOrigin?probedOrigin[0]:(aabb?(centeredOrigin?aabb.centerX:aabb.minX):(Array.isArray(wOrigin)?wOrigin[0]:0));
     const baseY=probedOrigin?probedOrigin[1]:(aabb?(centeredOrigin?aabb.centerY:aabb.minY):(Array.isArray(wOrigin)?wOrigin[1]:0));
+    const woYawRad=(Number(setup.work_origin?.yaw_degrees)||0)*Math.PI/180;
+    const cosY=Math.cos(woYawRad),sinY=Math.sin(woYawRad);
     const zPlane=(aabb?aabb.topZ:(setup.plate?.size?.[2]??17.8))+1.2;
     const dx=wx/(nx-1),dy=hy/(ny-1);
     const pathPts=[];
@@ -1069,11 +1079,13 @@ export function createScene(host, fixtures) {
     const outsideRingGeo=new THREE.RingGeometry(4.0,5.2,24);
     const startRingGeo=new THREE.RingGeometry(3.5,4.6,24);
     for(let row=0;row<ny;row++){
-      const py=baseY+oy+row*dy;
+      const ly=oy+row*dy;
       const forward=row%2===0;
       for(let step=0;step<nx;step++){
         const col=forward?step:(nx-1-step);
-        const px=baseX+ox+col*dx;
+        const lx=ox+col*dx;
+        const px=baseX+cosY*lx-sinY*ly;
+        const py=baseY+sinY*lx+cosY*ly;
         pathPts.push(new THREE.Vector3(px,py,zPlane));
         const inStock=!aabb||pointInsideStockXY(px,py,aabb);
         if(inStock){

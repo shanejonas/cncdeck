@@ -70,6 +70,8 @@
     <div class="actions">
       <button type="button" class="secondary" id="job-review-close">Close</button>
       <a class="button" id="job-review-fix" href="#setup?tab=probe" hidden>Open Setup &amp; stock →</a>
+      <button type="button" class="secondary" id="job-review-override" hidden>Run anyway (acknowledge rapid into prior stock)</button>
+      <button type="button" class="secondary" id="job-review-recheck" hidden>Re-check review</button>
       <button type="button" id="job-review-start" hidden disabled>Start job</button>
     </div>
   </dialog>
@@ -92,38 +94,42 @@
     </form>
   </dialog>
   <dialog id="job-restart-dialog" aria-labelledby="job-restart-title">
-    <h2 id="job-restart-title" tabindex="-1">Restart from line</h2>
-    <p id="job-restart-subtitle" class="fine"></p>
-    <form id="job-restart-form">
-      <div id="restart-program-wrap" class="field" hidden>
-        <label for="restart-program-text">G-code program</label>
-        <textarea id="restart-program-text" name="program" rows="6" spellcheck="false" placeholder="G21 G90 G17 G54&#10;T1 M6&#10;M3 S12000&#10;G0 X10 Y10 Z10&#10;G1 Z-1 F120&#10;G1 X40 Y20 F400"></textarea>
-      </div>
-      <div class="form-grid three">
-        <div>
-          <label for="restart-target-line">Target line</label>
-          <input id="restart-target-line" name="target_line" type="number" min="1" step="1" value="6" required>
+    <div class="job-restart-head">
+      <h2 id="job-restart-title" tabindex="-1">Restart from line</h2>
+      <p id="job-restart-subtitle" class="fine"></p>
+    </div>
+    <div class="job-restart-body">
+      <form id="job-restart-form">
+        <div id="restart-program-wrap" class="field" hidden>
+          <label for="restart-program-text">G-code program</label>
+          <textarea id="restart-program-text" name="program" rows="6" spellcheck="false" placeholder="G21 G90 G17 G54&#10;T1 M6&#10;M3 S12000&#10;G0 X10 Y10 Z10&#10;G1 Z-1 F120&#10;G1 X40 Y20 F400"></textarea>
         </div>
-        <div>
-          <label for="restart-clearance-z">Clearance Z (mm)</label>
-          <input id="restart-clearance-z" name="clearance_z_mm" type="number" step="0.5" value="10" required>
+        <div class="form-grid three">
+          <div>
+            <label for="restart-target-line">Target line</label>
+            <input id="restart-target-line" name="target_line" type="number" min="1" step="1" value="6" required>
+          </div>
+          <div>
+            <label for="restart-clearance-z">Clearance Z (mm)</label>
+            <input id="restart-clearance-z" name="clearance_z_mm" type="number" step="0.5" value="10" required>
+          </div>
+          <div>
+            <label for="restart-plunge-feed">Plunge feed (mm/min)</label>
+            <input id="restart-plunge-feed" name="plunge_feed_mm_min" type="number" min="1" max="10000" step="1" value="120" required>
+          </div>
         </div>
-        <div>
-          <label for="restart-plunge-feed">Plunge feed (mm/min)</label>
-          <input id="restart-plunge-feed" name="plunge_feed_mm_min" type="number" min="1" max="10000" step="1" value="120" required>
+        <div class="field">
+          <label for="restart-job-name">Prepared job filename (optional)</label>
+          <input id="restart-job-name" name="name" type="text" placeholder="e.g. restart-line-6.nc">
         </div>
-      </div>
-      <div class="field">
-        <label for="restart-job-name">Prepared job filename (optional)</label>
-        <input id="restart-job-name" name="name" type="text" placeholder="e.g. restart-line-6.nc">
-      </div>
-      <div class="actions">
-        <button type="submit" id="job-restart-plan-btn" class="secondary">Preview restart plan</button>
-      </div>
-    </form>
-    <p id="job-restart-error" class="job-review-error" role="alert" hidden></p>
-    <div id="job-restart-preview" class="section-space"></div>
-    <div class="actions">
+        <div class="actions">
+          <button type="submit" id="job-restart-plan-btn" class="secondary">Preview restart plan</button>
+        </div>
+      </form>
+      <p id="job-restart-error" class="job-review-error" role="alert" hidden></p>
+      <div id="job-restart-preview" class="section-space"></div>
+    </div>
+    <div class="actions job-restart-footer">
       <button type="button" class="secondary" id="job-restart-close">Close</button>
       <button type="button" class="secondary" id="job-restart-download" hidden>Download .nc</button>
       <button type="button" id="job-restart-prepare" hidden disabled>Prepare restart job</button>

@@ -474,7 +474,7 @@ def scenario_workspace_fixtures(pw) -> None:
                 page.wait_for_function("() => !document.querySelector('[data-rotate-setup]').disabled")
                 assert rot_payload["setup"]["vises"][0]["jaws"]["fixed"]["pose"]["yaw_degrees"] == expected_yaw
                 assert rot_payload["setup"]["vises"][0]["jaws"]["adjustable"]["pose"]["yaw_degrees"] == expected_yaw
-                assert rot_payload["setup"]["stock"]["pose"]["yaw_degrees"] == expected_yaw
+                assert rot_payload["setup"]["stock"]["pose"]["yaw_degrees"] == 0
                 assert rot_payload["setup"]["vises"][0]["jaws"]["fixed"]["mounted"] is False
                 check_jaw_labels()
             assert get_ws() == original, "Rotation preview must not auto-save"
@@ -579,7 +579,9 @@ def scenario_workspace_fixtures(pw) -> None:
             rotated = get_ws()
             assert rotated["vises"][0]["jaws"]["fixed"]["pose"]["yaw_degrees"] == 90
             assert rotated["vises"][0]["jaws"]["adjustable"]["pose"]["yaw_degrees"] == 90
-            assert rotated["stock"]["pose"]["yaw_degrees"] == 90
+            assert rotated["stock"]["pose"]["yaw_degrees"] == 0
+            assert rotated["stock"]["size"][0] == 60
+            assert rotated["stock"]["size"][1] == 120
 
             # Stale revision PUT must return 409
             stale_put = page.request.put(f"{base}/workspace", data=saved)
@@ -1484,12 +1486,18 @@ def scenario_e2e_job_journey(pw) -> None:
             # Toggle inline Quick Jog drawer inside #setup and Home XYZ
             page.locator('[data-sp-action="toggle-jog"]').click()
             expect(page.locator(".sp-jog-drawer")).to_be_visible()
-            page.locator('[data-sp-action="home"]').click()
+            page.locator('.sp-jog-drawer [data-action="manual-home"]').click()
             expect(page.locator("#state-badge")).to_have_text("Idle", timeout=8000)
             page.wait_for_timeout(400)
-            # Set nominal G54 XY inside Carvera travel limits
+            # Set nominal G54 XY inside Carvera travel limits (POST /commands intentionally drops and reconnects TCP)
             r1 = page.request.post(f"{base}/commands", data={"command": "G10 L2 P1 X-180 Y-120 Z-55"})
             assert r1.status == 200, f"G10 failed: {r1.status} {r1.text()}"
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                st = page.request.get(f"{base}/status").json()
+                if st.get("connected") and not st.get("stale") and (st.get("report") or {}).get("state") == "Idle":
+                    break
+                page.wait_for_timeout(50)
 
             # Load 3D Touch Probe (T999990) right inside #setup so probing safety check passes
             page.locator('[data-sp-action="load-probe"]').click()

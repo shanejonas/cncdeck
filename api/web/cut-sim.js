@@ -59,9 +59,7 @@ function downloadText(filename, text) {
 
 function machineStockSize(setup) {
   const raw = setup?.stock?.size || [120, 80, 20];
-  const yaw = Number(setup?.stock?.pose?.yaw_degrees || 0);
-  const norm = ((yaw % 180) + 180) % 180;
-  return Math.abs(norm - 90) < 45 ? [raw[1], raw[0], raw[2]] : [raw[0], raw[1], raw[2]];
+  return [raw[0], raw[1], raw[2]];
 }
 
 // Default Op 2 deck-off / carrier-hat removal facing pass for two-sided preview.
@@ -315,8 +313,10 @@ export function mountCutSimInspector(root, ctx) {
   let activeTab = 'cut'; // 'cut' | 'transform' | 'optipath' | 'op2'
   let activeProgramText = '';
   let originalProgramText = '';
+  let preOptiProgramText = '';
   let activeProgramName = '';
   let appliedTransforms = [];
+  let showAllWarnings = false;
   let surfaceMaps = [];
   let queuedJobs = [];
   let viewMode = 'material'; // 'material' | 'heatmap' | 'force' | 'uncut'
@@ -947,6 +947,12 @@ export function mountCutSimInspector(root, ctx) {
       ? `<ul class="ws-cutsim-warn-list section-space">${chatterAdvisories.map(msg => `<li class="is-warn"><span class="badge warn">chatter_rpm</span> ${esc(msg)}</li>`).join('')}</ul>`
       : '';
 
+    const stagedProgram = r.optimized_program || r.optimized_gcode || '';
+    const optiApplied = !!(stagedProgram && appliedTransforms.includes('OptiPath') && activeProgramText.trim() === stagedProgram.trim());
+    const stageBadge = optiApplied
+      ? '<span class="badge good">Applied to active program</span>'
+      : '<span class="badge warn">Preview only — click Apply Optimized to Program before sending to mill</span>';
+
     box.hidden = false;
     box.innerHTML = `
       <div class="ws-optipath-card">
@@ -958,10 +964,11 @@ export function mountCutSimInspector(root, ctx) {
           <div class="actions">
             <button type="button" class="secondary" data-opti-phase="before" aria-pressed="${optiPhase === 'before'}">Before</button>
             <button type="button" class="secondary" data-opti-phase="after" aria-pressed="${optiPhase === 'after'}">After (Optimized)</button>
-            <button type="button" id="ws-opti-download">Download Optimized .nc</button>
-            <button type="button" class="quiet" id="ws-opti-apply">Load into Editor</button>
+            <button type="button" class="${optiApplied ? 'secondary' : ''}" id="ws-opti-apply">${optiApplied ? 'Applied to Program ✓' : 'Apply Optimized to Program'}</button>
+            <button type="button" class="secondary" id="ws-opti-download">Download Optimized .nc</button>
           </div>
         </div>
+        <div class="ws-opti-cal-note">${stageBadge}</div>
         ${calSummary}
         <div class="ws-optipath-compare">
           <div class="ws-optipath-metric">
@@ -1018,7 +1025,7 @@ export function mountCutSimInspector(root, ctx) {
           </div>
         </div>
         <div class="ws-op2-kpis">
-          <div class="ws-optipath-metric"><small>Breakthrough Cells</small><strong>${esc(o2.through_cut_cells || 0)}</strong><span>Carrier hat cleared</span></div>
+          <div class="ws-optipath-metric"><small>Breakthrough Cells</small><strong>${esc(o2.through_cut_cells || 0)}</strong><span>${(o2.through_cut_cells || 0) > 0 ? 'Carrier hat cleared' : 'No breakthrough yet'}</span></div>
           <div class="ws-optipath-metric"><small>Remaining Part</small><strong>${esc(remCm3)} cm³</strong><span>${esc(o2.remaining_part_cells || 0)} live cells</span></div>
           <div class="ws-optipath-metric"><small>Part Thickness</small><strong>${(o2.min_part_thickness_mm || 0).toFixed(2)} – ${(o2.max_part_thickness_mm || 0).toFixed(2)} mm</strong><span>Min – Max Z span</span></div>
           <div class="ws-optipath-metric"><small>Op 2 Removed</small><strong>${esc(cutCm3)} cm³</strong><span>Op 2 stock cleared</span></div>
@@ -1090,29 +1097,62 @@ export function mountCutSimInspector(root, ctx) {
     }
 
     const snaps = simResult.snapshots || [];
-
-    const warnRoot = $('#ws-cutsim-warnings');
-    if (warns.length) {
-      warnRoot.innerHTML = `<details class="ws-cutsim-warn-details" ${blockers > 0 ? 'open' : ''}>
-        <summary>Cutting physics warnings (${warns.length})</summary>
-        <ul class="ws-cutsim-warn-list">
-          ${warns.slice(0, 25).map(w => `
-            <li class="${w.severity === 'error' || w.severity === 'blocker' ? 'is-error' : 'is-warn'}">
-              <span class="badge ${w.severity === 'error' || w.severity === 'blocker' ? 'bad' : 'warn'}">${esc(w.code || w.severity)}</span>
-              <strong>Line ${esc(w.line)}</strong> — ${esc(w.message)}
-            </li>
-          `).join('')}
-        </ul>
-      </details>`;
-    } else {
-      warnRoot.innerHTML = '<div class="ws-note good">No Carvera Air cutting limit or rapid-into-stock warnings detected.</div>';
-    }
+    renderSimWarnings();
 
     renderProgramBar();
     renderCockpitHUD();
     renderOptiPathCard();
     updateModeButtons();
     renderFrame(snaps.length);
+  }
+
+  function isCriticalWarning(w) {
+    return w?.severity === 'error' || w?.severity === 'blocker';
+  }
+
+  function cleanWarningMessage(w) {
+    let msg = String(w?.message || '').trim();
+    if (w?.line != null) {
+      const re = new RegExp(`^line\\s+${String(w.line)}\\s*[:\\-—·]?\\s*`, 'i');
+      msg = msg.replace(re, '');
+    }
+    return msg;
+  }
+
+  function renderSimWarnings() {
+    const warnRoot = $('#ws-cutsim-warnings');
+    if (!warnRoot) return;
+    const warns = simResult?.warnings || [];
+    if (!warns.length) {
+      warnRoot.innerHTML = '<div class="ws-note good">No Carvera Air cutting limit or rapid-into-stock warnings detected.</div>';
+      return;
+    }
+    const critical = warns.filter(isCriticalWarning);
+    const nonCritical = warns.filter(w => !isCriticalWarning(w));
+    const nonCritCap = 25;
+    const shownNonCrit = showAllWarnings ? nonCritical : nonCritical.slice(0, nonCritCap);
+    const hiddenCount = nonCritical.length - shownNonCrit.length;
+    const displayed = [...critical, ...shownNonCrit];
+    const toggleHtml = nonCritical.length > nonCritCap
+      ? `<div class="actions ws-warn-toggle-row"><button type="button" class="quiet" id="ws-cutsim-warn-toggle">${showAllWarnings ? 'Show fewer warnings' : `Show all ${warns.length} warnings (${hiddenCount} more)`}</button></div>`
+      : '';
+    const critNote = critical.length ? ` · ${critical.length} critical` : '';
+    warnRoot.innerHTML = `<details class="ws-cutsim-warn-details" ${critical.length > 0 || showAllWarnings ? 'open' : ''}>
+      <summary>Cutting physics warnings (${warns.length}${critNote})</summary>
+      <ul class="ws-cutsim-warn-list">
+        ${displayed.map(w => {
+          const crit = isCriticalWarning(w);
+          const linePrefix = w.line != null ? `<strong>Line ${esc(w.line)}</strong> — ` : '';
+          return `
+            <li class="${crit ? 'is-error' : 'is-warn'}">
+              <span class="badge ${crit ? 'bad' : 'warn'}">${esc(w.code || w.severity)}</span>
+              ${linePrefix}${esc(cleanWarningMessage(w))}
+            </li>
+          `;
+        }).join('')}
+      </ul>
+      ${toggleHtml}
+    </details>`;
   }
 
   function computeTargetPose(setup) {
@@ -1127,7 +1167,7 @@ export function mountCutSimInspector(root, ctx) {
     const yawVal = yawRaw !== undefined && yawRaw !== '' ? Number(yawRaw) : NaN;
     return {
       position: [anchorX, anchorY, anchorZ + zOff],
-      yaw_degrees: Number.isFinite(yawVal) ? yawVal : (basePose.yaw_degrees || 0),
+      yaw_degrees: Number.isFinite(yawVal) ? yawVal : 0,
     };
   }
 
@@ -1159,6 +1199,7 @@ export function mountCutSimInspector(root, ctx) {
     stopPlayback();
     closeMoveInspector();
     userManualScrub = false;
+    showAllWarnings = false;
     optiResult = null;
     const errEl = $('#ws-cutsim-error');
     errEl.hidden = true;
@@ -1211,14 +1252,20 @@ export function mountCutSimInspector(root, ctx) {
 
   async function runOptimizeFeeds() {
     stopPlayback();
+    showAllWarnings = false;
     const errEl = $('#ws-cutsim-error');
     errEl.hidden = true;
-    const gcode = ensureProgramText();
-    if (!gcode) {
+    const curText = ensureProgramText();
+    if (!curText) {
       errEl.textContent = 'Load an .nc file, pick a queued job, or paste G-code before optimizing.';
       errEl.hidden = false;
       return;
     }
+    if (!originalProgramText.trim()) originalProgramText = curText;
+    if (!preOptiProgramText.trim() && !appliedTransforms.includes('OptiPath')) {
+      preOptiProgramText = curText;
+    }
+    const gcode = (preOptiProgramText.trim() || originalProgramText.trim() || curText);
     const material = $('#ws-cutsim-material').value;
     const cell_mm = Number($('#ws-cutsim-res').value) || 0.5;
 
@@ -1245,7 +1292,6 @@ export function mountCutSimInspector(root, ctx) {
       optiPhase = 'after';
       simResult = res.after_sim || simResult;
       viewMode = 'force';
-      activeProgramText = res.optimized_program || res.optimized_gcode || activeProgramText;
       closeMoveInspector();
       setActiveTab('optipath');
       renderSimSummary();
@@ -1448,7 +1494,7 @@ export function mountCutSimInspector(root, ctx) {
     if (active) {
       const yawEl = $('#ws-cutsim-cad-yaw');
       if (yawEl && !yawEl.dataset.touched) {
-        yawEl.value = String(Number(ctx.getSetup?.()?.stock?.pose?.yaw_degrees || 0));
+        yawEl.value = '0';
       }
     }
     syncCadTargetOverlay();
@@ -1576,9 +1622,14 @@ export function mountCutSimInspector(root, ctx) {
     activeProgramText = String(text || '');
     if (isOriginal) {
       originalProgramText = activeProgramText;
+      preOptiProgramText = activeProgramText;
       appliedTransforms = [];
+      optiResult = null;
     } else {
       appliedTransforms = transforms;
+      if (!transforms.includes('OptiPath')) {
+        preOptiProgramText = activeProgramText;
+      }
     }
     if (name) activeProgramName = name;
     const ta = $('#ws-cutsim-program');
@@ -1586,6 +1637,7 @@ export function mountCutSimInspector(root, ctx) {
     autoSelectMatchingCadTarget(activeProgramName);
     syncCadAlignVisibility();
     renderProgramBar();
+    renderOptiPathCard();
     ctx.onProgramChanged?.(activeProgramName, activeProgramText);
   }
 
@@ -1890,8 +1942,14 @@ export function mountCutSimInspector(root, ctx) {
     }
     if (event.target.id === 'ws-cutsim-program') {
       activeProgramText = event.target.value;
+      const stagedOpti = optiResult?.optimized_program || optiResult?.optimized_gcode || '';
+      if (appliedTransforms.includes('OptiPath') && activeProgramText !== stagedOpti) {
+        appliedTransforms = appliedTransforms.filter(t => t !== 'OptiPath');
+      }
       if (!appliedTransforms.length) originalProgramText = activeProgramText;
+      if (!appliedTransforms.includes('OptiPath')) preOptiProgramText = activeProgramText;
       renderProgramBar();
+      renderOptiPathCard();
       ctx.onProgramChanged?.(activeProgramName || 'Pasted program', activeProgramText);
     }
   });
@@ -1933,13 +1991,17 @@ export function mountCutSimInspector(root, ctx) {
       if (text) downloadText('optipath-optimized.nc', text);
       return;
     }
+    if (btn.id === 'ws-cutsim-warn-toggle') {
+      showAllWarnings = !showAllWarnings;
+      renderSimWarnings();
+      return;
+    }
     if (btn.id === 'ws-opti-apply' && optiResult) {
       const text = optiResult.optimized_program || optiResult.optimized_gcode || '';
       if (text) {
         const nextTags = [...appliedTransforms.filter(x => x !== 'OptiPath'), 'OptiPath'];
         setProgramSource(text, activeProgramName || 'optipath-optimized.nc', { isOriginal: false, transforms: nextTags });
-        setActiveTab('cut');
-        $('#ws-cutsim-code-details').open = true;
+        renderOptiPathCard();
       }
       return;
     }

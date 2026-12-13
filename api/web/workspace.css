@@ -163,8 +163,8 @@
   border-radius:7px;
 }
 .ws-hud-modes button{
-  min-height:28px;
-  padding:4px 10px;
+  min-height:34px;
+  padding:5px 10px;
   font-size:11px;
   border-radius:5px;
 }
@@ -213,8 +213,8 @@
   flex-wrap:wrap;
 }
 .ws-hud-actions button{
-  min-height:28px;
-  padding:4px 10px;
+  min-height:34px;
+  padding:5px 10px;
   font-size:11px;
 }
 .ws-hud-scrubber-row{
@@ -223,9 +223,9 @@
   gap:10px;
 }
 .ws-hud-scrubber-row button{
-  min-height:28px;
+  min-height:34px;
   min-width:74px;
-  padding:4px 10px;
+  padding:5px 10px;
   font-size:11px;
 }
 .ws-hud-scrubber-row input[type=range]{
@@ -279,8 +279,8 @@
   color:#75f4ff;
 }
 .ws-move-inspector-close{
-  min-height:24px!important;
-  padding:2px 8px!important;
+  min-height:34px!important;
+  padding:4px 10px!important;
   font-size:11px!important;
 }
 .ws-move-coords{
@@ -329,12 +329,18 @@
   font-size:11px;
 }
 
+.ws-camcraft-wrap{
+  position:relative;
+  display:inline-flex;
+  align-items:center;
+}
 .ws-camcraft-popover{
   position:absolute;
-  top:58px;
-  left:14px;
-  z-index:10;
-  width:min(380px,calc(100% - 28px));
+  top:calc(100% + 8px);
+  right:0;
+  left:auto;
+  z-index:25;
+  width:min(380px,calc(100vw - 48px));
   padding:14px 16px;
   border:1px solid rgba(255,138,54,.5);
   border-radius:10px;
@@ -608,9 +614,18 @@
 }
 .ws-sim-inspector .ws-optipath-head .actions button,
 .ws-sim-inspector .ws-op2-head .actions button{
-  min-height:30px;
-  padding:4px 8px;
+  min-height:34px;
+  padding:5px 9px;
   font-size:11px;
+}
+.ws-optipath-head button[aria-pressed=true],
+.ws-op2-head button[aria-pressed=true]{
+  background:#302014!important;
+  color:#ffa35f!important;
+  border-color:#ff8a36!important;
+}
+.ws-warn-toggle-row{
+  margin-top:8px;
 }
 .ws-wh-sidebar-grid{
   display:grid;
@@ -730,6 +745,13 @@
   border: 1px solid #68332e;
   background: #241413;
 }
+.sp-card-error p {
+  margin: 0;
+  color: inherit;
+}
+.sp-error-actions {
+  margin-top: 8px;
+}
 .sp-tool-row {
   display: flex;
   justify-content: space-between;
@@ -756,9 +778,32 @@
   gap: 6px;
 }
 .sp-jog-steps button {
-  min-height: 32px;
+  min-height: 34px;
   padding: 4px 6px;
   font: 600 11px var(--mono);
+  white-space: nowrap;
+}
+@media (max-width: 1120px) {
+  .ws-move-inspector {
+    width: min(252px, calc(100% - 20px));
+    top: 48px;
+    right: 10px;
+    padding: 10px 11px;
+  }
+  .ws-move-inspector .ws-move-grid {
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+  .ws-move-inspector .ws-move-stat {
+    padding: 4px 6px;
+  }
+  .ws-move-inspector .ws-move-stat strong {
+    font-size: 12px;
+  }
+  .ws-move-inspector .ws-move-coords {
+    font-size: 10.5px;
+    margin-bottom: 7px;
+  }
 }
 .sp-jog-grid {
   display: grid;

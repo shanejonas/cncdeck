@@ -87,15 +87,21 @@ export function chatterPanelMarkup(state, monitorState) {
   const indexVal = monitorState?.chatterIndex ?? 0;
   const peakHz = monitorState?.peakChatterHz ?? 0;
   const threshold = monitorState?.chatterThreshold || DEFAULT_CHATTER_THRESHOLD;
+  const isOverload = !!monitorState?.acousticOverload;
+  const isClipping = !!monitorState?.micClipping;
   const isChatter = !!monitorState?.chatterActive || indexVal >= threshold;
-  const badgeClass = !running ? 'neutral' : isChatter ? 'bad' : indexVal >= 35 ? 'warn' : '';
+  const badgeClass = !running ? 'neutral' : (isOverload || isChatter) ? 'bad' : (isClipping || indexVal >= 35) ? 'warn' : '';
   const badgeText = !running
     ? 'Standby'
-    : isChatter
-      ? (peakHz > 0 ? `Chatter ${Math.round(indexVal)} (${Math.round(peakHz)} Hz)` : `Chatter ${Math.round(indexVal)}`)
-      : indexVal >= 35
-        ? `Elevated ${Math.round(indexVal)}`
-        : `Stable ${Math.round(indexVal)}`;
+    : isOverload
+      ? 'Acoustic overload'
+      : isChatter
+        ? (peakHz > 0 ? `Chatter ${Math.round(indexVal)} (${Math.round(peakHz)} Hz)` : `Chatter ${Math.round(indexVal)}`)
+        : isClipping
+          ? `Mic clipping · ${Math.round(indexVal)}`
+          : indexVal >= 35
+            ? `Elevated ${Math.round(indexVal)}`
+            : `Stable ${Math.round(indexVal)}`;
 
   return `<details id="machine-chatter-panel" class="panel machine-chatter">
     <summary class="machine-probing-summary">
@@ -190,6 +196,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     chatterIndex: 0,
     peakChatterHz: 0,
     chatterActive: false,
+    micClipping: false,
+    acousticOverload: false,
     nudgeCount: 0,
     lastNudgeAt: '',
     lastError: '',
@@ -254,11 +262,17 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       return;
     }
     const isChatter = state.chatterActive || state.chatterIndex >= state.chatterThreshold;
-    if (isChatter) {
+    if (state.acousticOverload) {
+      badgeEl.className = 'badge bad chatter-summary-badge';
+      badgeEl.textContent = 'Acoustic overload';
+    } else if (isChatter) {
       badgeEl.className = 'badge bad chatter-summary-badge';
       badgeEl.textContent = state.peakChatterHz > 0
         ? `Chatter ${Math.round(state.chatterIndex)} (${Math.round(state.peakChatterHz)} Hz)`
         : `Chatter ${Math.round(state.chatterIndex)}`;
+    } else if (state.micClipping) {
+      badgeEl.className = 'badge warn chatter-summary-badge';
+      badgeEl.textContent = `Mic clipping · ${Math.round(state.chatterIndex)}`;
     } else if (state.chatterIndex >= 35) {
       badgeEl.className = 'badge warn chatter-summary-badge';
       badgeEl.textContent = `Elevated ${Math.round(state.chatterIndex)}`;
@@ -518,6 +532,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     if (Number.isFinite(s.chatter_index)) state.chatterIndex = s.chatter_index;
     if (Number.isFinite(s.peak_chatter_hz)) state.peakChatterHz = s.peak_chatter_hz;
     if (typeof s.chatter_active === 'boolean') state.chatterActive = s.chatter_active;
+    if (typeof s.mic_clipping === 'boolean') state.micClipping = s.mic_clipping;
+    if (typeof s.acoustic_overload === 'boolean') state.acousticOverload = s.acoustic_overload;
     if (Number.isFinite(s.nudge_count)) state.nudgeCount = s.nudge_count;
     if (typeof s.last_nudge_at === 'string') state.lastNudgeAt = s.last_nudge_at;
     if (typeof s.last_error === 'string') state.lastError = s.last_error;
@@ -563,6 +579,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     if (Number.isFinite(frame.chatter_index)) state.chatterIndex = frame.chatter_index;
     if (Number.isFinite(frame.peak_chatter_hz)) state.peakChatterHz = frame.peak_chatter_hz;
     if (typeof frame.chatter_active === 'boolean') state.chatterActive = frame.chatter_active;
+    if (typeof frame.mic_clipping === 'boolean') state.micClipping = frame.mic_clipping;
+    if (typeof frame.acoustic_overload === 'boolean') state.acousticOverload = frame.acoustic_overload;
     if (Number.isFinite(frame.nudge_count)) state.nudgeCount = frame.nudge_count;
     if (typeof frame.status_text === 'string' && frame.status_text) state.statusText = frame.status_text;
 

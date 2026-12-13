@@ -2,7 +2,7 @@ import {findLibraryTool,isProbeTool,toolName,toolShortLabel} from './machining.j
 import {activeJobCard,clearanceIssuesList,isActiveJobState,jobHistory,jobName,jobReviewSummary,jobStateLabel,machiningJobs,resolveWaitingTool,restartPlanSummary,untrackedSDJobCard,updateJobProgress} from './jobs.js';
 import {agenticView,approvalDrawerBody,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
-import {blankToolDefinition,toolLibraryPanel} from './tool-library.js';
+import {blankToolDefinition,syncToolDraftFromForm,toolLibraryPanel,toolLibraryTableMarkup} from './tool-library.js';
 import {fetchCameraDataURL,fetchImageAsDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
 import {attachReplayControllers,flightReplayMarkup,telemetryPanelView,updateTelemetryCharts,vacuumPolicyView} from './telemetry.js';
 import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
@@ -57,7 +57,7 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,postRunReport:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='', replayFFTDispose=null, lastReplayMediaKey='';
@@ -88,7 +88,7 @@ let contJogBusySince = 0;
 let lastContJogErrAt = 0;
 let stepJogInFlight = false;
 
-function trackManualCompletion(rec) {
+function trackManualCompletion(rec, command = '') {
   if (!rec?.id) return;
   const check = async () => {
     if (!state.authenticated || state.manual?.id !== rec.id) return;
@@ -98,7 +98,15 @@ function trackManualCompletion(rec) {
         if (state.manual?.id === rec.id) state.manual = null;
         if (latest.state !== 'completed') showError(new Error(latest.error || latest.state));
         state.status = await api('/status');
-        updateLive();
+        if (command === 'clear-alarm' || command === 'home') {
+          await readMachine(true).catch(() => {});
+          if (state.readiness?.homed === true) state.postAlarmNeedsHome = false;
+        }
+        if ((state.page === 'pendant' || command === 'clear-alarm' || command === 'home') && !state.busy && !editingFormInsideContent()) {
+          render();
+        } else {
+          updateLive();
+        }
         return;
       }
     } catch {
@@ -202,7 +210,7 @@ const gamepadController = createGamepadController({
     if (!state.authenticated) return;
     api('/control/halt', 'POST').then(async () => {
       state.status = await api('/status');
-      updateLive();
+      render();
     }).catch(showError);
   },
   onCycleStep() {
@@ -407,12 +415,21 @@ function showLogin() {
 function updateGlobalRunBar() {
   const bar = $('#global-run-bar');
   if (!bar) return;
-  if (!state.authenticated || state.page === 'run') { bar.hidden = true; return; }
+  if (!state.authenticated) { bar.hidden = true; bar.classList.remove('is-alarm'); return; }
+  const s = state.status;
+  const r = s?.report;
+  const connected = !!s?.connected && !s?.stale;
+  const isAlarm = connected && r?.state === 'Alarm';
+  if (state.readiness?.homed === true) state.postAlarmNeedsHome = false;
+  const showPostAlarmHome = !isAlarm && state.postAlarmNeedsHome && connected && r?.state === 'Idle' && state.readiness?.homed !== true;
+
   const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
-  const liveToolWait = state.status?.report?.state === 'Tool';
+  const untrackedSDActive = !activeJob && connected && ['Run', 'Tool', 'Pause', 'Hold'].includes(r?.state) && Number(r?.progress?.[3]) === 1;
+  const liveToolWait = r?.state === 'Tool';
   const cutterTarget = state.machining?.cutter?.result?.tool;
-  const cutterDoneOnLive = state.status?.report?.state === 'Idle' && cutterTarget != null && state.status?.report?.tool?.[0] === cutterTarget;
+  const cutterDoneOnLive = r?.state === 'Idle' && cutterTarget != null && r?.tool?.[0] === cutterTarget;
   const cutterWait = liveToolWait || (state.machining?.cutter?.state === 'tool_change_wait' && !cutterDoneOnLive);
+  const showCutterWaitBar = cutterWait && state.page !== 'pendant';
   const chatterAlert = chatterMonitor.state?.running && (chatterMonitor.state?.chatterActive || (chatterMonitor.state?.chatterIndex ?? 0) >= 35);
   const allAlerts = Array.isArray(state.telemetry?.alerts) ? state.telemetry.alerts : [];
   const safeMs = v => { const ms = Date.parse(v || ''); return Number.isFinite(ms) ? ms : 0; };
@@ -420,54 +437,110 @@ function updateGlobalRunBar() {
     ? allAlerts.reduce((best, cur) => (safeMs(cur?.at) >= safeMs(best?.at) ? cur : best), allAlerts[0])
     : null;
   const recentAlert = latestAlert && (Date.now() - safeMs(latestAlert.at)) < 120000 ? latestAlert : null;
-  if (!activeJob && !cutterWait && !chatterAlert && !recentAlert) {
-    bar.hidden = true;
-    return;
-  }
-  const waitingTool = (activeJob?.state === 'tool_change_wait' || cutterWait) ? resolveWaitingTool(activeJob, state.machining, state.status) : null;
-  const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'the requested tool';
+
   const parts = [];
-  if (activeJob) {
-    const id = esc(activeJob.id);
-    const primary = activeJob.state === 'running'
-      ? `<button type="button" class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`
-      : activeJob.state === 'paused'
-        ? `<button type="button" data-action="resume-job" data-id="${id}">Resume</button>`
-        : activeJob.state === 'tool_change_wait'
-          ? `<button type="button" data-action="finish-cutter">Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}</button>`
-          : '';
-    parts.push(`<div class="global-run-main" data-current-job="${esc(activeJob.state)}" data-job-id="${id}">
+  if (isAlarm) {
+    const rawH = String(r?.fields?.H || '').trim();
+    const alarmCode = rawH ? `H:${rawH}` : '';
+    const alarmDetail = rawH === '41'
+      ? 'Spindle hardware alarm (H:41) — clear alarm ($X / M999), or power-cycle the mill if it does not clear.'
+      : 'Machine halted in Alarm state — check E-Stop, cover, and clearance before clearing.';
+    parts.push(`<div class="global-run-main global-alarm-main">
       <div class="global-run-meta">
-        <span class="badge ${activeJob.state === 'tool_change_wait' || activeJob.state === 'paused' ? 'warn' : ''}">${esc(jobStateLabel(activeJob.state))}</span>
-        <strong>${esc(jobName(activeJob))}</strong>
-        ${activeJob.state === 'tool_change_wait' ? `<span class="fine">Install ${esc(waitingLabel)} (UI or mill button)</span>` : ''}
+        <span class="badge bad">ALARM${alarmCode ? ' · ' + esc(alarmCode) : ''}</span>
+        <strong>Machine in Alarm</strong>
+        <span class="fine">${esc(alarmDetail)}</span>
       </div>
-      <div class="job-progress global-run-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
       <div class="actions">
-        ${primary}
-        <button type="button" class="danger" data-action="halt-machining">Halt</button>
-        <a class="button secondary" href="#run">Run cockpit →</a>
+        <button type="button" class="danger" data-action="manual-clear-alarm" ${state.manual ? 'disabled' : ''}>Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}</button>
       </div>
     </div>`);
-  } else if (cutterWait) {
+  } else if (showPostAlarmHome) {
     parts.push(`<div class="global-run-main">
       <div class="global-run-meta">
-        <span class="badge warn">Tool change</span>
-        <strong>Install ${esc(waitingLabel)}</strong>
-        <span class="fine">Confirm below or press the button on the mill</span>
+        <span class="badge warn">Homing required</span>
+        <strong>Alarm cleared — home XYZ before cutting or probing</strong>
       </div>
       <div class="actions">
-        <button type="button" data-action="finish-cutter">Confirm installed</button>
-        <button type="button" class="danger" data-action="halt-machining">Halt</button>
+        <button type="button" data-action="manual-home" ${state.manual ? 'disabled' : ''}>Home XYZ</button>
       </div>
     </div>`);
   }
-  if (chatterAlert) {
-    parts.push(`<a class="badge bad global-alert-pill" href="#run">Chatter detected · open Run &amp; monitor</a>`);
+
+  if (state.page !== 'run') {
+    const waitingTool = (activeJob?.state === 'tool_change_wait' || cutterWait || untrackedSDActive) ? resolveWaitingTool(activeJob, state.machining, s) : null;
+    const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'the requested tool';
+    if (activeJob) {
+      const id = esc(activeJob.id);
+      const primary = activeJob.state === 'running'
+        ? `<button type="button" class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`
+        : activeJob.state === 'paused'
+          ? `<button type="button" data-action="resume-job" data-id="${id}">Resume</button>`
+          : activeJob.state === 'tool_change_wait'
+            ? `<button type="button" data-action="finish-cutter">Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}</button>`
+            : '';
+      parts.push(`<div class="global-run-main" data-current-job="${esc(activeJob.state)}" data-job-id="${id}">
+        <div class="global-run-meta">
+          <span class="badge ${activeJob.state === 'tool_change_wait' || activeJob.state === 'paused' ? 'warn' : ''}">${esc(jobStateLabel(activeJob.state))}</span>
+          <strong>${esc(jobName(activeJob))}</strong>
+          ${activeJob.state === 'tool_change_wait' ? `<span class="fine">Install ${esc(waitingLabel)} (UI or mill button)</span>` : ''}
+        </div>
+        <div class="job-progress global-run-progress" hidden><progress max="100" aria-label="Program progress"></progress><span></span></div>
+        <div class="actions">
+          ${primary}
+          <button type="button" class="danger" data-action="halt-machining">Halt</button>
+          <a class="button secondary" href="#run">Run cockpit →</a>
+        </div>
+      </div>`);
+    } else if (untrackedSDActive) {
+      const isToolWait = r?.state === 'Tool';
+      const isHeld = ['Pause', 'Hold'].includes(r?.state);
+      const pct = Number.isFinite(r?.progress?.[1]) ? Math.max(0, Math.min(100, Math.round(r.progress[1]))) : 0;
+      const primary = isToolWait
+        ? `<button type="button" data-action="finish-cutter">Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}</button>`
+        : isHeld
+          ? `<button type="button" data-action="pendant-resume">Resume</button>`
+          : `<button type="button" class="secondary" data-action="pendant-hold">Feed Hold</button>`;
+      parts.push(`<div class="global-run-main" data-current-job="sd_active" data-job-id="">
+        <div class="global-run-meta">
+          <span class="badge ${isToolWait || isHeld ? 'warn' : ''}">${esc(isToolWait ? 'Waiting for tool' : r.state)}</span>
+          <strong>Controller SD program</strong>
+          ${isToolWait ? `<span class="fine">Install ${esc(waitingLabel)}</span>` : ''}
+        </div>
+        <div class="job-progress global-run-progress"><progress max="100" value="${pct}" aria-label="Controller SD program progress"></progress><span>${pct}%</span></div>
+        <div class="actions">
+          ${primary}
+          <button type="button" class="danger" data-action="halt-machining">Halt</button>
+          <a class="button secondary" href="#run">Run cockpit →</a>
+        </div>
+      </div>`);
+    } else if (showCutterWaitBar) {
+      parts.push(`<div class="global-run-main">
+        <div class="global-run-meta">
+          <span class="badge warn">Tool change</span>
+          <strong>Install ${esc(waitingLabel)}</strong>
+          <span class="fine">Confirm below or press the button on the mill</span>
+        </div>
+        <div class="actions">
+          <button type="button" data-action="finish-cutter">Confirm installed</button>
+          <button type="button" class="danger" data-action="halt-machining">Halt</button>
+        </div>
+      </div>`);
+    }
+    if (chatterAlert) {
+      parts.push(`<a class="badge bad global-alert-pill" href="#run">Chatter detected · open Run &amp; monitor</a>`);
+    }
+    if (recentAlert) {
+      parts.push(`<a class="badge warn global-alert-pill" href="#run">Watchdog: ${esc(recentAlert.message || recentAlert.code)}</a>`);
+    }
   }
-  if (recentAlert) {
-    parts.push(`<a class="badge warn global-alert-pill" href="#run">Watchdog: ${esc(recentAlert.message || recentAlert.code)}</a>`);
+
+  if (!parts.length) {
+    bar.hidden = true;
+    bar.classList.remove('is-alarm');
+    return;
   }
+  bar.classList.toggle('is-alarm', isAlarm);
   bar.innerHTML = parts.join('');
   bar.hidden = false;
   updateJobProgress(state.status, state.jobs);
@@ -499,7 +572,7 @@ function updateLive() {
     $('#access-label').textContent=rawAccess;
   }
   $('#state-badge').textContent=daemonDown ? 'Disconnected' : identityErr ? 'Identity mismatch' : machineOffline ? 'Machine offline' : s?.stale ? 'Stale observation' : r?.state || 'Waiting';
-  $('#state-badge').className=`badge ${daemonDown || identityErr ? 'bad' : machineOffline || s?.stale || r?.state!=='Idle' ? 'warn' : ''}`;
+  $('#state-badge').className=`badge ${daemonDown || identityErr || r?.state==='Alarm' ? 'bad' : machineOffline || s?.stale || r?.state!=='Idle' ? 'warn' : ''}`;
   $('#connection-dot').className=`dot ${daemonDown || identityErr ? 'offline' : machineOffline || s?.stale ? '' : 'live'}`;
   $('#connection-label').textContent=daemonDown ? 'Daemon unreachable' : identityErr ? 'Profile mismatch' : machineOffline ? 'Daemon ready · waiting for machine' : s?.stale ? 'Status is stale' : isSim ? 'Simulator connected' : 'Machine connected';
   $('#connection-target').textContent=identityErr || s?.target || 'Waiting for the daemon';
@@ -546,7 +619,7 @@ function runView() {
     ${vacuumPolicyView(state, {time})}
   </div>`;
   const historyJobs=(state.jobs||[]).toReversed().filter(j=>!isActiveJobState(j.state)&&j.state!=='ready'&&!['created','uploading','verifying','deleting'].includes(j.state));
-  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary});
+  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary, appliedCalibrations: state.appliedCalibrations, savedCalCount: state.savedCalibrationsCount});
   const mergedHistory=jobHistory(historyJobs, date, state.recordings, replay);
   if (activeJob) {
     return `<div class="run-cockpit is-cutting">
@@ -706,6 +779,7 @@ function render() {
             onProgramChanged(name, text) {
               state.programName = name || state.programName;
               state.programText = text || '';
+              state.program = null;
             },
             consumePendingTransform() {
               const p = state.pendingTransform || null;
@@ -813,6 +887,10 @@ function render() {
         render();
       },
     });
+    if (state.scrollToReplay) {
+      state.scrollToReplay = false;
+      requestAnimationFrame(() => $('#tele-replay-panel')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+    }
   }
   if(state.page==='inspect' && state.subtabs.inspect==='metrology'){ attachHeatmapInteractions($('#content')); }
 }
@@ -859,7 +937,12 @@ async function loadPage() {
     if(page==='tools') {
       state.profile=await optionalProfile();
       try { await readToolLibrary(); } catch(e) { if(e.status!==404) throw e; }
-      try { state.probeCalibration=await api('/metrology/probe-calibration'); } catch(e) { if(e.status===404) state.probeCalibration=null; }
+      try {
+        const cal = await api('/metrology/probe-calibration');
+        state.probeCalibration = (cal && cal.calibrated !== false && Number.isFinite(cal.calibrated_ball_diameter_mm)) ? cal : null;
+      } catch(e) {
+        if(e.status===404) state.probeCalibration=null;
+      }
       if(state.status?.connected && state.status?.report?.state === 'Idle') {
         try { state.tools=await api('/tools'); } catch { state.tools=null; }
       } else {
@@ -923,7 +1006,10 @@ function confirmAction(title,detail) {
 const jobReviewDialog = $('#job-review-dialog');
 const jobReviewStart = $('#job-review-start');
 const jobReviewFix = $('#job-review-fix');
+const jobReviewOverride = $('#job-review-override');
+const jobReviewRecheck = $('#job-review-recheck');
 let jobReview = null;
+let jobReviewJobId = '';
 let jobReviewRequest = 0;
 function formatBlockerLine(msg) {
   const text = String(msg || '').trim();
@@ -933,8 +1019,10 @@ function formatBlockerLine(msg) {
   }
   return text[0].toUpperCase() + text.slice(1);
 }
-function configureJobReviewFixAction(text) {
+function configureJobReviewFixAction(text, job = null) {
   if (!jobReviewFix) return;
+  delete jobReviewFix.dataset.openToolDialog;
+  delete jobReviewFix.dataset.toolNumber;
   if (/g54|origin|probe|locate/i.test(text)) {
     jobReviewFix.href = '#setup?tab=probe';
     jobReviewFix.textContent = 'Probe G54 in Setup →';
@@ -944,9 +1032,21 @@ function configureJobReviewFixAction(text) {
     jobReviewFix.textContent = 'Open Setup & stock →';
     jobReviewFix.hidden = false;
   } else if (/tool|cutter|tlo/i.test(text)) {
-    jobReviewFix.href = '#pendant';
-    jobReviewFix.textContent = 'Open Control & pendant →';
-    jobReviewFix.hidden = false;
+    if (state.page === 'run') {
+      jobReviewFix.href = '#run';
+      jobReviewFix.textContent = 'Change tool';
+      jobReviewFix.dataset.openToolDialog = '1';
+      const schedFirst = Array.isArray(job?.tool_schedule) && job.tool_schedule.length ? Number(job.tool_schedule[0]?.tool) : NaN;
+      const firstTool = Number.isInteger(schedFirst) && schedFirst > 0
+        ? schedFirst
+        : (Array.isArray(job?.required_tools) && Number.isInteger(Number(job.required_tools[0])) ? Number(job.required_tools[0]) : null);
+      if (firstTool != null) jobReviewFix.dataset.toolNumber = String(firstTool);
+      jobReviewFix.hidden = false;
+    } else {
+      jobReviewFix.href = '#pendant';
+      jobReviewFix.textContent = 'Open Control & pendant →';
+      jobReviewFix.hidden = false;
+    }
   } else {
     jobReviewFix.hidden = true;
   }
@@ -956,27 +1056,36 @@ function jobReviewError(message) {
   alert.hidden=false;
   alert.textContent=sentenceCaseError(message);
 }
-async function openJobReview(id) {
+async function openJobReview(id, opts = null) {
   const request=++jobReviewRequest;
   jobReview=null;
+  jobReviewJobId=id;
   jobReviewStart.hidden=true;
   jobReviewStart.disabled=true;
   if (jobReviewFix) jobReviewFix.hidden=true;
+  if (jobReviewOverride) { jobReviewOverride.hidden=true; jobReviewOverride.disabled=true; }
+  if (jobReviewRecheck) jobReviewRecheck.hidden=true;
   $('#job-review-close').textContent='Close';
   $('#job-review-error').hidden=true;
-  $('#job-review-title').textContent='Start '+jobName(state.jobs.find(job=>job.id===id))+'?';
+  const targetJob = state.jobs.find(job=>job.id===id) || null;
+  $('#job-review-title').textContent='Start '+jobName(targetJob)+'?';
   const body=$('#job-review-body');
   body.textContent='Checking the program and setup…';
-  jobReviewDialog.showModal();
+  if (!jobReviewDialog.open) jobReviewDialog.showModal();
   $('#job-review-title').focus();
   try {
-    const result=await api('/machining/jobs/'+encodeURIComponent(id)+'/review','POST');
+    const reqBody = opts?.allow_stock_rapid_override ? { allow_stock_rapid_override: true } : undefined;
+    const result=await api('/machining/jobs/'+encodeURIComponent(id)+'/review','POST',reqBody);
     if(request!==jobReviewRequest)return;
     if(result.problems.length){
       body.innerHTML=clearanceIssuesList(result.clearance_issues);
       const formatted = result.problems.map(formatBlockerLine).join('\n');
       jobReviewError(formatted);
-      configureJobReviewFixAction(formatted);
+      configureJobReviewFixAction(formatted, targetJob);
+      if (result.stock_rapid_override_allowed && jobReviewOverride) {
+        jobReviewOverride.hidden = false;
+        jobReviewOverride.disabled = false;
+      }
       return;
     }
     body.innerHTML=jobReviewSummary(result,fmt,state.toolLibrary);
@@ -989,15 +1098,34 @@ async function openJobReview(id) {
       body.textContent='';
       const formatted = formatBlockerLine(e.message);
       jobReviewError(formatted);
-      configureJobReviewFixAction(formatted);
+      configureJobReviewFixAction(formatted, targetJob);
     }
   }
 }
 $('#job-review-close').addEventListener('click',()=>jobReviewDialog.close());
-jobReviewFix?.addEventListener('click',()=>jobReviewDialog.close());
+jobReviewFix?.addEventListener('click',event=>{
+  const openTool = jobReviewFix.dataset.openToolDialog === '1';
+  const suggested = jobReviewFix.dataset.toolNumber ? Number(jobReviewFix.dataset.toolNumber) : NaN;
+  jobReviewDialog.close();
+  if (openTool) {
+    event.preventDefault();
+    populateMachineToolSelect(Number.isInteger(suggested) ? suggested : null);
+    refreshMachineToolDialog();
+    toolDialog.showModal();
+  }
+});
+jobReviewOverride?.addEventListener('click',()=>{
+  if (!jobReviewJobId) return;
+  openJobReview(jobReviewJobId, { allow_stock_rapid_override: true });
+});
+jobReviewRecheck?.addEventListener('click',()=>{
+  if (!jobReviewJobId) return;
+  openJobReview(jobReviewJobId);
+});
 jobReviewDialog.addEventListener('close',()=>{
   jobReviewRequest++;
   jobReview=null;
+  jobReviewJobId='';
 });
 async function watchJobStartOperation(opId) {
   const deadline = Date.now() + 120000;
@@ -1036,14 +1164,22 @@ jobReviewStart.addEventListener('click',()=>runAction(async()=>{
   if(!jobReview)return;
   const review=jobReview;
   jobReviewStart.disabled=true;
+  let op=null;
   try{
-    const op = await api('/machining/jobs/'+encodeURIComponent(review.job_id)+'/start','POST',{review_id:review.id,confirmed:true});
-    jobReviewDialog.close();
-    await readJobs();
-    if (op?.id) watchJobStartOperation(op.id);
+    op = await api('/machining/jobs/'+encodeURIComponent(review.job_id)+'/start','POST',{review_id:review.id,confirmed:true});
   }catch(e){
     jobReviewError(e.message);
+    jobReviewStart.disabled=false;
+    if (jobReviewRecheck) jobReviewRecheck.hidden=false;
+    return;
   }
+  jobReviewDialog.close();
+  try {
+    await readJobs();
+  } catch(e) {
+    showError(e);
+  }
+  if (op?.id) watchJobStartOperation(op.id);
 }));
 function selectJobFile(file) {
   if(!file || state.busy)return;
@@ -1162,6 +1298,8 @@ let restartPlan = null;
 function openRestartModal(jobId = '', opts = null) {
   restartJobId = jobId;
   restartPlan = null;
+  restartPlanKey = '';
+  restartPlanSeq++;
   const job = jobId ? state.jobs.find(j => j.id === jobId) : null;
   $('#job-restart-title').textContent = job ? `Restart ${jobName(job)} from line` : 'Restart G-code from line';
   $('#job-restart-subtitle').textContent = job
@@ -1189,19 +1327,48 @@ function openRestartWithProgram(program, targetLine) {
   openRestartModal('', { program, targetLine, autoPreview: true });
 }
 $('#job-restart-close').addEventListener('click', () => restartDialog.close());
-restartDialog.addEventListener('close', () => { restartPlan = null; restartJobId = ''; });
+restartDialog.addEventListener('close', () => { restartPlan = null; restartPlanKey = ''; restartPlanSeq++; restartJobId = ''; });
 restartDownloadBtn.addEventListener('click', () => {
   if (!restartPlan?.program) return;
   const name = ($('#restart-job-name').value.trim() || `restart-line-${restartPlan.target_line}.nc`).replace(/[^a-zA-Z0-9_.-]/g, '_');
   saveFile(name, restartPlan.program, 'text/plain');
 });
+let restartPlanKey = '';
+let restartPlanSeq = 0;
+function currentRestartInputKey() {
+  return JSON.stringify([
+    restartJobId,
+    $('#restart-target-line')?.value ?? '',
+    $('#restart-clearance-z')?.value ?? '',
+    $('#restart-plunge-feed')?.value ?? '',
+    restartJobId ? '' : ($('#restart-program-text')?.value ?? ''),
+  ]);
+}
+function invalidateRestartPlan() {
+  const prevEl = $('#job-restart-preview');
+  const hadPendingOrPlan = !!restartPlan || !restartPrepareBtn.hidden || (prevEl && prevEl.textContent.includes('Reconstructing modal state'));
+  if (!hadPendingOrPlan) return;
+  if (restartPlan && currentRestartInputKey() === restartPlanKey) return;
+  restartPlan = null;
+  restartPlanKey = '';
+  restartPlanSeq++;
+  restartPrepareBtn.disabled = true;
+  restartPrepareBtn.hidden = true;
+  restartDownloadBtn.hidden = true;
+  if (prevEl) prevEl.innerHTML = '<p class="fine">Inputs changed — click Preview restart plan to update.</p>';
+}
+restartForm.addEventListener('input', invalidateRestartPlan);
+restartForm.addEventListener('change', invalidateRestartPlan);
 restartForm.addEventListener('submit', async event => {
   event.preventDefault();
+  const seq = ++restartPlanSeq;
+  const inputKey = currentRestartInputKey();
   const errEl = $('#job-restart-error');
   const prevEl = $('#job-restart-preview');
   errEl.hidden = true;
   prevEl.textContent = 'Reconstructing modal state…';
   restartPlan = null;
+  restartPlanKey = '';
   restartPrepareBtn.hidden = true;
   restartPrepareBtn.disabled = true;
   restartDownloadBtn.hidden = true;
@@ -1209,18 +1376,23 @@ restartForm.addEventListener('submit', async event => {
   const clearance_z_mm = Number($('#restart-clearance-z').value);
   const plunge_feed_mm_min = Number($('#restart-plunge-feed').value);
   try {
+    let plan;
     if (restartJobId) {
-      restartPlan = await api(`/machining/jobs/${encodeURIComponent(restartJobId)}/restart-plan`, 'POST', { target_line, clearance_z_mm, plunge_feed_mm_min });
+      plan = await api(`/machining/jobs/${encodeURIComponent(restartJobId)}/restart-plan`, 'POST', { target_line, clearance_z_mm, plunge_feed_mm_min });
     } else {
       const program = $('#restart-program-text').value;
       if (!program.trim()) throw new Error('Paste a G-code program first.');
-      restartPlan = await api('/machining/restart/plan', 'POST', { program, target_line, clearance_z_mm, plunge_feed_mm_min });
+      plan = await api('/machining/restart/plan', 'POST', { program, target_line, clearance_z_mm, plunge_feed_mm_min });
     }
+    if (seq !== restartPlanSeq || currentRestartInputKey() !== inputKey) return;
+    restartPlan = plan;
+    restartPlanKey = inputKey;
     prevEl.innerHTML = restartPlanSummary(restartPlan, fmt);
     restartDownloadBtn.hidden = false;
     restartPrepareBtn.hidden = false;
     restartPrepareBtn.disabled = false;
   } catch (e) {
+    if (seq !== restartPlanSeq) return;
     prevEl.textContent = '';
     errEl.textContent = e.message || String(e);
     errEl.hidden = false;
@@ -1235,7 +1407,13 @@ restartPrepareBtn.addEventListener('click', () => runAction(async () => {
   const cleanName = rawName.replace(/[^a-zA-Z0-9_.-]/g, '_').slice(-62).replace(/^[^a-zA-Z0-9]/, 'r');
   try {
     if (restartJobId) {
-      await api('/jobs?name=' + encodeURIComponent(cleanName), 'POST', new TextEncoder().encode(restartPlan.program), true);
+      const targetLine = Number(restartPlan.target_line || $('#restart-target-line').value);
+      const params = new URLSearchParams({
+        name: cleanName,
+        restart_source_job_id: restartJobId,
+        restart_target_line: String(targetLine),
+      });
+      await api('/jobs?' + params.toString(), 'POST', new TextEncoder().encode(restartPlan.program), true);
     } else {
       await api('/machining/restart/prepare', 'POST', {
         name: cleanName,
@@ -1462,11 +1640,14 @@ document.addEventListener('click',event=>{
   if(action==='halt-machining'){
     api('/control/halt','POST').then(async()=>{
       state.status=await api('/status');
-      updateLive();
+      if(state.page==='pendant'||state.page==='run'){
+        await readMachine(true).catch(()=>{});
+      }
+      render();
     }).catch(showError);
     return;
   }
-  if(action==='select-machine-tool'){
+  if(action==='select-machine-tool'||action==='load-tool-direct'){
     const suggested=b.dataset.toolNumber != null ? Number(b.dataset.toolNumber) : NaN;
     populateMachineToolSelect(Number.isInteger(suggested) ? suggested : null);
     refreshMachineToolDialog();
@@ -1486,12 +1667,73 @@ document.addEventListener('click',event=>{
         history.replaceState(null, '', nextHash);
       }
       render();
+      window.scrollTo(0, 0);
     }
     return;
   }
   if(action==='set-tool-filter'){
     state.toolFilter=b.dataset.filter||'all';
-    render();
+    const tlForm=$('#tool-library-form');
+    if(tlForm && state.toolDraft) state.toolDraft=syncToolDraftFromForm(tlForm,state.toolDraft);
+    const tableBox=$('#tl-table-container');
+    if(tableBox){
+      tableBox.innerHTML=toolLibraryTableMarkup(state,{fmt,date});
+      document.querySelectorAll('.tl-filter-pills button[data-filter]').forEach(btn=>{
+        const active=btn.dataset.filter===state.toolFilter;
+        btn.className=active?'tl-filter-active':'secondary';
+        btn.setAttribute('aria-pressed',active?'true':'false');
+      });
+    }else{
+      render();
+    }
+    return;
+  }
+  if(action==='download-debug-bundle'||action==='download-flight-mp4'||action==='download-flight-wav'){
+    const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
+    if(!jobId || b.disabled) return;
+    const origText=b.textContent;
+    b.disabled=true;
+    b.textContent='Downloading…';
+    (async()=>{
+      try{
+        if(action==='download-debug-bundle'){
+          const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/bundle.zip`,{headers:headers(),credentials:'omit',redirect:'error'});
+          if(!res.ok){
+            const text=await res.text();
+            let data=null; try{data=JSON.parse(text);}catch{}
+            throw new Error(data?.error||text.trim()||`Bundle download failed (${res.status})`);
+          }
+          const blob=await res.blob();
+          const url=URL.createObjectURL(blob), a=document.createElement('a');
+          a.href=url; a.download=`cncdeck-debug-${jobId}.zip`; a.click();
+          setTimeout(()=>URL.revokeObjectURL(url),2000);
+          notify(`Downloaded debug bundle for ${state.selectedRecording?.job_name || jobId}.`);
+        }else{
+          const isVideo=action==='download-flight-mp4';
+          const segIdx=Number(b.dataset.segIndex);
+          const query=Number.isInteger(segIdx) && segIdx>=0 ? `?seg=${encodeURIComponent(segIdx)}` : '';
+          const endpoint=isVideo?'video':'audio';
+          const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/${endpoint}${query}`,{headers:headers(),credentials:'omit',redirect:'error'});
+          if(!res.ok){
+            const text=await res.text();
+            let data=null; try{data=JSON.parse(text);}catch{}
+            throw new Error(data?.error||text.trim()||`${isVideo ? 'MP4' : 'WAV'} download failed (${res.status})`);
+          }
+          const blob=await res.blob();
+          const url=URL.createObjectURL(blob), a=document.createElement('a');
+          const seg=Number.isInteger(segIdx) && segIdx>=0 ? (state.selectedRecording?.media?.segments||[]).find(s=>s.index===segIdx) : null;
+          const segFile=isVideo?seg?.video_file:seg?.audio_file;
+          const baseName=segFile ? segFile.split('/').at(-1) : `cncdeck-${isVideo ? 'video' : 'audio'}-${jobId}.${isVideo ? 'mp4' : 'wav'}`;
+          a.href=url; a.download=baseName; a.click();
+          setTimeout(()=>URL.revokeObjectURL(url),2000);
+          notify(`Downloaded ${baseName}.`);
+        }
+      }catch(e){
+        showError(e);
+      }finally{
+        if(b.isConnected){b.disabled=false;b.textContent=origText;}
+      }
+    })();
     return;
   }
 
@@ -1619,6 +1861,7 @@ document.addEventListener('click',event=>{
       const gcode=await res.text();
       state.programText=gcode;
       state.programName=b.dataset.name||b.dataset.path?.split('/').pop()||'program.nc';
+      state.program=null;
       state.pendingSimProgram=gcode;
       state.subtabs.prepare='sim';
       location.hash='#prepare?tab=sim';
@@ -1659,14 +1902,6 @@ document.addEventListener('click',event=>{
       await api('/machining/cutter/continue','POST',{confirmed:true});
       await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
     }
-    if(action==='load-tool-direct'){
-      const tool=Number(b.dataset.toolNumber);
-      if(!Number.isInteger(tool))return;
-      await api('/machining/cutter','POST',{tool,confirmed:true});
-      state.status=await api('/status');
-      await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
-      notify(`Loading ${toolName(tool, state.toolLibrary)} — install tool and confirm installation when prompted.`);
-    }
     if(action==='calibrate-machine-tool'){
       const tool=state.status?.report?.tool?.[0];
       const title=isProbeTool(tool)?`Calibrate ${toolName(tool, state.toolLibrary)}?`:`Measure TLO for ${toolName(tool, state.toolLibrary)}?`;
@@ -1685,6 +1920,20 @@ document.addEventListener('click',event=>{
       }
       if(command==='ext')q.enabled=b.dataset.enabled==='true';
       state.manual=await api('/machining/manual/'+command,'POST',q);
+      if (command==='clear-alarm') state.postAlarmNeedsHome=true;
+      if (command==='home') state.postAlarmNeedsHome=false;
+      if (manualDone(state.manual)) {
+        const done=state.manual;
+        state.manual=null;
+        if (done.state!=='completed') showError(new Error(done.error||done.state));
+        state.status=await api('/status');
+        if (command==='clear-alarm'||command==='home') {
+          await readMachine(true).catch(()=>{});
+          if (state.readiness?.homed===true) state.postAlarmNeedsHome=false;
+        }
+      } else {
+        trackManualCompletion(state.manual, command);
+      }
     }
     if(action==='download-firmware') {state.artifact=await api('/firmware/downloads','POST',{source:state.source,version:state.firmware.latest.version});}
     if(action==='approve-proposal'||action==='reject-proposal'){
@@ -1810,9 +2059,8 @@ document.addEventListener('click',event=>{
       const sx=Number(b.dataset.stockX), sy=Number(b.dataset.stockY), sz=Number(b.dataset.stockZ);
       if(!(sx>0 && sy>0 && sz>0)) throw new Error('Operation stock dimensions must be positive.');
       const ws=await api('/workspace');
-      const yaw=Number(ws?.stock?.pose?.yaw_degrees||0);
-      const rot90=Math.abs((((yaw%180)+180)%180)-90)<45;
-      ws.stock.size=rot90?[sy,sx,sz]:[sx,sy,sz];
+      ws.stock.size=[sx,sy,sz];
+      if(ws.stock.pose) ws.stock.pose.yaw_degrees=0;
       const checked=await api('/workspace/jaws/preview','POST',{setup:ws});
       const saved=await api('/workspace','PUT',checked?.setup || ws);
       state.workspaceSetup=saved;
@@ -1828,50 +2076,37 @@ document.addEventListener('click',event=>{
       state.selectedRecording=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}`);
       state.selectedMediaSeg=state.selectedRecording?.media?.segments?.[0]?.index ?? 0;
       state.pendingMediaSeek=null;
+      state.scrollToReplay=true;
       if(state.postRunReport?.job_id!==jobId) state.postRunReport=null;
     }
     if(action==='analyze-flight-recording'){
       const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
       if(!jobId) return;
-      state.postRunReport=await api(`/telemetry/recordings/${encodeURIComponent(jobId)}/analysis`);
+      const [rep, cals]=await Promise.all([
+        api(`/telemetry/recordings/${encodeURIComponent(jobId)}/analysis`),
+        api('/calibrations').catch(()=>null),
+      ]);
+      state.postRunReport=rep;
+      if(Array.isArray(cals)) state.savedCalibrationsCount=cals.length;
       notify('Post-run physics analysis updated.');
     }
-    if(action==='download-debug-bundle'){
-      const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
-      if(!jobId) return;
-      const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/bundle.zip`,{headers:headers(),credentials:'omit',redirect:'error'});
-      if(!res.ok){
-        const text=await res.text();
-        let data=null; try{data=JSON.parse(text);}catch{}
-        throw new Error(data?.error||text.trim()||`Bundle download failed (${res.status})`);
+    if(action==='apply-calibration'||action==='apply-all-calibrations'){
+      const rep=state.postRunReport;
+      const props=Array.isArray(rep?.proposed_calibrations)?rep.proposed_calibrations:[];
+      const targets=action==='apply-all-calibrations'
+        ? props
+        : [props[Number(b.dataset.proposalIndex)]].filter(Boolean);
+      if(!targets.length) throw new Error('No calibration proposal selected.');
+      for(const prop of targets){
+        if(!prop?.proposed) continue;
+        await api('/calibrations','PUT',prop.proposed);
+        state.appliedCalibrations[`${rep.job_id}:${prop.tool_signature}`]=true;
       }
-      const blob=await res.blob();
-      const url=URL.createObjectURL(blob), a=document.createElement('a');
-      a.href=url; a.download=`cncdeck-debug-${jobId}.zip`; a.click();
-      setTimeout(()=>URL.revokeObjectURL(url),2000);
-      notify(`Downloaded debug bundle for ${state.selectedRecording?.job_name || jobId}.`);
-    }
-    if(action==='download-flight-mp4' || action==='download-flight-wav'){
-      const jobId=b.dataset.jobId || state.selectedRecording?.job_id;
-      if(!jobId) return;
-      const isVideo = action==='download-flight-mp4';
-      const segIdx=Number(b.dataset.segIndex);
-      const query=Number.isInteger(segIdx) && segIdx>=0 ? `?seg=${encodeURIComponent(segIdx)}` : '';
-      const endpoint = isVideo ? 'video' : 'audio';
-      const res=await fetch(`/telemetry/recordings/${encodeURIComponent(jobId)}/${endpoint}${query}`,{headers:headers(),credentials:'omit',redirect:'error'});
-      if(!res.ok){
-        const text=await res.text();
-        let data=null; try{data=JSON.parse(text);}catch{}
-        throw new Error(data?.error||text.trim()||`${isVideo ? 'MP4' : 'WAV'} download failed (${res.status})`);
-      }
-      const blob=await res.blob();
-      const url=URL.createObjectURL(blob), a=document.createElement('a');
-      const seg=Number.isInteger(segIdx) && segIdx>=0 ? (state.selectedRecording?.media?.segments||[]).find(s=>s.index===segIdx) : null;
-      const segFile = isVideo ? seg?.video_file : seg?.audio_file;
-      const baseName=segFile ? segFile.split('/').at(-1) : `cncdeck-${isVideo ? 'video' : 'audio'}-${jobId}.${isVideo ? 'mp4' : 'wav'}`;
-      a.href=url; a.download=baseName; a.click();
-      setTimeout(()=>URL.revokeObjectURL(url),2000);
-      notify(`Downloaded ${baseName}.`);
+      const cals=await api('/calibrations').catch(()=>null);
+      if(Array.isArray(cals)) state.savedCalibrationsCount=cals.length;
+      notify(targets.length===1
+        ? `Saved learned calibration for ${targets[0].tool_signature} (Kc11 ${Number(targets[0].proposed?.kc11_scale||1).toFixed(2)}×).`
+        : `Saved ${targets.length} learned cutting calibrations.`);
     }
     if(action==='apply-fai-wear-comp'){
       const selEl=b.dataset.toolSelect ? document.getElementById(b.dataset.toolSelect) : null;
@@ -1979,6 +2214,9 @@ document.addEventListener('change',event=>{
     const det=$('#tl-threadmill-details');
     if(det && ['threadmill','chamfer','vbit','drill'].includes(t.value)) det.open=true;
   }
+  if(t.closest?.('#tool-library-form') && state.toolDraft){
+    state.toolDraft=syncToolDraftFromForm($('#tool-library-form'),state.toolDraft);
+  }
   if(t.name==='jog-step'){
     state.jogStep=Number(t.value);
     const readout=$('#pendant-step-readout');
@@ -1997,12 +2235,20 @@ document.addEventListener('input',event=>{
   const t=event.target;
   if(t.id==='chatter-flutes') t.dataset.userEdited='1';
   if(chatterMonitor.handleInputOrChange(t,'input')) return;
+  if(t.closest?.('#tool-library-form') && state.toolDraft){
+    state.toolDraft=syncToolDraftFromForm($('#tool-library-form'),state.toolDraft);
+  }
   if(t.id==='tl-search'){
-    const pos=t.selectionStart;
     state.toolSearch=t.value;
-    render();
-    const inp=$('#tl-search');
-    if(inp){inp.focus();if(pos!=null)inp.setSelectionRange(pos,pos);}
+    const tableBox=$('#tl-table-container');
+    if(tableBox){
+      tableBox.innerHTML=toolLibraryTableMarkup(state,{fmt,date});
+    }else{
+      const pos=t.selectionStart;
+      render();
+      const inp=$('#tl-search');
+      if(inp){inp.focus();if(pos!=null)inp.setSelectionRange(pos,pos);}
+    }
     return;
   }
   if(t.id==='program-text'){state.programText=t.value;state.programName='Pasted program';state.program=null;if($('#program-result'))$('#program-result').innerHTML=programResult(null);}
@@ -2025,7 +2271,7 @@ document.querySelector('nav a[data-page="setup"]')?.addEventListener('click', ()
   }
 });
 $('#refresh').addEventListener('click',()=>runAction(async()=>{state.status=await api('/status?refresh=true');state.offline=false;state.initialLoadDone=true;await loadPage();}));
-window.addEventListener('hashchange',()=>{applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice);state.pendingNotice='';}render();if(state.authenticated)loadPage();});
+window.addEventListener('hashchange',()=>{applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice);state.pendingNotice='';}render();window.scrollTo(0,0);if(state.authenticated)loadPage();});
 $('#login-form').addEventListener('submit',async event=>{event.preventDefault();state.token=$('#token').value;$('#token').value='';clearMessages();try{await connect();}catch(e){showError(e);}});
 $('#lock').addEventListener('click',()=>{state.status=null;state.readiness=null;state.tools=null;state.profile=null;showLogin();});
 
@@ -2034,6 +2280,7 @@ async function connect() {
   await Promise.all([
     readToolLibrary().catch(()=>{}),
     api('/jobs').then(j=>{if(Array.isArray(j))state.jobs=j;}).catch(()=>{}),
+    readMachine(true).catch(()=>{}),
   ]);
   render();await loadPage();refreshAgentOverview();eventsAbort?.abort();eventsAbort=new AbortController();followEvents(eventsAbort.signal);addEvent('Connected to the CNCdeck daemon.');
 }
@@ -2126,7 +2373,7 @@ function filesDisplayState() {
   // Exclude volatile verify_progress and active-job updated_at ticks so live SD-verification bars update in place without clobbering focus or clicks.
   const stableJobs=(state.jobs||[]).map(j=>j ? {id:j.id,state:j.state,name:j.name,file:j.file,error:j.error,updated_at:isActiveJobState(j.state)?'':j.updated_at,required_tools:j.required_tools} : j);
   const recSummary=(state.recordings||[]).map(r=>`${r.job_id}:${r.sample_count||0}:${Array.isArray(r.alerts)?r.alerts.length:(r.alerts||0)}`);
-  return JSON.stringify([stableJobs,recSummary,state.machining,status?.connected,status?.stale,status?.report?.state,status?.report?.tool]);
+  return JSON.stringify([stableJobs,recSummary,state.machining,status?.connected,status?.stale,status?.report?.state,status?.report?.tool,Number(status?.report?.progress?.[3])===1]);
 }
 function editingFormInsideContent() {
   const active = document.activeElement;

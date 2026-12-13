@@ -280,17 +280,23 @@ export function untrackedSDJobCard(status, toolLibrary = null) {
   const line = Number.isFinite(r?.progress?.[0]) ? Math.round(r.progress[0]) : null;
   const elapsed = Number.isFinite(r?.progress?.[2]) ? r.progress[2] : null;
   const isToolWait = r?.state === 'Tool';
+  const isHeld = ['Pause', 'Hold'].includes(r?.state);
   const targetTool = Number.isFinite(r?.tool?.[2]) && r.tool[2] >= 0 ? Math.round(r.tool[2]) : null;
   const waitingLabel = targetTool != null ? toolName(targetTool, toolLibrary) : 'the requested tool';
   const metaParts = [];
   if (line != null) metaParts.push(`Line ${formatCount(line)}`);
   if (elapsed != null && elapsed > 0) metaParts.push(`Elapsed ${formatRuntime(elapsed)}`);
+  const flowAction = isToolWait
+    ? `<button data-action="finish-cutter">Confirm ${esc(targetTool != null ? `T${targetTool}` : 'tool')} installed</button>`
+    : isHeld
+      ? `<button data-action="pendant-resume">Resume</button>`
+      : `<button class="secondary" data-action="pendant-hold">Feed Hold</button>`;
   return `<section class="panel job-active" data-current-job="sd_active" data-job-id="">
     <header class="job-panel-heading"><div><h2>Controller SD program</h2><p>Active on machine controller</p></div><span class="job-state">${esc(isToolWait ? 'Waiting for tool change' : r.state)}</span></header>
     ${isToolWait ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then confirm below or press the button on the mill to probe TLO and continue.</p>` : ''}
     <div class="job-progress"><progress max="100" value="${Math.round(pct)}" aria-label="Controller SD program progress"></progress><span>${Math.round(pct)}%</span></div>
     <p class="job-progress-meta mono fine"${metaParts.length ? '' : ' hidden'}>${esc(metaParts.join(' · '))}</p>
-    <div class="actions">${isToolWait ? `<button data-action="finish-cutter">Confirm ${esc(targetTool != null ? `T${targetTool}` : 'tool')} installed</button>` : ''}<button class="danger" data-action="halt-machining">Halt</button></div>
+    <div class="actions">${flowAction}<button class="danger" data-action="halt-machining">Halt</button></div>
   </section>`;
 }
 
@@ -373,9 +379,9 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
   const shouldPrepare=needs>=1 && needs<=99 && needs!==tool && (reqTools.length===1 || !cutterReady || !reqTools.includes(tool));
   const toolAction=shouldPrepare?`Prepare T${needs}`:'Change tool';
   const toolAttr=shouldPrepare?`data-tool-number="${needs}"`:'';
-  const toolState=toolProgress(setup?.cutter, true, toolLibrary);
+  const toolState=toolProgress(setup?.cutter, false, toolLibrary);
   const measuring=['running','tool_change_wait'].includes(setup?.cutter?.state);
-  const cutterActions=toolState||`<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Measure TLO</button>`:''}</div>`;
+  const cutterActions=toolState ? '' : `<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Measure TLO</button>`:''}</div>`;
   const frame=origin
     ? `<strong>${esc(xyz(origin.result.g54))}</strong><span class="job-subline">Source: SMW ModVise stock probe (G54)</span>`
     : probed
@@ -397,6 +403,7 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
       ${!measuring && shouldPrepare?`<span class="job-subline">${esc(jobName(prepared))} uses ${esc(toolShortLabel(needs, toolLibrary))}</span>`:''}</div>
       ${cutterActions}
     </div>
+    ${toolState?`<div class="job-setup-tool-progress">${toolState}</div>`:''}
     ${cutterErr?`<p class="job-error" role="alert">${esc(cutterErr)}</p>`:''}
     <div class="job-setup-halt">
       <button type="button" class="danger run-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>Halt</button>
@@ -603,5 +610,8 @@ export function jobReviewSummary(review, fmt, toolLibrary = null) {
       : `<p class="fine">${review.unchecked_moves} moves had unknown start coordinates; review those paths in CAM.</p>`)
     : '';
   const issues=clearanceIssuesList(review.clearance_issues);
-  return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${issues}${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
+  const overrideNote=review.stock_rapid_overridden
+    ? '<div class="result failed"><strong>Rapid-into-stock override active</strong><p>Rapid-into-prior-stock warnings were acknowledged for this start. Confirm the cut region is physically cleared before pressing Start job.</p></div>'
+    : '';
+  return `<dl class="job-review-summary">${rows.map(([k,v])=>`<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${overrideNote}${issues}${skipped}<p>Confirm the stock is clamped, the cutter and path are clear, and the lid is closed.</p>`;
 }

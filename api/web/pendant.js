@@ -71,12 +71,16 @@ export function pendantView(state, { fmt, date }) {
   const diag = ready?.diagnostic;
   const connected = !!s?.connected && !s?.stale;
   const isIdle = connected && r?.state === 'Idle' && (r?.spindle?.[0] ?? 0) === 0 && !state.manual;
-  const isAlarm = connected && r?.state === 'Alarm' && !state.manual;
+  const isAlarm = connected && r?.state === 'Alarm';
   const isStationaryRun = connected && r?.state === 'Run' && (r?.feed?.[0] ?? 0) === 0 && !state.manual;
-  const mdiEnabled = isIdle || isAlarm || isStationaryRun;
+  const mdiEnabled = isIdle || (isAlarm && !state.manual) || isStationaryRun;
   const alarmCode = r?.fields?.H ? `H:${r.fields.H}` : '';
+  const haltField = String(r?.fields?.H || '').trim();
+  const homedLive = ready?.homed ?? r?.homed ?? null;
+  const estopLive = (haltField === '1' || haltField === '21') ? true : (diag?.emergency_stop ?? null);
+  const coverLive = (haltField === '15' || haltField === '35') ? false : (ready?.lid_closed ?? null);
   const isHeld = connected && ['Hold', 'Pause'].includes(r?.state);
-  const jogEnabled = isIdle && (s?.capability === 'simulator' || ready?.homed !== false);
+  const jogEnabled = isIdle && (s?.capability === 'simulator' || homedLive !== false);
   const extOn = state.vacuum?.ext_on ?? diag?.ext_on ?? null;
   const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
   const liveToolWait = r?.state === 'Tool';
@@ -131,7 +135,12 @@ export function pendantView(state, { fmt, date }) {
           ? `<button type="button" class="pendant-hold-btn" data-action="pendant-resume" ${connected ? '' : 'disabled'}>RESUME MOTION</button>`
           : `<button type="button" class="pendant-hold-btn is-hold" data-action="pendant-hold" ${connected ? '' : 'disabled'}>FEED HOLD</button>`;
 
-  const cutterProgress = toolProgress(state.machining?.cutter, true, state.toolLibrary);
+  const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'the requested tool';
+  const cutterProgress = !cutterDoneOnLive && !toolWaitActive
+    ? toolProgress(state.machining?.cutter, true, state.toolLibrary)
+    : (toolWaitActive && !activeJob
+      ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then tap <strong>CONFIRM ${esc(waitingShort)} INSTALLED</strong> above or press the button on the mill.</p>`
+      : '');
   const mdiResult = state.mdiResult
     ? `<div class="result ${state.mdiResult.error ? 'failed' : ''}"><strong>${esc(state.mdiResult.command || 'MDI')}</strong> · ${esc(state.mdiResult.state || 'done')}${state.mdiResult.error ? ' — ' + esc(state.mdiResult.error) : ''}</div>`
     : '';
@@ -145,7 +154,7 @@ export function pendantView(state, { fmt, date }) {
       </button>
       ${holdButton}
       <button type="button" class="secondary pendant-util-btn" data-action="manual-home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
-      ${isAlarm ? `<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm">Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}</button>` : ''}
+      ${isAlarm ? `<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm" ${state.manual ? 'disabled' : ''}>Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}</button>` : ''}
     </section>
 
     <section class="panel pendant-dro-panel" aria-label="Digital readout and machine status">
@@ -162,10 +171,10 @@ export function pendantView(state, { fmt, date }) {
       </div>
       <div class="pendant-status-bar">
         <div class="pendant-interlocks">
-          ${checkPill('XYZ', ready?.homed, 'Homed', 'Needs homing')}
-          ${checkPill('E-Stop', diag?.emergency_stop, 'Active', 'Clear', false)}
+          ${checkPill('XYZ', homedLive, 'Homed', 'Needs homing')}
+          ${checkPill('E-Stop', estopLive, 'Active', 'Clear', false)}
           ${checkPill('Probe', diag?.probe_triggered, 'Contact', 'Clear', false)}
-          ${checkPill('Cover', ready?.lid_closed, 'Closed', 'Open')}
+          ${checkPill('Cover', coverLive, 'Closed', 'Open')}
         </div>
         ${hasControls ? `<div class="actions">
           <button type="button" class="secondary" data-action="select-machine-tool" ${isIdle ? '' : 'disabled'}>Change tool</button>
@@ -313,6 +322,14 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
     if (speedEl) speedEl.textContent = `${Math.round(feedMmMin)} mm/min`;
   }
 
+  let lastActionText = '';
+
+  function setLastAction(lastEl, msg) {
+    if (!msg) return;
+    lastActionText = msg;
+    if (lastEl) lastEl.textContent = msg;
+  }
+
   function stopContinuous(reason, lastEl) {
     if (!contActive) return;
     contActive = false;
@@ -320,7 +337,7 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
     lastClamped = [];
     lastAppliedFeed = 0;
     onContinuousStop?.();
-    if (lastEl && reason) lastEl.textContent = reason;
+    setLastAction(lastEl, reason);
   }
 
   function tick() {
@@ -332,6 +349,9 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
     const lastEl = document.getElementById('pendant-gamepad-last');
     const barEl = document.getElementById('pendant-gamepad-speed-bar');
     const speedEl = document.getElementById('pendant-gamepad-speed');
+    if (lastEl && lastActionText && lastEl.textContent !== lastActionText) {
+      lastEl.textContent = lastActionText;
+    }
 
     const pads = typeof navigator.getGamepads === 'function' ? Array.from(navigator.getGamepads()).filter(Boolean) : [];
     const pad = pads[0] || null;
@@ -367,14 +387,14 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
         requireCenterForStep = true;
       }
       setModeUI(modeEl, barEl, speedEl, 'Mode: Halted', 'badge bad', 0, 0);
-      if (lastEl) lastEl.textContent = 'HALT sent';
+      setLastAction(lastEl, 'HALT sent');
       onHalt?.();
     }
     prevB = bBtn;
 
     if (r1 && !prevR1) {
       const nextStep = onCycleStep?.();
-      if (lastEl && nextStep != null) lastEl.textContent = `Step → ${nextStep} mm`;
+      if (nextStep != null) setLastAction(lastEl, `Step → ${nextStep} mm`);
     }
     prevR1 = r1;
 
@@ -401,7 +421,7 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       if (pendingStickStep && !stepFiredInHold && !requireCenterForStep) {
         const tap = pendingStickStep;
         lastStepAt = now;
-        if (lastEl) lastEl.textContent = `Jog ${tap.axis}${tap.dir > 0 ? '+' : '−'}`;
+        setLastAction(lastEl, `Jog ${tap.axis}${tap.dir > 0 ? '+' : '−'}`);
         onJog?.(tap.axis, tap.dir);
       }
       pendingStickStep = null;
@@ -430,7 +450,7 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       setModeUI(modeEl, barEl, speedEl, 'Mode: Step', 'badge warn', 0, 0);
       if (now - lastStepAt >= GAMEPAD_TUNING.stepRepeatMs) {
         lastStepAt = now;
-        if (lastEl) lastEl.textContent = `Jog ${btnAxis}${btnDir > 0 ? '+' : '−'}`;
+        setLastAction(lastEl, `Jog ${btnAxis}${btnDir > 0 ? '+' : '−'}`);
         onJog?.(btnAxis, btnDir);
       }
       rafId = requestAnimationFrame(tick);
@@ -490,7 +510,7 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
         pct,
         shownFeed,
       );
-      if (lastEl) lastEl.textContent = formatContinuousLabel(vx, vy, vz, shownFeed, lastClamped);
+      setLastAction(lastEl, formatContinuousLabel(vx, vy, vz, shownFeed, lastClamped));
       rafId = requestAnimationFrame(tick);
       return;
     }
@@ -533,7 +553,7 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       if (settled && (!stepFiredInHold || now - lastStepAt >= GAMEPAD_TUNING.stepRepeatMs)) {
         stepFiredInHold = true;
         lastStepAt = now;
-        if (lastEl) lastEl.textContent = `Jog ${axis}${dir > 0 ? '+' : '−'}`;
+        setLastAction(lastEl, `Jog ${axis}${dir > 0 ? '+' : '−'}`);
         onJog?.(axis, dir);
       }
       rafId = requestAnimationFrame(tick);
@@ -574,7 +594,7 @@ export function createGamepadController({ onJog, onContinuousJog, onContinuousSt
       lastAppliedFeed = 0;
       requireCenterForStep = true;
       const lastEl = document.getElementById('pendant-gamepad-last');
-      if (lastEl && reason) lastEl.textContent = reason;
+      setLastAction(lastEl, reason);
     },
   };
 }

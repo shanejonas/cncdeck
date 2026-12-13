@@ -10,6 +10,10 @@ function capitalizeSentence(value) {
 const ALERT_CODE_LABELS = {
   rpm_droop: 'RPM droop',
   spindle_overtemp: 'Spindle overtemp',
+  acoustic_overload: 'Acoustic overload',
+  mic_clipping: 'Mic clipping',
+  stock_origin_mismatch: 'Stock origin mismatch',
+  empty_operation: 'Empty operation',
 };
 
 const WATCHDOG_ACTION_LABELS = {
@@ -519,7 +523,7 @@ function sampleLoadPct(s) {
     return Math.max(0, Math.min(100, s.spindle_load_pct));
   }
   if (s?.delta_pwm != null && Number.isFinite(s.delta_pwm) && s?.baseline_pwm != null && Number.isFinite(s.baseline_pwm)) {
-    const headroom = Math.max(0.05, 1.0 - s.baseline_pwm);
+    const headroom = Math.max(0.05, 0.90 - s.baseline_pwm);
     return Math.max(0, Math.min(100, (s.delta_pwm / headroom) * 100));
   }
   return NaN;
@@ -804,11 +808,14 @@ function bottleneckBadge(kind) {
   return `<span class="badge ${cls} no-wrap">${esc(label)}</span>`;
 }
 
-function postRunScorecardMarkup(report) {
+function postRunScorecardMarkup(report, { appliedCalibrations = null, savedCalCount = null, acousticSamples = [] } = {}) {
   if (!report) return '';
   const sum = report.summary || {};
   const ops = Array.isArray(report.operations) ? report.operations : [];
   const props = Array.isArray(report.proposed_calibrations) ? report.proposed_calibrations : [];
+  const reportWarnings = Array.isArray(report.warnings) ? report.warnings : [];
+  const hasOverload = Array.isArray(acousticSamples) && acousticSamples.some(a => a?.acoustic_overload);
+  const hasClipping = Array.isArray(acousticSamples) && acousticSamples.some(a => a?.mic_clipping);
   const kpis = [
     ['P95 / Peak load', `${Math.round(sum.p95_load_pct || 0)}% / ${Math.round(sum.peak_load_pct || 0)}%`],
     ['Max RPM droop', `${Number(sum.max_rpm_droop_pct || 0).toFixed(1)}%`],
@@ -820,17 +827,61 @@ function postRunScorecardMarkup(report) {
   if (Number(sum.peak_chatter_index) > 0) {
     kpis.push(['Peak chatter', `${Math.round(sum.peak_chatter_index)}${sum.dominant_chatter_hz ? ` @ ${Math.round(sum.dominant_chatter_hz)} Hz` : ''}`]);
   }
-  const opRows = ops.map(op => `<tr>
-    <td class="no-wrap"><strong>${esc(op.name || 'Operation')}</strong></td>
-    <td class="mono no-wrap">${op.tool ? `T${esc(op.tool)}` : '—'}<div class="fine mono">${esc(op.tool_signature || '')}</div></td>
-    <td class="mono no-wrap">${op.predicted_peak_power_w ? `${Math.round(op.predicted_peak_power_w)} W` : '—'}</td>
-    <td class="mono no-wrap">${op.matched_samples ? `${Math.round(op.measured_p95_load_pct || 0)}%` : '—'}</td>
-    <td class="mono no-wrap">${op.measured_peak_chatter_index ? Math.round(op.measured_peak_chatter_index) : '—'}</td>
-    <td>${bottleneckBadge(op.bottleneck)}</td>
-    <td>${esc(op.recommendation || '')}</td>
-  </tr>`).join('');
+  const flagBadges = [];
+  if (report.stock_origin_mismatch) {
+    flagBadges.push('<span class="badge warn no-wrap">Stock origin mismatch</span>');
+  }
+  if (hasOverload) {
+    flagBadges.push('<span class="badge bad no-wrap">Acoustic overload</span>');
+  } else if (hasClipping) {
+    flagBadges.push('<span class="badge warn no-wrap">Mic clipping</span>');
+  }
+  if (Number.isFinite(savedCalCount)) {
+    flagBadges.push(`<span class="badge ${savedCalCount > 0 ? 'good' : 'neutral'} no-wrap">${savedCalCount} saved cal${savedCalCount === 1 ? '' : 's'}</span>`);
+  }
+  const warningsBox = reportWarnings.length
+    ? `<div class="result failed section-space"><strong>Run analysis warnings</strong><ul class="bullet-list">${reportWarnings.map(w => `<li>${esc(capitalizeSentence(w))}</li>`).join('')}</ul></div>`
+    : '';
+  const opRows = ops.map(op => {
+    const opWarns = Array.isArray(op.warnings) && op.warnings.length
+      ? `<div class="postrun-op-warns">${op.warnings.map(w => `<span class="badge warn">${esc(capitalizeSentence(w))}</span>`).join('')}</div>`
+      : '';
+    return `<tr>
+      <td class="no-wrap"><strong>${esc(op.name || 'Operation')}</strong></td>
+      <td class="mono no-wrap">${op.tool ? `T${esc(op.tool)}` : '—'}<div class="fine mono">${esc(op.tool_signature || '')}</div></td>
+      <td class="mono no-wrap">${op.predicted_peak_power_w ? `${Math.round(op.predicted_peak_power_w)} W` : '—'}</td>
+      <td class="mono no-wrap">${op.matched_samples ? `${Math.round(op.measured_p95_load_pct || 0)}%` : '—'}</td>
+      <td class="mono no-wrap">${op.measured_peak_chatter_index ? Math.round(op.measured_peak_chatter_index) : '—'}</td>
+      <td>${bottleneckBadge(op.bottleneck)}</td>
+      <td>${esc(op.recommendation || '')}${opWarns}</td>
+    </tr>`;
+  }).join('');
+  const isApplied = p => !!(appliedCalibrations && appliedCalibrations[`${report.job_id}:${p.tool_signature}`]);
+  const allApplied = props.length > 0 && props.every(isApplied);
+  const propRows = props.map((p, idx) => {
+    const applied = isApplied(p);
+    const prevKc = Number(p.previous_kc11_scale || 1).toFixed(2);
+    const nextKc = Number(p.proposed?.kc11_scale || 1).toFixed(2);
+    return `<li class="postrun-cal-item">
+      <div class="postrun-cal-meta">
+        <strong class="mono">${esc(p.tool_signature)}</strong>
+        <span class="mono">Kc11 ${prevKc}× → ${nextKc}×</span>
+        ${bottleneckBadge(p.bottleneck)}
+        ${p.rationale ? `<span class="fine">${esc(p.rationale)}</span>` : ''}
+      </div>
+      <div class="actions">
+        <button type="button" class="${applied ? 'quiet' : 'secondary'}" data-action="apply-calibration" data-proposal-index="${idx}" ${applied ? 'disabled' : ''}>${applied ? 'Applied ✓' : 'Apply calibration'}</button>
+      </div>
+    </li>`;
+  }).join('');
   const propSummary = props.length
-    ? `<p class="fine section-space"><strong>Calibration proposals (${props.length}):</strong> ${props.map(p => `${esc(p.tool_signature)} → Kc11 ${Number(p.proposed?.kc11_scale || 1).toFixed(2)}× (${esc(p.bottleneck.replaceAll('_', ' '))})`).join(' · ')}</p>`
+    ? `<div class="postrun-cal-section section-space">
+        <div class="postrun-cal-head">
+          <strong>Calibration proposals (${props.length})</strong>
+          ${props.length > 1 ? `<button type="button" class="${allApplied ? 'quiet' : ''}" data-action="apply-all-calibrations" ${allApplied ? 'disabled' : ''}>${allApplied ? 'All applied ✓' : 'Apply all'}</button>` : ''}
+        </div>
+        <ul class="postrun-cal-list">${propRows}</ul>
+      </div>`
     : '';
   return `<div class="postrun-scorecard section-space" id="postrun-scorecard">
     <div class="postrun-head">
@@ -838,13 +889,14 @@ function postRunScorecardMarkup(report) {
         <h4>Post-Run Physics Scorecard</h4>
         <span class="fine">Material: <strong class="mono">${esc(report.material || 'aluminum_6061')}</strong>${report.simulation_available ? ' · Line-aligned against CutSim' : ' · Telemetry-only (program unavailable)'}</span>
       </div>
+      ${flagBadges.length ? `<div class="actions">${flagBadges.join('')}</div>` : ''}
     </div>
     <div class="postrun-kpi-strip">
       ${kpis.map(([k, v]) => `<div class="postrun-kpi"><span class="fine">${esc(k)}</span><strong class="mono">${esc(v)}</strong></div>`).join('')}
     </div>
+    ${warningsBox}
     ${ops.length ? `<div class="table-wrap section-space"><table class="compact-table postrun-table"><thead><tr><th>Operation</th><th>Tool / Signature</th><th>Pred. Power</th><th>Meas. P95</th><th>Chatter</th><th>Bottleneck</th><th>Guidance</th></tr></thead><tbody>${opRows}</tbody></table></div>` : '<p class="fine section-space">No cut operations were matched in this flight recording.</p>'}
     ${propSummary}
-    <p class="fine">Ask your agent to review this run and update learned cutting calibrations or re-optimize feeds.</p>
   </div>`;
 }
 
@@ -1627,7 +1679,7 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
   };
 }
 
-export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null, selectedMediaSeg = 0, useAuthBlob = false, toolLibrary = [] }) {
+export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null, selectedMediaSeg = 0, useAuthBlob = false, toolLibrary = [], appliedCalibrations = null, savedCalCount = null }) {
   if (!selectedRec) return '';
   const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
   const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
@@ -1656,7 +1708,7 @@ export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport 
     </div>
     ${recSamples.length ? `<div class="tele-replay-scrubbar"><span class="fine">${esc(scrubHint)}</span><span class="badge neutral mono no-wrap" id="replay-scrub-readout">—</span></div>${telemetryChartsMarkup(replayState, 'replay', replayTimeline)}` : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
     ${recordedMediaMarkup(selectedRec, selectedMediaSeg, useAuthBlob, toolLibrary)}
-    ${activeReport ? postRunScorecardMarkup(activeReport) : ''}
+    ${activeReport ? postRunScorecardMarkup(activeReport, { appliedCalibrations, savedCalCount, acousticSamples: selectedRec.acoustic_samples || [] }) : ''}
     ${recAlerts.length ? `<div class="section-space">${telemetryAlertsMarkup(replayState, time, 'Recorded flight watchdog alerts')}</div>` : ''}
   </div>`;
 }

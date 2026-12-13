@@ -65,8 +65,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       <div class="ws-canvas" aria-label="3D cut simulation and stock view"><div class="ws-view-label">PLATE COORDINATES</div><div class="ws-legend"><span id="ws-fixture-legend"><i class="ws-key ws-fixture-key"></i>SMW fixtures</span><span id="ws-stock-legend"><i class="ws-key ws-stock-key"></i>Stock</span></div><div class="ws-scale">Drag to orbit · Scroll to zoom</div></div></section></div>
       <aside class="ws-inspector ws-sim-inspector" id="ws-cutsim-mount" aria-label="Cut simulation and optimization controls"></aside></div>`;
   } else {
-    host.innerHTML=`<div class="ws-summary"><span class="ws-name"></span>${simulator?'<small>Simulator</small>':''}<small id="ws-revision"></small><span id="ws-unsaved-probe-note" class="ws-dirty-pill" hidden>Unsaved setup edits</span><button type="button" class="secondary" id="ws-camcraft-btn">Export to CamCraft</button><button id="ws-save" disabled>Save setup</button></div>
-      <div id="ws-camcraft-popover" class="ws-camcraft-popover" hidden></div>
+    host.innerHTML=`<div class="ws-summary"><span class="ws-name"></span>${simulator?'<small>Simulator</small>':''}<small id="ws-revision"></small><span id="ws-unsaved-probe-note" class="ws-dirty-pill" hidden>Unsaved setup edits</span><div class="ws-camcraft-wrap"><button type="button" class="secondary" id="ws-camcraft-btn">Export to CamCraft</button><div id="ws-camcraft-popover" class="ws-camcraft-popover" hidden></div></div><button id="ws-save" disabled>Save setup</button></div>
       <div class="ws-mode-bar"><div class="ws-mode-tabs" role="tablist" aria-label="Setup mode"><button type="button" class="secondary" role="tab" data-ws-panel="vise" aria-selected="true">Vise &amp; Stock</button><button type="button" class="secondary" role="tab" data-ws-panel="workholding" aria-selected="false">Clamps &amp; Fixtures</button><button type="button" class="secondary" role="tab" data-ws-panel="probe" aria-selected="false">Locate &amp; 3D Probe</button></div><a class="button quiet ws-sim-jump-link" href="#prepare">Prepare &amp; simulate →</a></div>
       <div class="ws-journeys" id="ws-vise-journeys"><button class="secondary" data-journey="fixture">Set up fixed jaw</button><button class="secondary" data-journey="stock">Replace stock</button><button class="quiet" data-planning>Plan both jaws</button><button class="quiet" data-settings>Settings</button></div>
       <div class="ws-layout"><div><section class="ws-stage" aria-label="Workspace views"><div class="ws-toolbar"><div class="ws-views" role="group" aria-label="View orientation">${['perspective','top','front','side'].map(v=>`<button class="secondary" data-view="${v}" aria-pressed="${v==='perspective'}">${v==='perspective'?'3D Perspective':v[0].toUpperCase()+v.slice(1)}</button>`).join('')}</div><div class="ws-toolbar-right"><button class="quiet" id="ws-fit">Reset view</button></div></div>
@@ -262,17 +261,18 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   function put(path,value,draft=setup){const a=path.split('.'),k=a.pop();a.reduce((o,k)=>o[k],draft)[k]=value}
   const field=(label,path,step='any',min='-1000',max='1000')=>`<div><label for="ws-${path}">${label}</label><input id="ws-${path}" data-path="${path}" type="number" required step="${step}" min="${min}" max="${max}" value="${esc(get(path))}"></div>`;
   const triple=(path,labels=['X','Y','Z'],positive=false)=>`<div class="ws-fields">${labels.map((l,i)=>field(l,`${path}.${i}`,'any',positive?'0.1':'-1000')).join('')}</div>`;
-  function stockRotated90(s=setup){
+  function viseClampsAlongX(s=setup){
     const v=s.vises?.find(x=>x.id===(s.stock?.holding?.vise_id||activeVise))||s.vises?.[0];
-    const yaw=Number(s.stock?.pose?.yaw_degrees??v?.jaws?.fixed?.pose?.yaw_degrees??0);
+    const yaw=Number(v?.jaws?.fixed?.pose?.yaw_degrees??0);
     const norm=((yaw%180)+180)%180;
     return Math.abs(norm-90)<45;
   }
   function stockDimsFields(){
-    const rot=stockRotated90(setup);
-    const [ix,iy]=rot?[1,0]:[0,1];
-    const clampAxis=rot?'X':'Y', jawAxis=rot?'Y':'X';
-    return `<div class="ws-fields">${field('Width X',`stock.size.${ix}`,'any','0.1')}${field('Length Y',`stock.size.${iy}`,'any','0.1')}${field('Height Z','stock.size.2','any','0.1')}</div><p class="fine">Clamped along ${clampAxis} (${esc(number(setup.stock.size[1]))} mm between jaws) · ${esc(number(setup.stock.size[0]))} mm along ${jawAxis} jaw face.</p>`;
+    const clampsX=viseClampsAlongX(setup);
+    const clampAxis=clampsX?'X':'Y', jawAxis=clampsX?'Y':'X';
+    const clampSpan=clampsX?setup.stock.size[0]:setup.stock.size[1];
+    const jawSpan=clampsX?setup.stock.size[1]:setup.stock.size[0];
+    return `<div class="ws-fields">${field('Width X','stock.size.0','any','0.1')}${field('Length Y','stock.size.1','any','0.1')}${field('Height Z','stock.size.2','any','0.1')}</div><p class="fine">Clamped along ${clampAxis} (${esc(number(clampSpan))} mm between jaws) · ${esc(number(jawSpan))} mm along ${jawAxis} jaw face.</p>`;
   }
   function currentVise(){const index=Math.max(0,setup.vises.findIndex(v=>v.id===activeVise));return [setup.vises[index],index]}
   function steps(){return journey==='stock'?['stock','adjustable','check']:['fixed','indicate','stock','adjustable','check']}
@@ -289,7 +289,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       const preparation=releasedForJog?'':indicationPreparation(locked);
       html+=liveIndication(v,reading,releasedForJog,fixtureCatalog.smooth_insert.support_height_mm,setup.machine_from_plate?.yaw_degrees||0,aboveInsert,preparation,machining);
     }
-    else if(['fixed','indicate','adjustable','planning'].includes(step))html+=v?fixtureControls(v,index,fixtureCatalog,mounts,picking,step,planningSize??setup.stock.size,stockPlaced(),locked,simulator,stockRotated90(setup)):'<p>Add a jaw pair in Settings to begin.</p>';
+    else if(['fixed','indicate','adjustable','planning'].includes(step))html+=v?fixtureControls(v,index,fixtureCatalog,mounts,picking,step,planningSize??setup.stock.size,stockPlaced(),locked,simulator):'<p>Add a jaw pair in Settings to begin.</p>';
     if(step==='stock')html+=`<div class="ws-label">Dimensions (Machine X × Y × Z) · mm</div>${stockDimsFields()}${holdingControls(setup,contact,'stock')}${machining?'':`<details><summary>Material & manual placement</summary><label for="ws-material">Material</label><input id="ws-material" value="${esc(setup.stock.material)}"><label><input type="checkbox" id="ws-example" ${setup.stock.example?'checked':''}> Example stock</label>${triple('stock.pose.position')}${field('XY angle °','stock.pose.yaw_degrees','any','-360','360')}${field('Placement ± mm','stock.placement_uncertainty_mm','any','0','50')}</details>`}`;
     if(step==='check'){
       html+=holdingControls(setup,contact,'check',simulator);
@@ -498,9 +498,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   function stockStats(s,preview=false){
     const szEl=$('#ws-stock-size');
     if(szEl){
-      const rot=stockRotated90(s);
-      const disp=rot?[s.stock.size[1],s.stock.size[0],s.stock.size[2]]:s.stock.size;
-      szEl.textContent=disp.map(number).join(' × ');
+      szEl.textContent=s.stock.size.map(number).join(' × ');
       if(!simulateMode&&szEl.previousElementSibling)szEl.previousElementSibling.textContent=preview?'PREVIEW STOCK (X × Y × Z)':'STOCK SIZE (X × Y × Z)';
     }
     const posEl=$('#ws-stock-pos');
@@ -537,8 +535,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   host.addEventListener('input',event=>{
     const input=event.target;
     if(input.id.startsWith('ws-search-stock-')){
-      const vals=[0,1,2].map(i=>$('#ws-search-stock-'+i).value);
-      planningSize=stockRotated90(setup)?[vals[1],vals[0],vals[2]]:vals;
+      planningSize=[0,1,2].map(i=>$('#ws-search-stock-'+i).value);
       alternatives=null;
       $('#ws-candidates').replaceChildren();
       update();
@@ -750,7 +747,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     if(b.id==='ws-save')action(saveSetup);
     if(b.id==='ws-revert')action(async()=>{finishPicking();setup=await api('/workspace');saved=clone(setup);activeVise=setup.vises.some(v=>v.id===activeVise)?activeVise:setup.vises[0]?.id;changed();await loadPlate();await statuses();if(liveSweep && step==='indicate' && activeVise){await readIndication();fields()}});
     if(b.id==='ws-export')saveFile('cncdeck-workspace.json',setup);
-    if(b.id==='ws-origin'){const p=setup.stock.pose,rot=stockRotated90(setup),hx=(rot?setup.stock.size[1]:setup.stock.size[0])/2,hy=(rot?setup.stock.size[0]:setup.stock.size[1])/2;setup.work_origin={position:[p.position[0]-hx,p.position[1]-hy,p.position[2]+setup.stock.size[2]],yaw_degrees:0};fields();changed()}
+    if(b.id==='ws-origin'){const p=setup.stock.pose,hx=setup.stock.size[0]/2,hy=setup.stock.size[1]/2;setup.work_origin={position:[p.position[0]-hx,p.position[1]-hy,p.position[2]+setup.stock.size[2]],yaw_degrees:0};fields();changed()}
     if(b.id==='ws-add-vise'&&setup.vises.length<8){const v=clone(setup.vises[0]||{id:'',catalog_id:'smw-hobby-gen3-m6',pose:{position:[153,111,17.8],yaw_degrees:0},opening_mm:80,width_mm:128,support_height_mm:25.4,jaw_height_mm:4.57,base_depth_mm:50,visual:{model_id:'',offset:[0,0,0],rotation_degrees:[0,0,0]},jaws:{reference:{inset_from_ledge_mm:null,contact_height_mm:28.4,sample_span_mm:60,description:'Unverified insert geometry'},adjustable_inset_mm:null}});v.id='vise-'+Date.now();v.mounting=null;v.jaws.registration=null;v.jaws.registration_history=[];for(const kind of ['fixed','adjustable'])v.jaws[kind]={pose:{position:[153,kind==='fixed'?151:71,17.8],yaw_degrees:0},mounted:false,bolt_holes:['',''],pin_holes:['',''],slot_offset_mm:0,needs_physical_reposition:false};setup.vises.push(v);activeVise=v.id;action(()=>previewJaws());}
     if(b.dataset.removeVise!==undefined){const removed=setup.vises.splice(Number(b.dataset.removeVise),1)[0];if(picking?.startsWith(removed.id+':')){picking=null;scene.pickHoles?.(null)}activeVise=setup.vises[0]?.id;action(()=>previewJaws());}
     if(b.dataset.downloadModel)action(async()=>{await api('/workspace/models/download','POST',{catalog_id:b.dataset.downloadModel});await loadModels()});
