@@ -105,6 +105,7 @@ type Report struct {
 	FeedMMMin              *Extent                      `json:"feed_mm_min"`
 	SpindleRPM             *Extent                      `json:"spindle_rpm_commands"`
 	Actions                []Action                     `json:"actions"`
+	TotalActions           int                          `json:"total_actions,omitempty"`
 	Issues                 []Issue                      `json:"issues"`
 	DetailsTruncated       bool                         `json:"details_truncated"`
 	Notes                  []string                     `json:"notes"`
@@ -229,10 +230,15 @@ func (p *inspector) issue(line int, code, message string, geometry bool) {
 	}
 }
 func (p *inspector) action(line int, code string, value *float64) {
+	p.report.TotalActions++
 	if len(p.report.Actions) < 1000 {
 		p.report.Actions = append(p.report.Actions, Action{line, code, value})
-	} else {
-		p.report.DetailsTruncated = true
+		return
+	}
+	// Once the 1,000-entry detail slice is full, keep the final spindle state
+	// transition visible at the tail without setting DetailsTruncated.
+	if code == "M3" || code == "M4" || code == "M5" {
+		p.report.Actions[len(p.report.Actions)-1] = Action{line, code, value}
 	}
 }
 func addExtent(m map[string]Extent, key string, v float64) {
@@ -732,9 +738,19 @@ func (p *inspector) block(line int, ws []word) {
 			return
 		}
 	}
+	prevWork := p.work
+	_, zCommanded := values['Z']
 	for _, q := range points {
 		if machineBlock {
-			p.record(line, p.convert(q, false), q)
+			w := p.convert(q, false)
+			// After M6 with pending TLO, work Z cannot be derived from machine Z.
+			// Preserve known pre-block work Z for the move start (before G53 moves Z)
+			// or when this G53 block does not move Z, so valid G53 parks do not
+			// clear GeometryComplete.
+			if w[2] == nil && p.pendingToolChangeTLO && prevWork[2] != nil && (!zCommanded || q[2] == nil) {
+				w[2] = prevWork[2]
+			}
+			p.record(line, w, q)
 		} else {
 			p.record(line, q, p.convert(q, true))
 		}
@@ -780,6 +796,15 @@ func (p *inspector) block(line int, ws []word) {
 	if machineBlock {
 		p.machine = end
 		p.work = p.convert(end, false)
+		if p.work[2] == nil && p.pendingToolChangeTLO {
+			if !zCommanded && prevWork[2] != nil {
+				p.work[2] = prevWork[2]
+			} else if zCommanded && p.machine[2] != nil {
+				// Machine Z changed while TLO is pending; work Z is unknown until
+				// re-established by a subsequent absolute work-frame Z move.
+				p.postM6UnknownAxis[2] = true
+			}
+		}
 	} else {
 		p.work = end
 		p.machine = p.convert(end, true)

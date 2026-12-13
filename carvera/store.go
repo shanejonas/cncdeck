@@ -47,8 +47,10 @@ type Record struct {
 	TotalLines       int                  `json:"total_lines,omitempty"`
 	EstimatedSeconds float64              `json:"estimated_seconds,omitempty"`
 	ToolSchedule     []ToolSegmentSummary `json:"tool_schedule,omitempty"`
-	VerifyProgress   *JobVerifyProgress   `json:"verify_progress,omitempty"`
-	SHA256           string               `json:"sha256,omitempty"`
+	VerifyProgress     *JobVerifyProgress   `json:"verify_progress,omitempty"`
+	RestartSourceJobID string               `json:"restart_source_job_id,omitempty"`
+	RestartTargetLine  int                  `json:"restart_target_line,omitempty"`
+	SHA256             string               `json:"sha256,omitempty"`
 	Error            string               `json:"error,omitempty"`
 	Result           json.RawMessage      `json:"result,omitempty"`
 	Observations     []Observation        `json:"observations"`
@@ -285,6 +287,29 @@ func (s *store) programBlob(sum string) ([]byte, error) {
 		return nil, err
 	}
 	return data, nil
+}
+
+func (s *store) deleteProgramBlobIfUnreferenced(sum string) error {
+	if sum == "" {
+		return nil
+	}
+	pattern := "%" + sum + "%"
+	var recRefs int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM records WHERE kind != 'operation' AND data LIKE ?`, pattern).Scan(&recRefs); err != nil {
+		return err
+	}
+	if recRefs > 0 {
+		return nil
+	}
+	var settingRefs int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM settings WHERE data LIKE ?`, pattern).Scan(&settingRefs); err != nil {
+		return err
+	}
+	if settingRefs > 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM program_blobs WHERE sha256=?`, sum)
+	return err
 }
 
 func (s *store) setting(key string, value any) error {

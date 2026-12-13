@@ -270,8 +270,16 @@ func (c *Controller) inspectSurfaceMap(ctx context.Context, spec SurfaceMapSpec)
 				if lim.Minimum != nil && pt.pos[axis] < *lim.Minimum {
 					return review, fmt.Errorf("%s exceeds %s minimum travel limit (%.3f < %.3f mm)", pt.label, name, pt.pos[axis], *lim.Minimum)
 				}
-				if lim.Maximum != nil && pt.pos[axis] > *lim.Maximum {
-					return review, fmt.Errorf("%s exceeds %s maximum travel limit (%.3f > %.3f mm)", pt.label, name, pt.pos[axis], *lim.Maximum)
+				if lim.Maximum != nil {
+					if pt.pos[axis] > *lim.Maximum {
+						return review, fmt.Errorf("%s exceeds %s maximum travel limit (%.3f > %.3f mm)", pt.label, name, pt.pos[axis], *lim.Maximum)
+					}
+				} else if lim.Minimum != nil && *lim.Minimum < 0 {
+					// The homed Air's positive travel ends at machine zero.
+					upper := 0.0
+					if pt.pos[axis] > upper {
+						return review, fmt.Errorf("%s exceeds %s maximum travel limit (%.3f > %.3f mm)", pt.label, name, pt.pos[axis], upper)
+					}
 				}
 			}
 		}

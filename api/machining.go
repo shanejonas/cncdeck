@@ -1,8 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"cncdeck/carvera"
@@ -196,7 +199,28 @@ func (s Server) machiningRoutes(mux *http.ServeMux) {
 		respond(w, v, e)
 	})
 	mux.HandleFunc("POST /machining/jobs/{id}/review", func(w http.ResponseWriter, r *http.Request) {
-		v, e := s.Machine.ReviewJob(r.Context(), r.PathValue("id"))
+		var opts carvera.JobReviewOptions
+		if r.Body != nil {
+			bodyBytes, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+			if readErr != nil {
+				respond(w, nil, readErr)
+				return
+			}
+			if len(bytes.TrimSpace(bodyBytes)) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&opts); err != nil {
+					respond(w, nil, err)
+					return
+				}
+				var trailing any
+				if err := dec.Decode(&trailing); err != io.EOF {
+					respond(w, nil, errors.New("expected exactly one JSON object"))
+					return
+				}
+			}
+		}
+		v, e := s.Machine.ReviewJob(r.Context(), r.PathValue("id"), opts)
 		respond(w, v, e)
 	})
 	mux.HandleFunc("POST /machining/jobs/{id}/start", func(w http.ResponseWriter, r *http.Request) {

@@ -179,88 +179,113 @@ func (c *Controller) stageProgramToSD(ctx context.Context, remote string, data [
 	sumHex := fmt.Sprintf("%x", sum)
 	file := File{Path: remote, SHA256: sumHex, Bytes: len(data)}
 
-	alreadyOnSD := false
-	uploadCtx, cancelUpload := context.WithTimeout(ctx, transferTimeout(len(data)))
-	err := c.session.transaction(uploadCtx, func(t *transaction) error {
-		if err := c.fresh(t); err != nil {
-			return err
-		}
-		entries, err := c.listing(t)
-		if errors.Is(err, errDirectory) {
-			if err = c.simpleFile(t, makeDirectory, c.cfg.Directory); err != nil {
-				return err
-			}
-			entries, err = c.listing(t)
-		}
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if strings.EqualFold(entry.Name, path.Base(remote)) {
-				alreadyOnSD = true
-				break
-			}
-		}
-		if alreadyOnSD {
-			return nil
-		}
-		if onStage != nil {
-			onStage("uploading_sd", 0, len(data), 10)
-		}
-		if err = c.store.saveFile(file); err != nil {
-			return err
-		}
-		if err = c.fresh(t); err != nil {
-			return err
-		}
-		return c.uploadWire(t, remote, data)
-	})
-	cancelUpload()
-	if err != nil {
-		return nil, err
+	// Always record file ownership in SQLite before any rm/download/upload so
+	// recovery deletes and readback verification are authorized even after DB resets.
+	c.mu.Lock()
+	saveErr := c.store.saveFile(file)
+	c.mu.Unlock()
+	if saveErr != nil {
+		return nil, saveErr
 	}
 
-	// Read back from SD and verify byte-for-byte against the DB system of record.
-	var lastReportedPct float64 = -10
-	var lastReportedAt time.Time
-	basePct := 0.0
-	spanPct := 90.0
-	if !alreadyOnSD {
-		basePct = 50.0
-		spanPct = 40.0
-		if onStage != nil {
-			onStage("verifying_sd", 0, len(data), basePct)
+	reuploaded := false
+	for attempt := 0; attempt < 2; attempt++ {
+		alreadyOnSD := false
+		uploadCtx, cancelUpload := context.WithTimeout(ctx, transferTimeout(len(data)))
+		err := c.session.transaction(uploadCtx, func(t *transaction) error {
+			if err := c.fresh(t); err != nil {
+				return err
+			}
+			entries, err := c.listing(t)
+			if errors.Is(err, errDirectory) {
+				if err = c.simpleFile(t, makeDirectory, c.cfg.Directory); err != nil {
+					return err
+				}
+				entries, err = c.listing(t)
+			}
+			if err != nil {
+				return err
+			}
+			foundOnSD := false
+			sizeMatches := false
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name, path.Base(remote)) {
+					foundOnSD = true
+					sizeMatches = entry.Size == int64(len(data))
+					break
+				}
+			}
+			if foundOnSD && sizeMatches && attempt == 0 {
+				alreadyOnSD = true
+				return nil
+			}
+			if foundOnSD {
+				// Delete stale, truncated, or mismatched SD cache file before re-uploading.
+				if err = c.simpleFile(t, deleteFile, remote); err != nil {
+					return err
+				}
+				reuploaded = true
+			}
+			if onStage != nil {
+				onStage("uploading_sd", 0, len(data), 10)
+			}
+			if err = c.fresh(t); err != nil {
+				return err
+			}
+			return c.uploadWire(t, remote, data)
+		})
+		cancelUpload()
+		if err != nil {
+			return nil, err
 		}
-	} else if onStage != nil {
-		onStage("verifying_sd", 0, len(data), 0)
-	}
-	readback, err := c.downloadWithProgress(ctx, remote, func(received, total int) {
-		if total <= 0 || onStage == nil {
-			return
+
+		// Read back from SD and verify byte-for-byte against the DB system of record.
+		var lastReportedPct float64 = -10
+		var lastReportedAt time.Time
+		basePct := 0.0
+		spanPct := 90.0
+		if !alreadyOnSD {
+			basePct = 50.0
+			spanPct = 40.0
+			if onStage != nil {
+				onStage("verifying_sd", 0, len(data), basePct)
+			}
+		} else if onStage != nil {
+			onStage("verifying_sd", 0, len(data), 0)
 		}
-		pct := basePct + (float64(received)/float64(total))*spanPct
-		if pct > 90 {
-			pct = 90
+		readback, err := c.downloadWithProgress(ctx, remote, func(received, total int) {
+			if total <= 0 || onStage == nil {
+				return
+			}
+			pct := basePct + (float64(received)/float64(total))*spanPct
+			if pct > 90 {
+				pct = 90
+			}
+			now := time.Now()
+			if pct-lastReportedPct >= 4 || now.Sub(lastReportedAt) >= 400*time.Millisecond || received >= total {
+				lastReportedPct = pct
+				lastReportedAt = now
+				onStage("verifying_sd", received, total, pct)
+			}
+		})
+		if err != nil {
+			return nil, err
 		}
-		now := time.Now()
-		if pct-lastReportedPct >= 4 || now.Sub(lastReportedAt) >= 400*time.Millisecond || received >= total {
-			lastReportedPct = pct
-			lastReportedAt = now
-			onStage("verifying_sd", received, total, pct)
+		if bytes.Equal(data, readback) {
+			file.Verified = true
+			c.mu.Lock()
+			_ = c.store.saveFile(file)
+			c.mu.Unlock()
+			c.cacheFileContent(sumHex, data)
+			return readback, nil
 		}
-	})
-	if err != nil {
-		return nil, err
-	}
-	if !bytes.Equal(data, readback) {
+		if attempt == 0 && !reuploaded {
+			// Cached SD file had the right size but mismatched bytes; delete and re-upload once.
+			continue
+		}
 		return nil, errors.New("job content changed since preparation")
 	}
-	file.Verified = true
-	c.mu.Lock()
-	_ = c.store.saveFile(file)
-	c.mu.Unlock()
-	c.cacheFileContent(sumHex, data)
-	return readback, nil
+	return nil, errors.New("job content changed since preparation")
 }
 
 func (c *Controller) upload(ctx context.Context, name string, data []byte) (File, error) {

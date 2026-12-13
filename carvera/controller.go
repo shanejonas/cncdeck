@@ -94,6 +94,7 @@ type Controller struct {
 	toolChangeEpoch      uint64
 	toolChangeTarget     int
 	machiningJob         bool
+	jobPlaying           bool
 	lastWCS              string
 	contJog              *continuousJogSession
 	targetLock           *os.File
@@ -221,7 +222,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		return nil, err
 	}
 	if (cfg.ExpectedModel != "" || cfg.ExpectedFirmware != "") && c.session.snapshot().Connected {
-		if err = c.verifyExpectedIdentity(c.ctx); err != nil {
+		if err = c.verifyExpectedIdentityOnOpen(c.ctx); err != nil {
 			c.Close()
 			return nil, err
 		}
@@ -236,17 +237,22 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 			if !snap.Connected || len(c.owner) != 0 {
 				return
 			}
-			status, _ := c.Refresh(c.ctx)
+			var status Status
+			if snap.Report != nil && ((len(snap.Report.Progress) >= 4 && snap.Report.Progress[3] == 1) || snap.Report.State == "Tool") {
+				status, _ = c.refreshWithTimeout(c.ctx, max(45*time.Second, c.cfg.Timeout))
+			} else {
+				status, _ = c.Refresh(c.ctx)
+			}
 			if c.cfg.ExpectedModel != "" || c.cfg.ExpectedFirmware != "" {
-				// Avoid sending slow console commands (model/version) while the
-				// controller is actively cutting or changing tools.
-				if status.Report != nil && (status.Report.State == "Run" || status.Report.State == "Tool") {
+				// Only run console identity verification (model/version) when live
+				// status is fresh and the controller is Idle or Alarm.
+				if !status.Connected || status.Stale || status.Report == nil || (status.Report.State != "Idle" && status.Report.State != "Alarm") {
 					return
 				}
 				c.mu.Lock()
 				verifiedGen := c.identityVerifiedGen
 				c.mu.Unlock()
-				if verifiedGen != snap.Generation {
+				if verifiedGen != status.Generation {
 					if err := c.verifyExpectedIdentity(c.ctx); err != nil {
 						c.Events.Publish("status", c.Status())
 						return
@@ -356,6 +362,9 @@ func (c *Controller) acquire() error {
 }
 func (c *Controller) release() { <-c.owner }
 
+// IsBusy reports whether an exclusive controller operation currently holds ownership.
+func (c *Controller) IsBusy() bool { return len(c.owner) > 0 }
+
 func (c *Controller) trackHalt(t *transaction) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -419,7 +428,7 @@ func (c *Controller) authorize(op intent) error {
 	mismatch := c.identityMismatch
 	verifiedGen := c.identityVerifiedGen
 	c.mu.Unlock()
-	if fatal != nil && op != queryStatus && op != haltControl {
+	if fatal != nil && op != queryStatus && op != haltControl && op != holdControl && op != pauseJob && op != abortJob && op != loadCutter {
 		return fmt.Errorf("persistent store failed: %w", fatal)
 	}
 	if op > readConfiguration && op != haltControl && (c.cfg.ExpectedModel != "" || c.cfg.ExpectedFirmware != "") {
@@ -427,7 +436,9 @@ func (c *Controller) authorize(op intent) error {
 			return errors.New(mismatch)
 		}
 		snap := c.session.snapshot()
-		if snap.Connected && verifiedGen != snap.Generation {
+		allowUnverified := op == holdControl || op == pauseJob || op == abortJob ||
+			(op == loadCutter && snap.Report != nil && snap.Report.State == "Tool")
+		if snap.Connected && verifiedGen != snap.Generation && !allowUnverified {
 			return errors.New("machine identity has not been verified on this connection yet")
 		}
 	}
@@ -658,7 +669,7 @@ func (c *Controller) dispatch(ctx context.Context, t *transaction, op intent, ar
 		if t == nil {
 			return errors.New("file operation requires a transaction")
 		}
-		return c.session.writeBytes(ctx, t.generation, append(f.Data, '\n'))
+		return t.writeRawBytes(append(f.Data, '\n'))
 	}
 	if t != nil {
 		return t.send(f)
@@ -724,11 +735,18 @@ func (c *Controller) queryStatusWithRetry(t *transaction, retryEvery time.Durati
 	}
 }
 func (c *Controller) Refresh(ctx context.Context) (Status, error) {
-	ctx, cancel := c.timeout(ctx)
+	return c.refreshWithTimeout(ctx, c.cfg.Timeout)
+}
+
+func (c *Controller) refreshWithTimeout(ctx context.Context, limit time.Duration) (Status, error) {
+	if limit <= 0 {
+		limit = c.cfg.Timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	retryEvery := time.Duration(0)
-	if c.cfg.Timeout >= 2*time.Second {
-		retryEvery = min(1500*time.Millisecond, c.cfg.Timeout/2)
+	if limit >= 2*time.Second {
+		retryEvery = min(1500*time.Millisecond, limit/2)
 	}
 	err := c.session.transaction(ctx, func(t *transaction) error {
 		return c.queryStatusWithRetry(t, retryEvery)
@@ -741,9 +759,75 @@ func (c *Controller) Refresh(ctx context.Context) (Status, error) {
 	}
 	return status, err
 }
+
+func (c *Controller) stateAllowsConsole(r *protocol.Report) bool {
+	if r == nil {
+		return false
+	}
+	if r.State == "Idle" || r.State == "Alarm" {
+		return true
+	}
+	// Carvera Air reports State="Run" when the spindle is turned on via MDI
+	// even with no motion or SD job active. Allow owner-initiated MDI inspection
+	// (e.g. RunMDI sending M3/M5) only when stationary and not running an SD job.
+	if r.State == "Run" && len(c.owner) > 0 {
+		c.mu.Lock()
+		playing := c.jobPlaying
+		c.mu.Unlock()
+		feedMoving := len(r.Feed) > 0 && r.Feed[0] > 0
+		sdPlaying := len(r.Progress) >= 4 && r.Progress[3] == 1
+		if !playing && !feedMoving && !sdPlaying {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) ensureIdleOrAlarmForConsole(ctx context.Context) (Snapshot, error) {
+	c.mu.Lock()
+	activeBusy := c.jobPlaying || c.contJog != nil
+	c.mu.Unlock()
+	c.transferMu.Lock()
+	transferring := c.transfer
+	c.transferMu.Unlock()
+	if activeBusy || transferring {
+		return c.session.snapshot(), ErrBusy
+	}
+	snap := c.session.snapshot()
+	if !snap.Connected {
+		return snap, ErrDisconnected
+	}
+	if snap.Report != nil {
+		if !c.stateAllowsConsole(snap.Report) {
+			return snap, ErrBusy
+		}
+		if !snap.Stale {
+			return snap, nil
+		}
+	}
+	st, err := c.Refresh(ctx)
+	if err != nil {
+		return st.Snapshot, err
+	}
+	if !st.Connected {
+		return st.Snapshot, ErrDisconnected
+	}
+	if st.Stale || st.Report == nil || !c.stateAllowsConsole(st.Report) {
+		return st.Snapshot, ErrBusy
+	}
+	return st.Snapshot, nil
+}
+
 func (c *Controller) Identity(ctx context.Context) (map[string]string, error) {
+	snap, err := c.ensureIdleOrAlarmForConsole(ctx)
+	if err != nil {
+		return map[string]string{}, err
+	}
+	return c.identityQuery(ctx, snap.Generation)
+}
+
+func (c *Controller) identityQuery(ctx context.Context, generation uint64) (map[string]string, error) {
 	out := map[string]string{}
-	generation := c.session.snapshot().Generation
 	for _, q := range []struct {
 		op  intent
 		key string
@@ -814,6 +898,18 @@ func (c *Controller) Identity(ctx context.Context) (map[string]string, error) {
 	return out, nil
 }
 
+func (c *Controller) verifyExpectedIdentityOnOpen(ctx context.Context) error {
+	identity, err := c.identityQuery(ctx, c.session.snapshot().Generation)
+	if err != nil {
+		return err
+	}
+	if (c.cfg.ExpectedModel != "" && identity["model"] != c.cfg.ExpectedModel) ||
+		(c.cfg.ExpectedFirmware != "" && identity["version"] != c.cfg.ExpectedFirmware) {
+		return errors.New("machine identity or firmware differs from saved profile; inspect using an explicit target and save a new profile")
+	}
+	return nil
+}
+
 func (c *Controller) verifyExpectedIdentity(ctx context.Context) error {
 	identity, err := c.Identity(ctx)
 	if err != nil {
@@ -826,17 +922,17 @@ func (c *Controller) verifyExpectedIdentity(ctx context.Context) error {
 	return nil
 }
 func (c *Controller) Diagnostic(ctx context.Context) (string, error) {
-	if snap := c.session.snapshot(); snap.Report != nil {
-		st := snap.Report.State
-		sdActiveRun := st == "Run" && len(snap.Report.Progress) >= 4 && snap.Report.Progress[3] == 1
-		if st == "Tool" || sdActiveRun {
-			return "", fmt.Errorf("diagnostic query unavailable while machine is in %s state", st)
+	snap, err := c.ensureIdleOrAlarmForConsole(ctx)
+	if err != nil {
+		if errors.Is(err, ErrBusy) && snap.Report != nil && snap.Report.State != "Idle" && snap.Report.State != "Alarm" {
+			return "", fmt.Errorf("%w: diagnostic query unavailable while machine is in %s state", ErrBusy, snap.Report.State)
 		}
+		return "", err
 	}
 	ctx, cancel := c.timeout(ctx)
 	defer cancel()
 	var raw string
-	err := c.session.transaction(ctx, func(t *transaction) error {
+	err = c.session.transaction(ctx, func(t *transaction) error {
 		if err := c.dispatch(ctx, t, queryDiagnostic, ""); err != nil {
 			return err
 		}

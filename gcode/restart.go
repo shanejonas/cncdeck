@@ -80,6 +80,7 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 	ended := false
 	endLine := 0
 	endCode := ""
+	clearedByM6OrG53 := [3]bool{}
 
 	for i := 0; i < targetLine-1; i++ {
 		lineNum := i + 1
@@ -124,6 +125,7 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 				case wcs(g):
 					if modal.CoordinateSystem != "" && modal.CoordinateSystem != g {
 						modal.PositionXYZ = [3]*float64{}
+						clearedByM6OrG53 = [3]bool{}
 					}
 					modal.CoordinateSystem = g
 				case g == "G0" || g == "G1" || g == "G2" || g == "G3":
@@ -182,6 +184,7 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 		if hasM6 {
 			// Tool change invalidates prior work-frame position until re-established.
 			modal.PositionXYZ = [3]*float64{}
+			clearedByM6OrG53 = [3]bool{true, true, true}
 		}
 		if isEXTOn {
 			if hasS && sVal >= 0 {
@@ -203,6 +206,7 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 			for a := 0; a < 3; a++ {
 				if axisSet[a] {
 					modal.PositionXYZ[a] = nil
+					clearedByM6OrG53[a] = true
 				}
 			}
 			continue
@@ -217,8 +221,10 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 					continue
 				}
 				modal.PositionXYZ[a] = ptr(*modal.PositionXYZ[a] + v)
+				clearedByM6OrG53[a] = false
 			} else {
 				modal.PositionXYZ[a] = ptr(v)
+				clearedByM6OrG53[a] = false
 			}
 		}
 	}
@@ -248,19 +254,22 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 		warnings = append(warnings, "Coordinate system (G54–G59) was not set before the target line; defaulting to G54.")
 	}
 
-	if modal.PositionXYZ[0] == nil || modal.PositionXYZ[1] == nil {
-		return RestartPlan{}, fmt.Errorf("cannot restart at line %d: X and Y position must be known before the target line", targetLine)
-	}
-
-	// Inspect targetLine for explicit Z (when prior Z is unknown) and explicit motion/arc words.
+	// Inspect targetLine for op-boundary commands, explicit XYZ, and motion/arc words.
 	targetUnits := modal.Units
 	targetDistance := modal.DistanceMode
 	targetMachineBlock := false
 	targetIsDwell := false
 	targetHasMotion := false
 	targetHasArcWord := false
-	targetHasZ := false
-	var targetZVal float64
+	targetHasX, targetHasY, targetHasZ := false, false, false
+	var targetXVal, targetYVal, targetZVal float64
+	targetHasM5 := false
+	targetHasM6 := false
+	targetHasEnd := false
+	targetHasSpindleStart := false
+	targetHasTool := false
+	targetHasEXT := false
+	targetHasF := false
 	for _, w := range targetWords {
 		switch w.letter {
 		case 'G':
@@ -279,33 +288,130 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 			case "G4":
 				targetIsDwell = true
 			}
+		case 'M':
+			switch code('M', w.value) {
+			case "M5":
+				targetHasM5 = true
+			case "M6":
+				targetHasM6 = true
+			case "M2", "M30":
+				targetHasEnd = true
+			case "M3", "M4":
+				targetHasSpindleStart = true
+			case "M851", "M852":
+				targetHasEXT = true
+			}
+		case 'T':
+			if math.Trunc(w.value) == w.value && w.value >= 0 && w.value <= 999999 {
+				targetHasTool = true
+			}
+		case 'F':
+			targetHasF = true
 		case 'I', 'J', 'K', 'R':
 			targetHasArcWord = true
+		case 'X':
+			targetHasX = true
+			targetXVal = w.value
+		case 'Y':
+			targetHasY = true
+			targetYVal = w.value
 		case 'Z':
 			targetHasZ = true
 			targetZVal = w.value
 		}
 	}
 
+	targetScale := 1.0
+	if targetUnits == "inch" {
+		targetScale = 25.4
+	}
+	xyUnknown := modal.PositionXYZ[0] == nil || modal.PositionXYZ[1] == nil
+	zUnknown := modal.PositionXYZ[2] == nil
+	allMissingXYCleared := (!xyUnknown) ||
+		((modal.PositionXYZ[0] != nil || clearedByM6OrG53[0]) &&
+			(modal.PositionXYZ[1] != nil || clearedByM6OrG53[1]))
+	allMissingZCleared := (!zUnknown) || clearedByM6OrG53[2]
+
+	targetIsCommentOrBlank := len(targetWords) == 0
+	targetHasAxis := targetHasX || targetHasY || targetHasZ
+	targetIsMotionLine := !targetIsDwell && (targetHasAxis || targetHasArcWord)
+	targetIsOpControl := targetHasM6 || targetHasM5 || targetHasEnd || targetMachineBlock
+	targetIsZOnlyAbs := !targetMachineBlock && !targetIsDwell && targetDistance == "G90" &&
+		targetHasZ && !targetHasX && !targetHasY && !targetHasArcWord
+	targetIsSafeRetract := targetMachineBlock || (targetIsZOnlyAbs && targetZVal*targetScale >= clearanceZMM)
+	targetIsExplicitAbsXY := !targetMachineBlock && !targetIsDwell && targetDistance == "G90" && targetHasX && targetHasY
+	targetIsOpHeader := targetHasTool || targetHasSpindleStart
+
+	allowUnknownXY := targetIsOpControl ||
+		targetIsCommentOrBlank ||
+		targetIsSafeRetract ||
+		targetIsExplicitAbsXY ||
+		targetIsOpHeader ||
+		(allMissingXYCleared && (!targetIsMotionLine || targetIsZOnlyAbs))
+
+	if xyUnknown && !allowUnknownXY {
+		return RestartPlan{}, fmt.Errorf("cannot restart at line %d: X and Y position must be known before the target line", targetLine)
+	}
+
+	startsWithM6, stopsBeforeCut := peekRemainingBoundary(lines[targetLine-1:], clearanceZMM, modal.Units, modal.DistanceMode)
+
+	hasExplicitTargetZ := targetHasZ && !targetMachineBlock && !targetIsDwell && targetDistance == "G90"
+	opBoundaryAllowsUnknownZ := targetIsOpControl ||
+		targetIsSafeRetract ||
+		targetIsOpHeader ||
+		startsWithM6 ||
+		stopsBeforeCut ||
+		(xyUnknown && allowUnknownXY) ||
+		(allMissingZCleared && (!targetIsMotionLine || targetIsExplicitAbsXY || targetIsZOnlyAbs))
+
 	var resumeZ float64
+	hasResumeZ := false
 	if modal.PositionXYZ[2] != nil {
 		resumeZ = *modal.PositionXYZ[2]
-	} else if targetHasZ && !targetMachineBlock && !targetIsDwell && targetDistance == "G90" {
-		scale := 1.0
-		if targetUnits == "inch" {
-			scale = 25.4
+		hasResumeZ = true
+	} else if hasExplicitTargetZ {
+		resumeZ = targetZVal * targetScale
+		hasResumeZ = true
+		if !opBoundaryAllowsUnknownZ {
+			warnings = append(warnings, fmt.Sprintf("Z position was unknown before line %d; using explicit target-line Z (%.3f mm).", targetLine, resumeZ))
 		}
-		resumeZ = targetZVal * scale
-		warnings = append(warnings, fmt.Sprintf("Z position was unknown before line %d; using explicit target-line Z (%.3f mm).", targetLine, resumeZ))
-	} else {
+	} else if !opBoundaryAllowsUnknownZ {
 		return RestartPlan{}, fmt.Errorf("cannot restart at line %d: Z position is unknown before the target line and not explicitly specified in absolute mode on the target line", targetLine)
 	}
 
-	resumeXYZ := [3]float64{*modal.PositionXYZ[0], *modal.PositionXYZ[1], resumeZ}
 	effectiveClearanceZ := clearanceZMM
-	if effectiveClearanceZ < resumeZ {
+	if hasResumeZ && effectiveClearanceZ < resumeZ {
 		warnings = append(warnings, fmt.Sprintf("Requested clearance Z (%.3f mm) is below resume Z (%.3f mm); raised clearance retract to %.3f mm.", clearanceZMM, resumeZ, resumeZ))
 		effectiveClearanceZ = resumeZ
+	}
+
+	var resumeXYZ [3]float64
+	if !xyUnknown {
+		resumeXYZ[0] = *modal.PositionXYZ[0]
+		resumeXYZ[1] = *modal.PositionXYZ[1]
+	} else if targetIsExplicitAbsXY {
+		resumeXYZ[0] = targetXVal * targetScale
+		resumeXYZ[1] = targetYVal * targetScale
+	}
+	if hasResumeZ {
+		resumeXYZ[2] = resumeZ
+	} else {
+		resumeXYZ[2] = effectiveClearanceZ
+	}
+
+	spindleStoppedBelowClearance := modal.SpindleState == "M5" && (!hasResumeZ || resumeZ < effectiveClearanceZ)
+	skipXYPlunge := xyUnknown ||
+		!hasResumeZ ||
+		targetIsOpControl ||
+		targetIsSafeRetract ||
+		targetIsOpHeader ||
+		startsWithM6 ||
+		stopsBeforeCut ||
+		spindleStoppedBelowClearance ||
+		(modal.SpindleState == "M5" && !targetIsMotionLine)
+
+	if spindleStoppedBelowClearance && targetIsMotionLine && !targetIsOpControl && !targetIsSafeRetract && !startsWithM6 && !stopsBeforeCut {
+		warnings = append(warnings, fmt.Sprintf("Spindle is stopped (M5) before line %d; omitted lead-in XY positioning and Z plunge to avoid plunging a non-spinning tool.", targetLine))
 	}
 
 	unitCode := "G21"
@@ -315,6 +421,10 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 		unitDiv = 25.4
 	}
 
+	skipToolRestore := startsWithM6 || targetHasM6 || targetHasTool || targetHasM5 || targetHasEnd
+	skipEXTRestore := startsWithM6 || stopsBeforeCut || targetHasM6 || targetHasM5 || targetHasEnd || targetHasEXT
+	skipSpindleRestore := startsWithM6 || stopsBeforeCut || targetHasM6 || targetHasM5 || targetHasEnd || targetHasSpindleStart
+
 	leadIn := make([]string, 0, 12)
 	// 1. Comment header
 	leadIn = append(leadIn, fmt.Sprintf("(CNCdeck safe restart from line %d)", targetLine))
@@ -322,20 +432,22 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 	leadIn = append(leadIn, fmt.Sprintf("%s G90 %s %s", unitCode, modal.Plane, modal.CoordinateSystem))
 	// 3. Safe initial Z-only retract to clearanceZMM
 	leadIn = append(leadIn, fmt.Sprintf("G0 Z%s", formatGCodeNumber(effectiveClearanceZ/unitDiv)))
-	// 4. Tool declaration if tool > 0
-	if modal.Tool > 0 {
+	// 4. Tool declaration if tool > 0 (omitted at/before M6, M5, or program end)
+	if modal.Tool > 0 && !skipToolRestore {
 		leadIn = append(leadIn, fmt.Sprintf("T%d", modal.Tool))
 	}
-	// 5. EXT vacuum on if active
-	if modal.EXTOn {
+	// 5. EXT vacuum on if active (omitted at/before M6, M5, or program end)
+	if modal.EXTOn && !skipEXTRestore {
 		power := modal.EXTPower
 		if power <= 0 {
 			power = defaultEXTPower
 		}
 		leadIn = append(leadIn, fmt.Sprintf("M851 S%s", formatGCodeNumber(power)))
 	}
-	// 6. Spindle start + 2-second spin-up dwell if spindle was running
-	if modal.SpindleState == "M3" || modal.SpindleState == "M4" {
+	// 6. Spindle start + 2-second spin-up dwell if spindle was running.
+	// Carvera Air runs Smoothieware in GRBL mode where G4 P<seconds> dwells in
+	// seconds; gcode.Inspect accepts both G4 P and G4 S dwell forms.
+	if (modal.SpindleState == "M3" || modal.SpindleState == "M4") && !skipSpindleRestore {
 		if modal.SpindleRPM > 0 {
 			leadIn = append(leadIn, fmt.Sprintf("%s S%s", modal.SpindleState, formatGCodeNumber(modal.SpindleRPM)))
 		} else {
@@ -344,44 +456,107 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 		}
 		leadIn = append(leadIn, "G4 P2")
 	}
-	// 7. Rapid XY at clearanceZMM to ResumeXYZ.XY
-	leadIn = append(leadIn, fmt.Sprintf("G0 X%s Y%s", formatGCodeNumber(resumeXYZ[0]/unitDiv), formatGCodeNumber(resumeXYZ[1]/unitDiv)))
-	// 8. Controlled plunge + restore cutting feed and active motion mode
-	leadIn = append(leadIn, fmt.Sprintf("G1 Z%s F%s", formatGCodeNumber(resumeXYZ[2]/unitDiv), formatGCodeNumber(plungeFeedMMMin/unitDiv)))
 
-	switch modal.Motion {
-	case "G0":
-		if modal.FeedMMMin > 0 {
-			leadIn = append(leadIn, fmt.Sprintf("G0 F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
-		} else {
-			leadIn = append(leadIn, "G0")
+	if !skipXYPlunge {
+		// 7. Rapid XY at clearanceZMM to ResumeXYZ.XY
+		leadIn = append(leadIn, fmt.Sprintf("G0 X%s Y%s", formatGCodeNumber(resumeXYZ[0]/unitDiv), formatGCodeNumber(resumeXYZ[1]/unitDiv)))
+		// 8. Controlled plunge + restore cutting feed and active motion mode
+		leadIn = append(leadIn, fmt.Sprintf("G1 Z%s F%s", formatGCodeNumber(resumeXYZ[2]/unitDiv), formatGCodeNumber(plungeFeedMMMin/unitDiv)))
+
+		switch modal.Motion {
+		case "G0":
+			if modal.FeedMMMin > 0 {
+				leadIn = append(leadIn, fmt.Sprintf("G0 F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
+			} else {
+				leadIn = append(leadIn, "G0")
+			}
+		case "G1":
+			if modal.FeedMMMin > 0 {
+				leadIn = append(leadIn, fmt.Sprintf("G1 F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
+			} else {
+				warnings = append(warnings, "No cutting feed was set before the target line; plunge feed remains active until the program specifies F.")
+			}
+		case "G2", "G3":
+			if modal.FeedMMMin > 0 {
+				leadIn = append(leadIn, fmt.Sprintf("F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
+			}
+		default:
+			if modal.FeedMMMin > 0 {
+				leadIn = append(leadIn, fmt.Sprintf("F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
+			}
 		}
-	case "G1":
-		if modal.FeedMMMin > 0 {
-			leadIn = append(leadIn, fmt.Sprintf("G1 F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
-		} else {
-			warnings = append(warnings, "No cutting feed was set before the target line; plunge feed remains active until the program specifies F.")
-		}
-	case "G2", "G3":
-		if modal.FeedMMMin > 0 {
-			leadIn = append(leadIn, fmt.Sprintf("F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
-		}
-		if !targetHasMotion && targetHasArcWord {
-			warnings = append(warnings, fmt.Sprintf("Target line %d relies on modal %s without an explicit arc code; add %s to line %d or choose the preceding arc start line.", targetLine, modal.Motion, modal.Motion, targetLine))
-		}
-	default:
-		if modal.FeedMMMin > 0 {
+	} else if !startsWithM6 && !stopsBeforeCut && !targetHasM6 && !targetHasM5 && !targetHasEnd {
+		// Restore modal feed/motion when continuing motion without a plunge lead-in.
+		if modal.Motion == "G1" && targetIsMotionLine && !targetHasMotion {
+			if modal.FeedMMMin > 0 {
+				leadIn = append(leadIn, fmt.Sprintf("G1 F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
+			} else {
+				leadIn = append(leadIn, "G1")
+			}
+		} else if modal.FeedMMMin > 0 && targetIsMotionLine && !targetHasF {
 			leadIn = append(leadIn, fmt.Sprintf("F%s", formatGCodeNumber(modal.FeedMMMin/unitDiv)))
 		}
 	}
 
-	if modal.DistanceMode == "G91" {
+	if modal.DistanceMode == "G91" && !startsWithM6 && !targetHasM6 && !targetHasEnd {
 		leadIn = append(leadIn, "G91")
 		warnings = append(warnings, "Program uses incremental distance mode (G91) at the target line; verify tool position before resuming.")
 	}
 
-	// 9. Exact original lines from targetLine through end of program
-	remaining := lines[targetLine-1:]
+	// 9. Original lines from targetLine through end of program.
+	// Lead-in always ends in G0 or G1; if modal.Motion before targetLine was G2
+	// or G3 and the first remaining motion line uses arc words without an
+	// explicit motion code, inject the saved G2/G3 onto that line so the arc
+	// executes in the intended direction and passes gcode.Inspect.
+	remaining := append([]string(nil), lines[targetLine-1:]...)
+	if modal.Motion == "G2" || modal.Motion == "G3" {
+		for idx, ln := range remaining {
+			ws, wErr := words(ln)
+			if wErr != nil || len(ws) == 0 {
+				continue
+			}
+			lineHasMotion := false
+			lineHasArcWord := false
+			lineHasAxis := false
+			lineIsDwell := false
+			lineStops := false
+			for _, w := range ws {
+				switch w.letter {
+				case 'G':
+					g := code('G', w.value)
+					switch g {
+					case "G0", "G1", "G2", "G3":
+						lineHasMotion = true
+					case "G4":
+						lineIsDwell = true
+					}
+				case 'M':
+					m := code('M', w.value)
+					if m == "M2" || m == "M30" || m == "M6" {
+						lineStops = true
+					}
+				case 'X', 'Y', 'Z':
+					lineHasAxis = true
+				case 'I', 'J', 'K', 'R':
+					lineHasArcWord = true
+				}
+			}
+			if lineStops || lineHasMotion {
+				break
+			}
+			if lineIsDwell {
+				continue
+			}
+			if lineHasArcWord {
+				remaining[idx] = injectMotionCode(ln, modal.Motion)
+				break
+			}
+			if lineHasAxis {
+				break
+			}
+		}
+	}
+
 	allLines := make([]string, 0, len(leadIn)+len(remaining))
 	allLines = append(allLines, leadIn...)
 	allLines = append(allLines, remaining...)
@@ -401,6 +576,144 @@ func BuildRestartProgram(data []byte, targetLine int, clearanceZMM float64, plun
 		ProgramSHA256:  fmt.Sprintf("%x", sha256.Sum256([]byte(program))),
 		Warnings:       warnings,
 	}, nil
+}
+
+// peekRemainingBoundary scans remaining lines starting at targetLine to detect
+// whether the program immediately enters a tool change (M6) or stops
+// (M5/M2/M30/M6) before any XY or below-clearance Z motion.
+func peekRemainingBoundary(remaining []string, clearanceZMM float64, initialUnits, initialDistance string) (startsWithM6 bool, stopsBeforeCut bool) {
+	units := initialUnits
+	dist := initialDistance
+	if dist == "" {
+		dist = "G90"
+	}
+	sawStop := false
+	for _, ln := range remaining {
+		ws, err := words(ln)
+		if err != nil || len(ws) == 0 {
+			continue
+		}
+		var hasM6, hasM5, hasEnd, hasSpindleStart, hasG53, hasDwell bool
+		var hasX, hasY, hasZ, hasArc bool
+		var zVal float64
+		for _, w := range ws {
+			switch w.letter {
+			case 'G':
+				g := code('G', w.value)
+				switch g {
+				case "G20":
+					units = "inch"
+				case "G21":
+					units = "mm"
+				case "G90", "G91":
+					dist = g
+				case "G53":
+					hasG53 = true
+				case "G4":
+					hasDwell = true
+				}
+			case 'M':
+				switch code('M', w.value) {
+				case "M6":
+					hasM6 = true
+				case "M5":
+					hasM5 = true
+				case "M2", "M30":
+					hasEnd = true
+				case "M3", "M4":
+					hasSpindleStart = true
+				}
+			case 'X':
+				hasX = true
+			case 'Y':
+				hasY = true
+			case 'Z':
+				hasZ = true
+				zVal = w.value
+			case 'I', 'J', 'K', 'R':
+				hasArc = true
+			}
+		}
+		if hasM6 {
+			return true, true
+		}
+		if hasEnd {
+			return false, true
+		}
+		if hasM5 {
+			sawStop = true
+			continue
+		}
+		if hasSpindleStart {
+			return false, sawStop
+		}
+		if hasDwell || hasG53 {
+			continue
+		}
+		if hasX || hasY || hasArc {
+			return false, sawStop
+		}
+		if hasZ {
+			scale := 1.0
+			if units == "inch" {
+				scale = 25.4
+			}
+			if dist == "G90" && zVal*scale >= clearanceZMM {
+				continue
+			}
+			return false, sawStop
+		}
+	}
+	return false, sawStop
+}
+
+// injectMotionCode inserts an explicit motion code (such as G2 or G3) onto line
+// after any leading whitespace, parenthesized comments, and N line number.
+func injectMotionCode(line, motion string) string {
+	i := 0
+	n := len(line)
+	for i < n {
+		for i < n && (line[i] == ' ' || line[i] == '\t') {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		if line[i] == '(' {
+			depth := 0
+			for i < n {
+				if line[i] == '(' {
+					depth++
+				} else if line[i] == ')' {
+					depth--
+					i++
+					if depth == 0 {
+						break
+					}
+					continue
+				}
+				i++
+			}
+			continue
+		}
+		if line[i] == 'N' || line[i] == 'n' {
+			j := i + 1
+			for j < n && ((line[j] >= '0' && line[j] <= '9') || line[j] == '.' || line[j] == '+' || line[j] == '-') {
+				j++
+			}
+			if j > i+1 {
+				i = j
+				continue
+			}
+		}
+		break
+	}
+	prefix := line[:i]
+	suffix := line[i:]
+	if len(prefix) > 0 && prefix[len(prefix)-1] != ' ' && prefix[len(prefix)-1] != '\t' {
+		prefix += " "
+	}
+	return prefix + motion + " " + suffix
 }
 
 func formatGCodeNumber(v float64) string {

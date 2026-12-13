@@ -107,10 +107,18 @@ func (s Server) Handler() http.Handler {
 		respond(w, s.Machine.Status(), nil)
 	})
 	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, r *http.Request) {
+		if s.Machine.IsBusy() {
+			respond(w, nil, carvera.ErrBusy)
+			return
+		}
 		v, e := s.Machine.Identity(r.Context())
 		respond(w, v, e)
 	})
 	mux.HandleFunc("GET /diagnostic", func(w http.ResponseWriter, r *http.Request) {
+		if s.Machine.IsBusy() {
+			respond(w, nil, carvera.ErrBusy)
+			return
+		}
 		v, e := s.Machine.Diagnostic(r.Context())
 		respond(w, map[string]string{"raw": v}, e)
 	})
@@ -148,7 +156,25 @@ func (s Server) Handler() http.Handler {
 			respond(w, nil, e)
 			return
 		}
-		v, e := s.Machine.Prepare(r.Context(), r.URL.Query().Get("name"), data, r.Header.Get("Idempotency-Key"))
+		var opts []carvera.PrepareOptions
+		srcID := strings.TrimSpace(r.URL.Query().Get("restart_source_job_id"))
+		targetLineStr := strings.TrimSpace(r.URL.Query().Get("restart_target_line"))
+		if srcID != "" || targetLineStr != "" {
+			var targetLine int
+			if targetLineStr != "" {
+				n, convErr := strconv.Atoi(targetLineStr)
+				if convErr != nil || n < 1 {
+					respond(w, nil, errors.New("restart_target_line must be a positive integer"))
+					return
+				}
+				targetLine = n
+			}
+			opts = append(opts, carvera.PrepareOptions{
+				RestartSourceJobID: srcID,
+				RestartTargetLine:  targetLine,
+			})
+		}
+		v, e := s.Machine.Prepare(r.Context(), r.URL.Query().Get("name"), data, r.Header.Get("Idempotency-Key"), opts...)
 		accepted(w, v, e)
 	})
 	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -294,6 +320,14 @@ func accepted(w http.ResponseWriter, v carvera.Record, err error) {
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(v)
 }
+func isWireEventKind(kind string) bool {
+	switch kind {
+	case "transport_rx", "transport_tx", "wire_rx", "wire_tx":
+		return true
+	}
+	return false
+}
+
 func (s Server) events(w http.ResponseWriter, r *http.Request) {
 	after := uint64(0)
 	if value := r.Header.Get("Last-Event-ID"); value != "" {
@@ -304,6 +338,7 @@ func (s Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		after = v
 	}
+	includeWire := r.URL.Query().Get("include_wire") == "1" || strings.EqualFold(r.URL.Query().Get("include_wire"), "true")
 	ch, cancel, gap := s.Machine.Events.Subscribe(after)
 	defer cancel()
 	if gap {
@@ -336,6 +371,9 @@ func (s Server) events(w http.ResponseWriter, r *http.Request) {
 		case e, ok := <-ch:
 			if !ok {
 				return
+			}
+			if !includeWire && isWireEventKind(e.Kind) {
+				continue
 			}
 			b, _ := json.Marshal(e)
 			if write(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", e.ID, strings.ReplaceAll(e.Kind, "\n", ""), b)) != nil {

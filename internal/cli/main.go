@@ -241,7 +241,7 @@ func (a *cli) serve(args []string) error {
 			allowedHosts = append(allowedHosts, net.JoinHostPort(hostname, port))
 		}
 	}
-	s := &http.Server{Addr: *listen, Handler: (api.Server{Machine: c, Token: token, DisableWeb: *disableWeb, CameraSnapshotURL: validatedCameraURL, AllowedHosts: allowedHosts}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	s := &http.Server{Addr: *listen, Handler: (api.Server{Machine: c, Token: token, DisableWeb: *disableWeb, CameraSnapshotURL: validatedCameraURL, AllowedHosts: allowedHosts}).Handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	st := c.Status()
 	if a.JSON {
 		slog.Info("controller listening", "http", listener.Addr().String(), "target", st.Target, "capability", st.Capability, "connected", st.Connected, "allow_offline", *allowOffline, "fixed_jaw_indication_enabled", cap == carvera.JawIndication)

@@ -21,6 +21,10 @@ func (c *Controller) persist(r *Record) error {
 		c.Events.Publish("storage_error", err.Error())
 		return err
 	}
+	if c.fatal != nil {
+		c.fatal = nil
+		c.Events.Publish("storage_recovered", map[string]bool{"ok": true})
+	}
 	c.Events.Publish(r.Kind, r)
 	return nil
 }
@@ -83,7 +87,23 @@ func (c *Controller) DeleteJob(ctx context.Context, id string) error {
 		return errors.New("cannot delete an active or uploading program")
 	}
 
+	fileStillReferenced := false
 	if job.File != "" {
+		c.mu.Lock()
+		jobs, listErr := c.store.list("job")
+		c.mu.Unlock()
+		if listErr != nil {
+			return listErr
+		}
+		for _, other := range jobs {
+			if other.ID != id && other.File == job.File {
+				fileStillReferenced = true
+				break
+			}
+		}
+	}
+
+	if job.File != "" && !fileStillReferenced {
 		c.mu.Lock()
 		_, owned := c.store.file(job.File)
 		c.mu.Unlock()
@@ -106,6 +126,9 @@ func (c *Controller) DeleteJob(ctx context.Context, id string) error {
 		c.jobPreview = nil
 	}
 	err = c.store.delete(id)
+	if err == nil && job.SHA256 != "" {
+		_ = c.store.deleteProgramBlobIfUnreferenced(job.SHA256)
+	}
 	c.mu.Unlock()
 	if err != nil {
 		return err
@@ -121,7 +144,20 @@ func outcome(err error) string {
 	}
 	return "failed"
 }
-func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key string) (Record, error) {
+type PrepareOptions struct {
+	RestartSourceJobID string `json:"restart_source_job_id,omitempty"`
+	RestartTargetLine  int    `json:"restart_target_line,omitempty"`
+}
+
+func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key string, opts ...PrepareOptions) (Record, error) {
+	var opt PrepareOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+		opt.RestartSourceJobID = strings.TrimSpace(opt.RestartSourceJobID)
+		if opt.RestartTargetLine < 0 {
+			opt.RestartTargetLine = 0
+		}
+	}
 	if err := c.authorize(uploadFile); err != nil {
 		return Record{}, err
 	}
@@ -167,6 +203,9 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 		return Record{}, err
 	}
 	fp := fmt.Sprintf("%s:%s", name, sumHex)
+	if opt.RestartSourceJobID != "" || opt.RestartTargetLine > 0 {
+		fp = fmt.Sprintf("%s:%s:%s:%d", name, sumHex, opt.RestartSourceJobID, opt.RestartTargetLine)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if r, ok, err := c.store.request("prepare", key, fp); ok || err != nil {
@@ -179,19 +218,21 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 	c.cacheFileContent(sumHex, data)
 	resultJSON, _ := json.Marshal(File{Path: remotePath, SHA256: sumHex, Bytes: len(data), Verified: true})
 	job := Record{
-		ID:               newID(),
-		Kind:             "job",
-		State:            "ready",
-		Name:             name,
-		File:             remotePath,
-		RequiredTools:    requiredTools,
-		TotalLines:       totalLines,
-		EstimatedSeconds: estimatedSeconds,
-		ToolSchedule:     toolSchedule,
-		SHA256:           sumHex,
-		Result:           resultJSON,
-		RequestedAction:  "prepare",
-		Observations:     []Observation{{At: time.Now().UTC(), State: "ready", Detail: "stored in CNCdeck database"}},
+		ID:                 newID(),
+		Kind:               "job",
+		State:              "ready",
+		Name:               name,
+		File:               remotePath,
+		RequiredTools:      requiredTools,
+		TotalLines:         totalLines,
+		EstimatedSeconds:   estimatedSeconds,
+		ToolSchedule:       toolSchedule,
+		RestartSourceJobID: opt.RestartSourceJobID,
+		RestartTargetLine:  opt.RestartTargetLine,
+		SHA256:             sumHex,
+		Result:             resultJSON,
+		RequestedAction:    "prepare",
+		Observations:       []Observation{{At: time.Now().UTC(), State: "ready", Detail: "stored in CNCdeck database"}},
 	}
 	op := Record{
 		ID:              newID(),
@@ -350,6 +391,7 @@ func (c *Controller) startJob(id, key, review string, confirmed, requireReview b
 			released = true
 			c.mu.Lock()
 			c.machiningJob = false
+			c.jobPlaying = false
 			c.mu.Unlock()
 			c.release()
 		}
@@ -358,10 +400,8 @@ func (c *Controller) startJob(id, key, review string, confirmed, requireReview b
 		if err != nil {
 			state := outcome(err)
 			jobState := state
-			if planned != nil {
-				if operation, e := c.Record(op.ID); e == nil && operation.State == "accepted" {
-					jobState = "ready" // No play command was sent.
-				}
+			if operation, e := c.Record(op.ID); e == nil && operation.State == "accepted" {
+				jobState = "ready" // No play command was sent.
 			}
 			release()
 			_ = c.transition(job.ID, jobState, err.Error(), nil)
@@ -406,11 +446,12 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	}
 	if planned != nil {
 		c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{Stage: "checking_setup", Bytes: len(data), TotalBytes: len(data), Percent: 94})
-		current, err := c.inspectJob(c.ctx, job, data)
+		current, err := c.inspectJob(c.ctx, job, data, JobReviewOptions{AllowStockRapidOverride: planned.StockRapidOverridden})
 		if err != nil {
 			return err
 		}
-		if !sameJobReview(*planned, current) || time.Now().After(planned.Expires) {
+		// planned.Expires was already checked at StartReviewedJob entry before SD staging.
+		if !sameJobReview(*planned, current) {
 			return errors.New("machine, tool or setup changed; review the job again")
 		}
 	}
@@ -428,7 +469,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 				return ErrDisconnected
 			}
 			r := c.session.snapshot().Report
-			if r == nil || len(r.Machine) < 3 || len(r.Tool) < 3 || workspace.Vec3(r.Machine[:3]) != planned.position ||
+			if r == nil || len(r.Machine) < 3 || len(r.Tool) < 3 || !nearVec3(workspace.Vec3(r.Machine[:3]), planned.position, 0.005) ||
 				r.Tool[0] != float64(planned.Tool) || !nearFloat(r.Tool[1], planned.TLO, .002) {
 				return errors.New("position or cutter changed before start")
 			}
@@ -437,6 +478,9 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 		if err := c.transition(op.ID, "transmitting", "start will not be retried", nil); err != nil {
 			return err
 		}
+		c.mu.Lock()
+		c.jobPlaying = true
+		c.mu.Unlock()
 		if err := c.dispatch(ctx, t, playJob, job.File); err != nil {
 			return err
 		}
@@ -449,13 +493,15 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	if err = c.transition(op.ID, "accepted_by_firmware", "Playing report received; awaiting observed execution", nil); err != nil {
 		return err
 	}
-	startDeadline := time.Now().Add(c.cfg.Timeout)
-	startedAt := time.Now()
+	startDeadline := time.Now().Add(max(20*time.Second, c.cfg.Timeout))
 	seenRunning := false
 	vacuumStarted := false
 	resumeVacuumPending := false
 	toolWaitTarget := 0
+	pendingToolTLOCheck := 0
 	disconnected := false
+	toolCutSeconds := map[int]float64{}
+	var lastCutAt time.Time
 	var postToolWaitUntil time.Time
 	var runMaterial string
 	if setup, setupErr := c.Workspace(); setupErr == nil {
@@ -483,9 +529,11 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			release()
 			return c.transition(op.ID, current.State, current.Error, nil)
 		}
+		inToolProbeWindow := current.State == "tool_change_wait" || (!postToolWaitUntil.IsZero() && time.Now().Before(postToolWaitUntil))
 		if c.session.snapshot().Generation != generation || !c.session.snapshot().Connected {
+			lastCutAt = time.Time{}
 			if seenRunning && c.cfg.Timeout >= 2*time.Second {
-				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx); ok {
+				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx, inToolProbeWindow); ok {
 					generation = nextGen
 					_ = c.transition(job.ID, current.State, "reconnected to active machine job", nil)
 					continue
@@ -494,11 +542,11 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			disconnected = true
 			return ErrDisconnected
 		}
-		inToolProbeWindow := current.State == "tool_change_wait" || (!postToolWaitUntil.IsZero() && time.Now().Before(postToolWaitUntil))
 		status, err := c.jobStatusRefresh(c.ctx, generation, seenRunning, inToolProbeWindow)
 		if err != nil {
+			lastCutAt = time.Time{}
 			if seenRunning && c.cfg.Timeout >= 2*time.Second && errors.Is(err, ErrDisconnected) {
-				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx); ok {
+				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx, inToolProbeWindow); ok {
 					generation = nextGen
 					_ = c.transition(job.ID, current.State, "reconnected to active machine job", nil)
 					continue
@@ -510,8 +558,9 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			return err
 		}
 		if status.Generation != generation {
+			lastCutAt = time.Time{}
 			if seenRunning && c.cfg.Timeout >= 2*time.Second {
-				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx); ok {
+				if nextGen, ok := c.waitForActiveJobReconnect(c.ctx, inToolProbeWindow); ok {
 					generation = nextGen
 					_ = c.transition(job.ID, current.State, "reconnected to active machine job", nil)
 					continue
@@ -525,8 +574,32 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 		}
 		state := status.Report.State
 		if state == "Alarm" {
+			lastCutAt = time.Time{}
+			resumeVacuumPending = false
 			_ = c.transition(job.ID, "halted", "alarm observed; position trust unknown", nil)
 			return c.transition(op.ID, "halted", "alarm observed; position trust unknown", nil)
+		}
+		now := time.Now()
+		if state == "Run" && len(status.Report.Spindle) > 0 && status.Report.Spindle[0] > 0 {
+			if !lastCutAt.IsZero() {
+				dt := now.Sub(lastCutAt).Seconds()
+				if dt > 0 && dt < 30 {
+					activeTool := 0
+					if len(status.Report.Tool) >= 1 && status.Report.Tool[0] > 0 {
+						activeTool = int(status.Report.Tool[0])
+					} else if planned != nil && planned.Tool > 0 {
+						activeTool = planned.Tool
+					} else if len(job.RequiredTools) == 1 {
+						activeTool = job.RequiredTools[0]
+					}
+					if activeTool > 0 {
+						toolCutSeconds[activeTool] += dt
+					}
+				}
+			}
+			lastCutAt = now
+		} else {
+			lastCutAt = time.Time{}
 		}
 		switch state {
 		case "Run":
@@ -547,10 +620,13 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 					resumeVacuumPending = true
 				}
 			}
+			if pendingToolTLOCheck > 0 && len(status.Report.Tool) >= 2 && int(status.Report.Tool[0]) == pendingToolTLOCheck {
+				c.checkAndRecordToolTLO(pendingToolTLOCheck, status.Report.Tool[1])
+				pendingToolTLOCheck = 0
+			}
 			if resumeVacuumPending {
 				spindleSpinning := len(status.Report.Spindle) > 0 && status.Report.Spindle[0] > 0
-				toolSwapped := toolWaitTarget > 0 && len(status.Report.Tool) >= 1 && int(status.Report.Tool[0]) == toolWaitTarget
-				if spindleSpinning || (toolSwapped && c.cfg.Timeout < 2*time.Second) || (!postToolWaitUntil.IsZero() && time.Now().After(postToolWaitUntil)) {
+				if spindleSpinning {
 					resumeVacuumPending = false
 					c.VacuumOnJobResume(c.ctx)
 				}
@@ -561,6 +637,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 			resumeVacuumPending = false
 			if len(status.Report.Tool) >= 3 && status.Report.Tool[2] > 0 {
 				toolWaitTarget = int(status.Report.Tool[2])
+				pendingToolTLOCheck = toolWaitTarget
 			}
 			if current.State != "tool_change_wait" {
 				if vacuumStarted {
@@ -570,6 +647,7 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 				_ = c.transition(job.ID, "tool_change_wait", "manual tool change required", nil)
 			}
 		case "Pause", "Hold", "Wait":
+			resumeVacuumPending = false
 			if current.State != "paused" && current.State != "cancel_requested" {
 				_ = c.transition(job.ID, "paused", state+" observed", nil)
 			}
@@ -581,20 +659,15 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 				continue
 			}
 			if seenRunning && current.State != "cancel_requested" {
+				resumeVacuumPending = false
 				finished, err := c.confirmJobEnd(generation)
 				if err != nil {
 					return err
 				}
 				if finished {
-					elapsed := time.Since(startedAt).Seconds()
-					if elapsed > 0 {
-						if len(job.RequiredTools) > 0 {
-							perTool := elapsed / float64(len(job.RequiredTools))
-							for _, toolNum := range job.RequiredTools {
-								_ = c.RecordToolUsage(toolNum, perTool)
-							}
-						} else if planned != nil && planned.Tool > 0 {
-							_ = c.RecordToolUsage(planned.Tool, elapsed)
+					for toolNum, secs := range toolCutSeconds {
+						if secs > 0 {
+							_ = c.RecordToolUsage(toolNum, secs)
 						}
 					}
 					release()
@@ -609,15 +682,15 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	}
 }
 
-// waitForActiveJobReconnect waits up to 15 seconds for a transient TCP drop to
-// recover when an SD-card job is already running, and confirms via live status
-// that the controller is still executing (Run/Tool/Pause/Hold/Wait).
-func (c *Controller) waitForActiveJobReconnect(ctx context.Context) (uint64, bool) {
-	deadline := time.Now().Add(15 * time.Second)
+// waitForActiveJobReconnect waits up to 60 seconds for a transient TCP drop to
+// recover when an SD-card job is already running, retrying across transient
+// Idle/Home/disconnected frames until live status confirms active execution.
+func (c *Controller) waitForActiveJobReconnect(ctx context.Context, inToolProbeWindow bool) (uint64, bool) {
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		snap := c.session.snapshot()
 		if snap.Connected && snap.Generation > 0 {
-			st, err := c.jobStatusRefresh(ctx, snap.Generation, true, false)
+			st, err := c.jobStatusRefresh(ctx, snap.Generation, true, inToolProbeWindow)
 			if err == nil && st.Connected && st.Report != nil && !st.Stale {
 				switch st.Report.State {
 				case "Run", "Tool", "Pause", "Hold", "Wait":
@@ -626,8 +699,7 @@ func (c *Controller) waitForActiveJobReconnect(ctx context.Context) (uint64, boo
 					if len(st.Report.Progress) >= 4 && st.Report.Progress[3] == 1 {
 						return st.Generation, true
 					}
-					return 0, false
-				default:
+				case "Alarm":
 					return 0, false
 				}
 			}
@@ -840,7 +912,11 @@ func (c *Controller) JobAction(ctx context.Context, id, action string) (Record, 
 			return Record{}, err
 		}
 	}
-	ctx, cancel := c.timeout(ctx)
+	txTimeout := c.cfg.Timeout
+	if action == "cancel" {
+		txTimeout = max(25*time.Second, c.cfg.Timeout+20*time.Second)
+	}
+	ctx, cancel := context.WithTimeout(ctx, txTimeout)
 	defer cancel()
 	epoch := c.haltEpoch.Load()
 	err = c.session.transaction(ctx, func(t *transaction) error {
@@ -848,14 +924,14 @@ func (c *Controller) JobAction(ctx context.Context, id, action string) (Record, 
 		if t.haltEpoch != epoch {
 			return ErrHalted
 		}
-		if err := c.dispatch(ctx, t, op, ""); err != nil {
+		if err := c.dispatch(t.ctx, t, op, ""); err != nil {
 			return err
 		}
 		if _, err := readText(t, func(line string) bool { return line == match }); err != nil {
 			return err
 		}
 		if action == "cancel" {
-			return c.fresh(t)
+			return c.waitCancelIdle(t, 20*time.Second)
 		}
 		return nil
 	})
@@ -868,6 +944,52 @@ func (c *Controller) JobAction(ctx context.Context, id, action string) (Record, 
 		return Record{}, err
 	}
 	return c.Record(id)
+}
+
+func (c *Controller) waitCancelIdle(t *transaction, limit time.Duration) error {
+	deadline := time.Now().Add(limit)
+	for {
+		if err := c.dispatch(t.ctx, t, queryStatus, ""); err != nil {
+			return err
+		}
+		var report *protocol.Report
+		for report == nil {
+			f, err := t.next()
+			if err != nil {
+				return err
+			}
+			if f.Type == protocol.Status {
+				r, e := protocol.ParseReport(string(f.Data))
+				if e != nil {
+					return e
+				}
+				report = &r
+			}
+		}
+		if report.State == "Alarm" {
+			return errors.New("machine entered Alarm during cancel")
+		}
+		spindleStopped := len(report.Spindle) > 0 && report.Spindle[0] == 0
+		if c.cfg.Capability == Simulation && len(report.Spindle) == 0 {
+			spindleStopped = true
+		}
+		if report.State == "Idle" && spindleStopped {
+			s := c.session.snapshot()
+			if !s.Stale && s.Generation == t.generation {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("machine did not return to Idle with spindle stopped after abort (state=%s): %w", report.State, context.DeadlineExceeded)
+		}
+		select {
+		case <-t.stop:
+			return ErrHalted
+		case <-t.ctx.Done():
+			return t.ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 }
 func (c *Controller) Command(ctx context.Context, command string) (map[string]any, error) {
 	if err := c.authorize(rawCommand); err != nil {

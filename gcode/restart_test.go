@@ -329,3 +329,338 @@ func TestBuildRestartProgramRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildRestartProgramOpBoundariesAfterM6AndG53(t *testing.T) {
+	// Multi-op program with M6 tool change and G53 park between operations.
+	src := strings.Join([]string{
+		"G21 G90 G17 G54", // 1
+		"T11",             // 2
+		"M3 S12000",       // 3
+		"G0 Z15",          // 4
+		"G0 X10 Y10",      // 5
+		"G1 Z-2 F150",     // 6
+		"G1 X30 Y10 F400", // 7
+		"G0 Z15",          // 8
+		"M5",              // 9
+		"G53 G0 Z-2",      // 10
+		"M6 T1",           // 11
+		"(Op 2: Contour)", // 12
+		"M3 S12000",       // 13
+		"G0 Z15",          // 14
+		"G0 X20 Y30",      // 15
+		"G1 Z-2 F150",     // 16
+		"G1 X40 Y30 F400", // 17
+		"G0 Z15",          // 18
+		"M5",              // 19
+		"M30",             // 20
+	}, "\n")
+
+	for _, tc := range []struct {
+		name      string
+		line      int
+		wantTool1 bool
+		wantM3    bool
+	}{
+		{"comment right after M6 T1", 12, true, false},
+		{"M3 right after M6 T1", 13, true, false},
+		{"G0 Z15 retract right after M6 T1 + M3", 14, true, true},
+		{"explicit absolute XY right after M6 T1", 15, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := BuildRestartProgram([]byte(src), tc.line, 12.0, 150.0)
+			if err != nil {
+				t.Fatalf("BuildRestartProgram(line %d) failed: %v", tc.line, err)
+			}
+			for _, cmd := range plan.LeadInCommands {
+				if strings.HasPrefix(cmd, "G0 X") || strings.HasPrefix(cmd, "G1 Z") {
+					t.Fatalf("unexpected XY/plunge lead-in %q at op boundary line %d:\n%v", cmd, tc.line, plan.LeadInCommands)
+				}
+			}
+			hasTool1 := false
+			hasM3 := false
+			for _, cmd := range plan.LeadInCommands {
+				if cmd == "T1" {
+					hasTool1 = true
+				}
+				if strings.HasPrefix(cmd, "M3") {
+					hasM3 = true
+				}
+			}
+			if hasTool1 != tc.wantTool1 {
+				t.Fatalf("lead-in T1=%v, want %v; lead-in=%v", hasTool1, tc.wantTool1, plan.LeadInCommands)
+			}
+			if hasM3 != tc.wantM3 {
+				t.Fatalf("lead-in M3=%v, want %v; lead-in=%v", hasM3, tc.wantM3, plan.LeadInCommands)
+			}
+			rep, err := Inspect([]byte(plan.Program), fullInspectSetup())
+			if err != nil {
+				t.Fatalf("Inspect failed: %v", err)
+			}
+			if !rep.GeometryComplete || len(rep.Issues) != 0 {
+				t.Fatalf("restart program failed Inspect: complete=%v issues=%+v\nProgram:\n%s", rep.GeometryComplete, rep.Issues, plan.Program)
+			}
+		})
+	}
+
+	// Restart at comment line right after G53 park (before M6 T1).
+	srcG53 := strings.Join([]string{
+		"G21 G90 G17 G54",
+		"T11",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-2 F150",
+		"M5",
+		"G53 G0 X-5 Y-5",
+		"G53 G0 Z-2",
+		"(Post-park Op 2)", // line 10
+		"M6 T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X20 Y30",
+		"G1 Z-2 F150",
+		"G0 Z15",
+		"M5",
+		"M30",
+	}, "\n")
+	planPark, err := BuildRestartProgram([]byte(srcG53), 10, 12.0, 150.0)
+	if err != nil {
+		t.Fatalf("BuildRestartProgram after G53 park failed: %v", err)
+	}
+	for _, cmd := range planPark.LeadInCommands {
+		if strings.HasPrefix(cmd, "G0 X") || strings.HasPrefix(cmd, "G1 Z") || cmd == "T11" || strings.HasPrefix(cmd, "M3") {
+			t.Fatalf("unexpected lead-in command %q before M6 T1 after G53 park: %v", cmd, planPark.LeadInCommands)
+		}
+	}
+	sMulti := fullInspectSetup()
+	sMulti.AllowMultiTool = true
+	repPark, err := Inspect([]byte(planPark.Program), sMulti)
+	if err != nil || !repPark.GeometryComplete {
+		t.Fatalf("post-G53 restart program failed Inspect: err=%v complete=%v issues=%+v\n%s", err, repPark.GeometryComplete, repPark.Issues, planPark.Program)
+	}
+}
+
+func TestBuildRestartProgramAtM6DoesNotPlungePreviousTool(t *testing.T) {
+	// Even if previous tool T1 last cut at Z=-2 (below clearance), restarting at M6 T2
+	// or M5 before M6 T2 must emit ONLY safe Z retract + modal header without plunging T1.
+	src := strings.Join([]string{
+		"G21 G90 G17 G54", // 1
+		"T1",              // 2
+		"M3 S12000",       // 3
+		"G0 Z15",          // 4
+		"G0 X10 Y10",      // 5
+		"G1 Z-2 F150",     // 6
+		"G1 X30 Y10 F400", // 7
+		"M5",              // 8
+		"(Op 2: Tool 2)",  // 9
+		"M6 T2",           // 10
+		"M3 S18000",       // 11
+		"G0 Z15",          // 12
+		"G0 X50 Y40",      // 13
+		"G1 Z-4 F200",     // 14
+		"G0 Z15",          // 15
+		"M5",              // 16
+		"M30",             // 17
+	}, "\n")
+
+	sMulti := fullInspectSetup()
+	sMulti.AllowMultiTool = true
+
+	for _, line := range []int{8, 9, 10} {
+		plan, err := BuildRestartProgram([]byte(src), line, 12.0, 150.0)
+		if err != nil {
+			t.Fatalf("BuildRestartProgram(line %d) failed: %v", line, err)
+		}
+		wantLeadIn := []string{
+			fmt.Sprintf("(CNCdeck safe restart from line %d)", line),
+			"G21 G90 G17 G54",
+			"G0 Z12",
+		}
+		if len(plan.LeadInCommands) != len(wantLeadIn) {
+			t.Fatalf("line %d lead-in = %v, want %v", line, plan.LeadInCommands, wantLeadIn)
+		}
+		for i := range wantLeadIn {
+			if plan.LeadInCommands[i] != wantLeadIn[i] {
+				t.Fatalf("line %d lead-in[%d] = %q, want %q", line, i, plan.LeadInCommands[i], wantLeadIn[i])
+			}
+		}
+		rep, err := Inspect([]byte(plan.Program), sMulti)
+		if err != nil || !rep.GeometryComplete {
+			t.Fatalf("line %d restart failed Inspect: err=%v complete=%v issues=%+v\n%s", line, err, rep.GeometryComplete, rep.Issues, plan.Program)
+		}
+	}
+}
+
+func TestBuildRestartProgramSpindleM5AndRetractNeverPlunge(t *testing.T) {
+	// Spindle stopped (M5) while tool is at Z=-2 (below clearance Z=12).
+	srcStopped := strings.Join([]string{
+		"G21 G90 G17 G54", // 1
+		"T1",              // 2
+		"M3 S12000",       // 3
+		"G0 Z15",          // 4
+		"G0 X10 Y10",      // 5
+		"G1 Z-2 F150",     // 6
+		"G1 X30 Y10 F400", // 7
+		"M5",              // 8
+		"G0 Z15",          // 9
+		"M30",             // 10
+	}, "\n")
+
+	for _, line := range []int{9, 10} {
+		plan, err := BuildRestartProgram([]byte(srcStopped), line, 12.0, 150.0)
+		if err != nil {
+			t.Fatalf("BuildRestartProgram(line %d) failed: %v", line, err)
+		}
+		for _, cmd := range plan.LeadInCommands {
+			if strings.HasPrefix(cmd, "G0 X") || strings.HasPrefix(cmd, "G1 Z") || strings.HasPrefix(cmd, "M3") || strings.HasPrefix(cmd, "G4") {
+				t.Fatalf("line %d emitted hazardous lead-in %q while spindle is M5: %v", line, cmd, plan.LeadInCommands)
+			}
+		}
+		rep, err := Inspect([]byte(plan.Program), fullInspectSetup())
+		if err != nil || !rep.GeometryComplete || len(rep.Issues) != 0 {
+			t.Fatalf("line %d restart failed Inspect: err=%v complete=%v issues=%+v\n%s", line, err, rep.GeometryComplete, rep.Issues, plan.Program)
+		}
+	}
+
+	// Even if a cutting line appears after M5 while Z=-2 < clearanceZ=12,
+	// restart must NOT emit a G1 Z-2 plunge with a stopped spindle.
+	srcCutAfterM5 := strings.Join([]string{
+		"G21 G90 G17 G54",
+		"T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-2 F150",
+		"M5",
+		"G1 X30 Y10 F400", // line 8 with stopped spindle and resumeZ=-2 < clearanceZ=12
+		"G0 Z15",
+		"M30",
+	}, "\n")
+	planM5Cut, err := BuildRestartProgram([]byte(srcCutAfterM5), 8, 12.0, 150.0)
+	if err != nil {
+		t.Fatalf("BuildRestartProgram(line 8) failed: %v", err)
+	}
+	for _, cmd := range planM5Cut.LeadInCommands {
+		if strings.HasPrefix(cmd, "G0 X") || strings.HasPrefix(cmd, "G1 Z") {
+			t.Fatalf("plunge/XY lead-in %q emitted while spindle is M5: %v", cmd, planM5Cut.LeadInCommands)
+		}
+	}
+
+	// Restart at an above-clearance retract move (G0 Z15 >= clearanceZ=12) while spindle is M3
+	// must NOT plunge down to Z=-2 only to immediately retract to Z=15.
+	srcRetract := strings.Join([]string{
+		"G21 G90 G17 G54",
+		"T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-2 F150",
+		"G1 X30 Y10 F400",
+		"G0 Z15", // line 8: retract >= clearanceZ=12 before second pocket
+		"G0 X50 Y50",
+		"G1 Z-2 F150",
+		"G1 X70 Y50 F400",
+		"G0 Z15",
+		"M5",
+		"M30",
+	}, "\n")
+	planRetract, err := BuildRestartProgram([]byte(srcRetract), 8, 12.0, 150.0)
+	if err != nil {
+		t.Fatalf("BuildRestartProgram(retract line 8) failed: %v", err)
+	}
+	for _, cmd := range planRetract.LeadInCommands {
+		if strings.HasPrefix(cmd, "G0 X") || strings.HasPrefix(cmd, "G1 Z") {
+			t.Fatalf("retract line 8 unexpectedly plunged: %q in %v", cmd, planRetract.LeadInCommands)
+		}
+	}
+	// Because pocket 2 follows without another M3, spindle M3 must still be restored.
+	if !strings.Contains(planRetract.Program, "M3 S12000\nG4 P2") {
+		t.Fatalf("expected spindle M3 S12000 + G4 P2 restored for continuing pocket:\n%s", planRetract.Program)
+	}
+	repRet, err := Inspect([]byte(planRetract.Program), fullInspectSetup())
+	if err != nil || !repRet.GeometryComplete || len(repRet.Issues) != 0 {
+		t.Fatalf("retract restart failed Inspect: err=%v complete=%v issues=%+v\n%s", err, repRet.GeometryComplete, repRet.Issues, planRetract.Program)
+	}
+}
+
+func TestBuildRestartProgramModalArcInjectionPassesInspect(t *testing.T) {
+	cases := []struct {
+		name        string
+		src         []string
+		targetLine  int
+		wantContain string
+	}{
+		{
+			name: "modal G2 arc directly on target line",
+			src: []string{
+				"G21 G90 G17 G54",
+				"T1",
+				"M3 S12000",
+				"G0 X0 Y0 Z5",
+				"G1 Z-1 F150",
+				"G2 X10 Y0 I5 J0 F500",
+				"X20 Y0 I5 J0", // line 7: relies on modal G2
+				"X30 Y0 I5 J0", // line 8: also relies on modal G2
+				"G0 Z10",
+				"M5",
+				"M30",
+			},
+			targetLine:  7,
+			wantContain: "\nG2 X20 Y0 I5 J0\nX30 Y0 I5 J0\n",
+		},
+		{
+			name: "modal G3 arc after comment and N line number",
+			src: []string{
+				"G21 G90 G17 G54",
+				"T1",
+				"M3 S12000",
+				"G0 X0 Y0 Z5",
+				"G1 Z-1 F150",
+				"G3 X10 Y0 I5 J0 F500",
+				"(second CCW arc)", // line 7: comment before modal G3 line
+				"N100 X20 Y0 I5 J0",
+				"G0 Z10",
+				"M5",
+				"M30",
+			},
+			targetLine:  7,
+			wantContain: "\n(second CCW arc)\nN100 G3 X20 Y0 I5 J0\n",
+		},
+		{
+			name: "modal G3 full-circle I/J only",
+			src: []string{
+				"G21 G90 G17 G54",
+				"T1",
+				"M3 S12000",
+				"G0 X10 Y0 Z5",
+				"G1 Z-1 F150",
+				"G3 I-10 J0 F400",
+				"I-10 J0", // line 7: full-circle modal G3
+				"G0 Z10",
+				"M5",
+				"M30",
+			},
+			targetLine:  7,
+			wantContain: "\nG3 I-10 J0\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := BuildRestartProgram([]byte(strings.Join(tc.src, "\n")), tc.targetLine, 10.0, 150.0)
+			if err != nil {
+				t.Fatalf("BuildRestartProgram failed: %v", err)
+			}
+			if !strings.Contains(plan.Program, tc.wantContain) {
+				t.Fatalf("expected program to contain %q, got:\n%s", tc.wantContain, plan.Program)
+			}
+			rep, err := Inspect([]byte(plan.Program), fullInspectSetup())
+			if err != nil {
+				t.Fatalf("Inspect returned error: %v", err)
+			}
+			if !rep.GeometryComplete || len(rep.Issues) != 0 {
+				t.Fatalf("modal arc restart failed Inspect: complete=%v issues=%+v\nProgram:\n%s", rep.GeometryComplete, rep.Issues, plan.Program)
+			}
+		})
+	}
+}

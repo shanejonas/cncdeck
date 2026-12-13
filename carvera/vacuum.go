@@ -275,11 +275,26 @@ func (c *Controller) VacuumStatus(ctx context.Context) (VacuumStatus, error) {
 
 	cachedEXT, cachedGen := rt.getLastEXTWithGen()
 	snap := c.session.snapshot()
-	machineBusy := len(c.owner) > 0 || (snap.Report != nil && snap.Report.State != "Idle" && snap.Report.State != "Alarm")
-	// Never poll console "diagnose" while a job/operation is active, and reuse
-	// the cached EXT state for the current connection generation (SetEXTLive
-	// keeps the cache current whenever CNCdeck toggles EXT).
-	if !snap.Connected || machineBusy || (cachedEXT != nil && cachedGen == snap.Generation) {
+	// Never poll console "diagnose" while a job/operation owns the controller,
+	// immediately post-reconnect before fresh status arrives, or in any state
+	// other than Idle/Alarm; reuse the cached EXT state.
+	if !snap.Connected || len(c.owner) > 0 || (cachedEXT != nil && cachedGen == snap.Generation) {
+		status.EXTOn = cachedEXT
+		return status, nil
+	}
+	if snap.Report == nil {
+		if snap.Generation > 1 || cachedEXT != nil {
+			status.EXTOn = cachedEXT
+			return status, nil
+		}
+		refreshed, rerr := c.Refresh(ctx)
+		if rerr != nil || !refreshed.Connected || refreshed.Stale || refreshed.Report == nil {
+			status.EXTOn = cachedEXT
+			return status, nil
+		}
+		snap = refreshed.Snapshot
+	}
+	if snap.Stale || snap.Report == nil || (snap.Report.State != "Idle" && snap.Report.State != "Alarm") {
 		status.EXTOn = cachedEXT
 		return status, nil
 	}
@@ -517,9 +532,10 @@ func (c *Controller) startVacuumCooldown(d time.Duration) {
 			if c.ctx.Err() != nil {
 				return
 			}
-			// Never turn off dust extraction while the spindle is actively cutting.
+			// Never turn off dust extraction while another operation owns the
+			// controller, while disconnected, or in any state other than Idle.
 			snap := c.session.snapshot()
-			if snap.Connected && snap.Report != nil && snap.Report.State == "Run" {
+			if len(c.owner) > 0 || !snap.Connected || snap.Report == nil || snap.Report.State != "Idle" {
 				return
 			}
 			_, _ = c.SetEXTLive(c.ctx, false)
