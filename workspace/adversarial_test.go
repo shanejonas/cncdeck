@@ -231,3 +231,43 @@ M30
 		t.Fatalf("expected fastest_safe CycleTimeSec (%.1f) <= mirror_quiet (%.1f)", fast.CycleTimeSec, quiet.CycleTimeSec)
 	}
 }
+
+func TestGauntletMidJobRestartSupportsG55(t *testing.T) {
+	setup := testSimSetup(64, 76.5, 25)
+
+	prog := []byte(strings.Join([]string{
+		"G90 G21 G17 G55",
+		"G0 Z15.000",
+		"M6 T11",
+		"M3 S12000",
+		"G0 X-20 Y-20 Z15.000",
+		"G1 X-20 Y-20 Z-0.400 F200",
+		"G1 X20 Y-20 Z-0.400 F500",
+		"G1 X20 Y-17 Z-0.400 F500",
+		"G1 X-20 Y-17 Z-0.400 F500",
+		"G0 Z15.000",
+		"M5",
+		"M30",
+	}, "\n"))
+
+	sc, err := RunPreFlightGauntlet(setup, prog, GauntletOptions{
+		Material:       "aluminum_6061",
+		ResolutionMM:   0.75,
+		RestartSamples: 2,
+		Tools: map[int]CutTool{
+			11: {Number: 11, Kind: "endmill", DiameterMM: 6.35, FluteLengthMM: 19.05, StickoutMM: 29.8, Flutes: 1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunPreFlightGauntlet: %v", err)
+	}
+	for _, s := range sc.Scenarios {
+		if s.Name == "mid_job_restart_gauntlet" {
+			if !s.Passed {
+				t.Fatalf("mid_job_restart_gauntlet failed on G55 program: %s (%v)", s.Summary, s.CriticalWarnings)
+			}
+			return
+		}
+	}
+	t.Fatal("mid_job_restart_gauntlet scenario missing")
+}

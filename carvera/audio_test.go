@@ -526,8 +526,9 @@ func TestAudioAcousticRPMClippingAndOverload(t *testing.T) {
 		}
 	}
 
-	// 3. Condition (b): rolling fundamental-band baseline + >= +4 dB surge + >= 10% clipping triggers overload
-	//    even when fundamental remains right at 200 Hz (12,000 RPM, 0% droop).
+	// 3. Condition (b): rolling fundamental-band baseline + sustained >= +9 dB surge + >= 25% clipping
+	//    triggers overload after 4 frames even when fundamental stays at 200 Hz, while a single transient
+	//    frame or moderate +5 dB entry does not spam false alerts.
 	c2 := openAudioTestController(t, Config{})
 	c2.audio.mu.Lock()
 	c2.audio.backend = "file"
@@ -548,7 +549,7 @@ func TestAudioAcousticRPMClippingAndOverload(t *testing.T) {
 		t.Fatal("expected no overload during normal 200 Hz cutting baseline")
 	}
 
-	// +12 dB clipped surge at 200 Hz (> +4 dB above baseline and > 10% clipping).
+	// +12 dB clipped surge at 200 Hz (> +9 dB above baseline and > 25% clipping).
 	surge200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
 		{hz: 200.0, amp: 1.40},
 	})
@@ -559,10 +560,18 @@ func TestAudioAcousticRPMClippingAndOverload(t *testing.T) {
 			surge200[i] = -1.0
 		}
 	}
+	// Single transient frame must NOT trip acoustic overload.
 	dsp.processWindow(context.Background(), surge200, t0.Add(5*64*time.Millisecond))
+	if c2.AudioStatus(context.Background()).AcousticOverload {
+		t.Fatal("expected single clipped surge frame not to trip AcousticOverload")
+	}
+	// 3 more consecutive frames (4 total = ~256 ms) must trip AcousticOverload.
+	for i := 6; i <= 8; i++ {
+		dsp.processWindow(context.Background(), surge200, t0.Add(time.Duration(i)*64*time.Millisecond))
+	}
 	st2 := c2.AudioStatus(context.Background())
-	if !st2.MicClipping || !st2.AcousticOverload || st2.ClipPct < 10.0 {
-		t.Fatalf("expected MicClipping + AcousticOverload on +4 dB clipped surge, got %+v", st2)
+	if !st2.MicClipping || !st2.AcousticOverload || st2.ClipPct < 25.0 {
+		t.Fatalf("expected MicClipping + AcousticOverload after 4 sustained surge frames, got %+v", st2)
 	}
 	wg.Wait()
 }

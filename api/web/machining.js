@@ -44,13 +44,14 @@ export function toolShortLabel(tool, toolLibrary = null) {
   return 'T' + tool;
 }
 
-export function toolProgress(cutter, allowHalt = true, toolLibrary = null) {
+export function toolProgress(cutter, allowHalt = true, toolLibrary = null, confirming = false) {
   const halt = allowHalt ? '<button class="danger" data-action="halt-machining">Halt</button>' : '';
   if (cutter?.state === 'tool_change_wait') {
     const target = cutter.result?.tool;
     const probe = isProbeTool(target);
     const label = target != null ? toolName(target, toolLibrary) : 'the requested tool';
-    return `<p role="status">Install <strong>${esc(label)}</strong>, then confirm below or press the button on the mill.</p><div class="actions"><button data-action="finish-cutter">${probe?'Probe installed':'Cutter installed'}</button>${halt}</div>`;
+    const btnText = confirming ? 'Confirming & probing TLO…' : (probe ? 'Probe installed' : 'Cutter installed');
+    return `<p role="status">Install <strong>${esc(label)}</strong>, then confirm below or press the button on the mill.</p><div class="actions"><button data-action="finish-cutter" ${confirming ? 'disabled' : ''}>${esc(btnText)}</button>${halt}</div>`;
   }
   if (cutter?.state === 'running') return `<p role="status">Preparing tool…</p>${halt}`;
   return '';

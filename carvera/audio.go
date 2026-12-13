@@ -1187,9 +1187,11 @@ type dspState struct {
 	silentFrames        int
 	warnedSilent        bool
 	droopFrames         int
+	clipSurgeFrames     int
 	fundBandBaselineDB  float64
 	hasFundBandBaseline bool
 	overloadLatched     bool
+	lastOverloadAlertAt time.Time
 }
 
 const (
@@ -1286,7 +1288,7 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 				acousticRPMDroopPct = math.Round(((targetRPM-acousticRPM)/targetRPM)*1000) / 10
 			}
 		}
-		if hasEst && acousticRPMDroopPct >= 10.0 {
+		if hasEst && acousticRPMDroopPct >= 12.0 {
 			d.droopFrames++
 		} else {
 			d.droopFrames = 0
@@ -1302,12 +1304,18 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 			}
 		}
 
-		droopOverload := d.droopFrames >= 2
 		bandSurgeDB := 0.0
 		if d.hasFundBandBaseline {
 			bandSurgeDB = bandRMSdB - d.fundBandBaselineDB
 		}
-		clipSurgeOverload := clipPct >= 10.0 && d.hasFundBandBaseline && bandSurgeDB >= 4.0
+		if clipPct >= 25.0 && d.hasFundBandBaseline && bandSurgeDB >= 9.0 {
+			d.clipSurgeFrames++
+		} else {
+			d.clipSurgeFrames = 0
+		}
+
+		droopOverload := d.droopFrames >= 3
+		clipSurgeOverload := d.clipSurgeFrames >= 4
 		acousticOverload = droopOverload || clipSurgeOverload
 		if acousticOverload {
 			switch {
@@ -1323,19 +1331,21 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 				)
 			default:
 				overloadMsg = fmt.Sprintf(
-					"Acoustic overload: microphone clipping hit %.1f%% with +%.1f dB spindle-band RMS surge above cutting baseline",
+					"Acoustic overload: sustained microphone clipping (%.1f%%) with +%.1f dB spindle-band RMS surge above cutting baseline",
 					clipPct, bandSurgeDB,
 				)
 			}
 		}
 	} else {
 		d.droopFrames = 0
+		d.clipSurgeFrames = 0
 		d.overloadLatched = false
 	}
 
 	if acousticOverload && !d.overloadLatched {
 		d.overloadLatched = true
-		if d.am.ctrl != nil {
+		if d.am.ctrl != nil && (d.lastOverloadAlertAt.IsZero() || now.Sub(d.lastOverloadAlertAt) >= 20*time.Second) {
+			d.lastOverloadAlertAt = now
 			d.am.ctrl.RecordExternalWatchdogAlert("acoustic_overload", "critical", overloadMsg)
 		}
 	} else if !acousticOverload {

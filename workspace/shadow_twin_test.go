@@ -260,3 +260,27 @@ func TestLiveShadowTwinIgnoresBLDCSpinupSurge(t *testing.T) {
 		t.Fatalf("expected settled cutting sample to enter in_sync, got %+v", st)
 	}
 }
+
+func TestLiveShadowTwinIgnoresSharpToolLighterThanModel(t *testing.T) {
+	twin, cutLine := shadowTestProgramAndTwin(t)
+	t0 := time.Now().UTC()
+
+	// Cutting metal at 10% load when default kc11 predicted ~45% is a sharp cutter,
+	// not a broken tool / air cut (which sits near 0–3.5%).
+	var st ShadowStatus
+	for i := 0; i < 6; i++ {
+		st = twin.Observe(ShadowObservation{
+			At:              t0.Add(time.Duration(i) * time.Second),
+			State:           "Run",
+			LineNumber:      cutLine,
+			SpindleRPM:      12000,
+			TargetRPM:       12000,
+			SpindleLoadPct:  f64Ptr(10.0),
+			AcousticRPM:     12000,
+			FeedOverridePct: 100,
+		})
+	}
+	if st.Status != "in_sync" || st.AnomalyCount != 0 {
+		t.Fatalf("expected 10%% active cutting load to remain in_sync without air-cut anomaly, got %+v", st)
+	}
+}

@@ -647,23 +647,23 @@ func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSo
 func startUSBVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath, backend, spec string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
 	inputArgs := []string{"-loglevel", "error", "-f", backend}
 	if backend == "avfoundation" {
-		inputArgs = append(inputArgs, "-framerate", "30", "-i", spec)
+		inputArgs = append(inputArgs, "-framerate", "30", "-video_size", "1920x1080", "-pixel_format", "uyvy422", "-i", spec)
 	} else {
 		inputArgs = append(inputArgs, "-i", spec)
 	}
 	outputArgs := []string{
 		"-map", "0:v",
 		"-r", fmt.Sprintf("%d", fps),
-		"-vf", "scale='min(1280,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+		"-vf", "scale='min(1920,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
 		"-c:v", "libx264",
 		"-preset", "veryfast",
-		"-crf", "24",
+		"-crf", "20",
 		"-pix_fmt", "yuv420p",
 		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
 		"-y", segPath,
 		"-map", "0:v",
-		"-vf", "fps=2,scale='min(1280,iw)':-2",
-		"-q:v", "4",
+		"-vf", "fps=2,scale='min(1920,iw)':-2",
+		"-q:v", "2",
 		"-update", "1",
 		"-y", latestPath,
 	}
@@ -721,10 +721,10 @@ func startFrameFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, 
 		"-vcodec", "mjpeg",
 		"-framerate", fmt.Sprintf("%d", fps),
 		"-i", "pipe:0",
-		"-vf", "scale='min(1280,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+		"-vf", "scale='min(1920,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
 		"-c:v", "libx264",
 		"-preset", "veryfast",
-		"-crf", "24",
+		"-crf", "20",
 		"-pix_fmt", "yuv420p",
 		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
 		"-y", segPath,

@@ -258,7 +258,7 @@ export function mountSetupProbeInspector(host, ctx) {
           ${calBadge}
         </div>
         <div class="actions">
-          ${toolWaiting ? `<button type="button" data-sp-action="confirm-probe">Confirm 3D Probe installed</button>` : !probeLoaded ? `<button type="button" class="secondary" data-sp-action="load-probe" ${isIdle ? '' : 'disabled'}>Load 3D Probe</button>` : '<span class="sp-status-pill"><i class="sp-status-dot" aria-hidden="true"></i>3D Probe ready</span>'}
+          ${toolWaiting ? `<button type="button" data-sp-action="confirm-probe" ${busy ? 'disabled' : ''}>${busy ? 'Confirming &amp; probing TLO…' : 'Confirm 3D Probe installed'}</button>` : !probeLoaded ? `<button type="button" class="secondary" data-sp-action="load-probe" ${isIdle && !busy ? '' : 'disabled'}>${busy ? 'Loading 3D Probe…' : 'Load 3D Probe'}</button>` : '<span class="sp-status-pill"><i class="sp-status-dot" aria-hidden="true"></i>3D Probe ready</span>'}
           ${busy ? `<button type="button" class="danger" data-sp-action="halt">Halt</button>` : ''}
           <button type="button" class="secondary" data-sp-action="toggle-jog">${jogOpen ? 'Hide Quick Jog' : 'Quick Jog'}</button>
         </div>

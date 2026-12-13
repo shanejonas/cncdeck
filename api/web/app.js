@@ -57,8 +57,8 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
-let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', lastMachineState = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='', replayFFTDispose=null, lastReplayMediaKey='';
 function isReplayMediaPlaying() {
@@ -852,7 +852,7 @@ async function readJobs(){
   if(machiningEnabled())state.machining=await api('/machining/setup');
 }
 function filesView() {
-  if(machiningEnabled())return machiningJobs(state.jobs,state.machining,state.status,state.jobFile,fmt,date,state.toolLibrary,state.selectedJobId);
+  if(machiningEnabled())return machiningJobs(state.jobs,state.machining,state.status,state.jobFile,fmt,date,state.toolLibrary,state.selectedJobId,state.confirmingCutter);
   const enabled=storageAllowed();
   const rows=state.files.map(f=>[esc(f.name),esc(f.size),esc(f.modified || '—')]);
   const uploaded=state.upload?`<div class="result"><strong>${esc(state.upload.path.split('/').pop())}</strong>
@@ -2174,12 +2174,15 @@ document.addEventListener('click',event=>{
       }
     }
     if(action==='finish-cutter'){
-      document.querySelectorAll('button[data-action="finish-cutter"]').forEach(btn => {
-        btn.disabled = true;
-        btn.textContent = 'Confirming & probing TLO…';
-      });
-      await api('/machining/cutter/continue','POST',{confirmed:true});
-      await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
+      if(state.confirmingCutter) return;
+      state.confirmingCutter = true;
+      render();
+      try {
+        await api('/machining/cutter/continue','POST',{confirmed:true});
+        await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
+      } finally {
+        state.confirmingCutter = false;
+      }
     }
     if(action==='calibrate-machine-tool'){
       const tool=state.status?.report?.tool?.[0];
@@ -2621,9 +2624,45 @@ async function followEvents(signal) {
       while(!signal.aborted) {
         const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});
         let boundary;while((boundary=buffer.indexOf('\n\n'))>=0){const message=buffer.slice(0,boundary);buffer=buffer.slice(boundary+2);const data=message.split('\n').find(l=>l.startsWith('data: '));if(!data)continue;const e=JSON.parse(data.slice(6));lastEventID=String(e.id);
-          if(e.kind==='status'){const r=e.data?.report;const key=JSON.stringify([r?.state,r?.machine_position]);if(key!==lastEventStatus){lastEventStatus=key;addEvent(`Machine reports ${r?.state || 'unknown state'}.`,e.at);}}
-          else if(['connected','disconnected','job','operation','input-check','configuration','file_verified','firmware'].includes(e.kind)){
+          if(e.kind==='status'){
+            const r=e.data?.report;
+            const prevState=lastMachineState;
+            const curState=r?.state || '';
+            const key=JSON.stringify([curState,r?.machine_position]);
+            if(key!==lastEventStatus){lastEventStatus=key;addEvent(`Machine reports ${curState || 'unknown state'}.`,e.at);}
+            if(e.data){
+              state.status = state.status ? { ...state.status, ...e.data } : e.data;
+              state.offline=false;
+              if(curState && curState!==prevState){
+                lastMachineState=curState;
+                if(curState!=='Tool' && state.confirmingCutter && curState==='Idle') state.confirmingCutter=false;
+                updateLive();
+                // Immediately refresh setup/tool-change state when the controller enters or exits Tool state
+                // (e.g. when an agent triggers POST /machining/cutter externally).
+                if((curState==='Tool'||prevState==='Tool') && machiningEnabled()){
+                  api('/machining/setup').then(m=>{
+                    if(m) state.machining=m;
+                    if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
+                  }).catch(()=>{
+                    if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
+                  });
+                }
+              }
+            }
+          }
+          else if(['connected','disconnected','job','operation','tool-change','input-check','configuration','file_verified','firmware'].includes(e.kind)){
             addEvent(`${e.kind.replaceAll('-',' ')}${e.data?.state?' · '+e.data.state:''}${e.data?.error?' · '+e.data.error:''}`,e.at);
+            if(e.kind==='tool-change' && machiningEnabled()){
+              Promise.all([
+                api('/machining/setup').catch(()=>null),
+                api('/status').catch(()=>null),
+              ]).then(([m, st])=>{
+                if(m) state.machining=m;
+                if(st){state.status=st;state.offline=false;}
+                updateLive();
+                if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
+              }).catch(()=>{});
+            }
             if(e.kind==='connected'||e.kind==='disconnected'){
               api('/status').then(st=>{state.status=st;state.offline=false;updateLive();if(!state.busy&&['run','pendant','tools','system'].includes(state.page))loadPage();}).catch(()=>{});
             }

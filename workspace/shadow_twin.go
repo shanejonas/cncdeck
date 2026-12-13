@@ -305,10 +305,18 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 	}
 
 	// Compute instantaneous z-scores across spindle load, acoustic RPM bogging, and tach RPM droop.
+	// Positive load excess (chip packing / dull cutter) always scores at full sensitivity.
+	// Negative load deficit (broken tool / air cut) only scores when measured load drops near
+	// free-air idle (<= 3.5% while >= 20% was expected), so a sharp uncalibrated cutter taking
+	// real metal at e.g. 10% load instead of predicted 55% is not misclassified as a broken tool.
 	zLoad := 0.0
 	if hasLoad {
 		loadSigma := shadowLoadBaseSigmaPct + shadowLoadRelSigma*expectedLoadPct
-		zLoad = math.Abs(t.deltaLoadPct) / loadSigma
+		if t.deltaLoadPct >= 0 {
+			zLoad = t.deltaLoadPct / loadSigma
+		} else if measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 {
+			zLoad = math.Abs(t.deltaLoadPct) / loadSigma
+		}
 	}
 
 	zAcoustic := 0.0
@@ -352,7 +360,7 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 			t.anomalyReason = "acoustic_rpm_bogging"
 		case hasLoad && t.deltaLoadPct > 0 && zLoad >= shadowDivergentSigma:
 			t.anomalyReason = "unexpected_high_load_chip_pack_or_dull_tool"
-		case hasLoad && t.deltaLoadPct < 0 && expectedLoadPct >= 15.0 && zLoad >= shadowDivergentSigma:
+		case hasLoad && t.deltaLoadPct < 0 && measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 && zLoad >= shadowDivergentSigma:
 			t.anomalyReason = "unexpected_air_cut_broken_or_short_tool"
 		case zAcoustic >= 2.5 || zTach >= shadowDivergentSigma:
 			t.anomalyReason = "acoustic_rpm_bogging"

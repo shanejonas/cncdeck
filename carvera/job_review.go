@@ -151,7 +151,7 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte, op
 		return p, errors.New("cover input is unavailable")
 	}
 	if cover, e := c.verifiedInput("cover", t.Identity); e == nil && *t.Diagnostic.CoverInput != cover.Samples[0].Value {
-		return p, errors.New("close the lid")
+		return p, errors.New("Close the lid")
 	}
 	p.generation, p.epoch = t.Status.Generation, c.haltEpoch.Load()
 	p.position = workspace.Vec3(t.Status.Report.Machine[:3])

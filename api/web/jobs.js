@@ -152,11 +152,12 @@ function verifyStageLabel(vp) {
   return 'Verifying program on SD card…';
 }
 
-function jobActions(job, waitingToolLabel) {
+function jobActions(job, waitingToolLabel, confirmingCutter = false) {
   const id=esc(job.id);
+  const confirmLabel = confirmingCutter ? 'Confirming & probing TLO…' : `Confirm ${waitingToolLabel || 'tool'} installed`;
   const primary=job.state==='running'?`<button class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`:
     job.state==='paused'?`<button data-action="resume-job" data-id="${id}">Resume</button>`:
-    job.state==='tool_change_wait'?`<button data-action="finish-cutter">Confirm ${esc(waitingToolLabel || 'tool')} installed</button>`:'';
+    job.state==='tool_change_wait'?`<button data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${esc(confirmLabel)}</button>`:'';
   const cancel=['running','paused','tool_change_wait'].includes(job.state)?
     `<button class="quiet" data-action="cancel-job" data-id="${id}">Cancel job</button>`:'';
   return `<div class="actions">${primary}<button class="danger" data-action="halt-machining">Halt</button>${cancel}</div>`;
@@ -300,7 +301,7 @@ export function untrackedSDJobCard(status, toolLibrary = null) {
   </section>`;
 }
 
-export function activeJobCard(job, setup = null, status = null, toolLibrary = null) {
+export function activeJobCard(job, setup = null, status = null, toolLibrary = null, confirmingCutter = false) {
   const waitingTool = job.state === 'tool_change_wait' ? resolveWaitingTool(job, setup, status) : null;
   const waitingLabel = waitingTool != null ? toolName(waitingTool, toolLibrary) : 'the requested tool';
   const toolWaitNote = job.state === 'tool_change_wait'
@@ -316,7 +317,7 @@ export function activeJobCard(job, setup = null, status = null, toolLibrary = nu
     ${toolWaitNote}
     <div class="job-progress"${showInitBar ? '' : ' hidden'}><progress max="100" value="${showInitBar ? Math.round(initPct) : 0}" aria-label="${isStarting ? 'Pre-start verification progress' : 'Program progress'}"></progress><span>${showInitBar ? Math.round(initPct) + '%' : ''}</span></div>
     <p class="job-progress-meta mono fine"${initMeta ? '' : ' hidden'}>${esc(initMeta)}</p>
-    ${jobActions(job, waitingTool != null ? `T${waitingTool}` : '')}
+    ${jobActions(job, waitingTool != null ? `T${waitingTool}` : '', confirmingCutter)}
   </section>`;
 }
 
@@ -358,20 +359,22 @@ function activeCutterError(cutter, status) {
   const r = status?.report;
   const liveTool = r?.tool?.[0];
   const hasValidTlo = Number.isFinite(r?.tool?.[1]);
-  const isIdle = status?.connected && !status?.stale && r?.state === 'Idle';
-  if (isIdle && hasValidTlo) {
-    // If the target tool from that record is now loaded with a valid TLO, suppress the stale alert.
+  const isActiveOrIdle = status?.connected && !status?.stale && (r?.state === 'Idle' || r?.state === 'Run');
+  if (isActiveOrIdle && hasValidTlo) {
+    // If the target tool from that record is now loaded with a valid TLO (including while running a job with it), suppress the stale alert.
     if (cutter?.result?.tool != null && Number(cutter.result.tool) === Number(liveTool)) return '';
   }
   return text;
 }
 
-export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null) {
+export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null, confirmingCutter = false) {
   const measurement=setup?.measurement;
   const probed = !origin ? probedOriginInfo(setup) : null;
   const saved=!!origin || !!probed;
   const connected = !!status?.connected && !status?.stale;
   const tool=status?.report?.tool?.[0];
+  const liveState = status?.report?.state;
+  const liveTargetTool = status?.report?.tool?.[2];
   const reqTools=Array.isArray(prepared?.required_tools)?prepared.required_tools:[];
   const schedFirst=Array.isArray(prepared?.tool_schedule)&&prepared.tool_schedule.length?prepared.tool_schedule[0]?.tool:null;
   const needs=Number.isFinite(Number(schedFirst))&&Number(schedFirst)>0?Number(schedFirst):(reqTools.length?reqTools[0]:null);
@@ -379,8 +382,13 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
   const shouldPrepare=needs>=1 && needs<=99 && needs!==tool && (reqTools.length===1 || !cutterReady || !reqTools.includes(tool));
   const toolAction=shouldPrepare?`Prepare T${needs}`:'Change tool';
   const toolAttr=shouldPrepare?`data-tool-number="${needs}"`:'';
-  const toolState=toolProgress(setup?.cutter, false, toolLibrary);
-  const measuring=['running','tool_change_wait'].includes(setup?.cutter?.state);
+  // If an agent or external client put the mill into Tool state before /machining/setup caught up,
+  // synthesize a live tool_change_wait state from controller tool[2] so #run shows Confirm immediately.
+  const effectiveCutter = (connected && liveState === 'Tool' && setup?.cutter?.state !== 'tool_change_wait')
+    ? { state: 'tool_change_wait', result: { tool: Number.isFinite(liveTargetTool) && liveTargetTool >= 0 ? liveTargetTool : (setup?.cutter?.result?.tool ?? needs) } }
+    : setup?.cutter;
+  const toolState=toolProgress(effectiveCutter, false, toolLibrary, confirmingCutter);
+  const measuring=['running','tool_change_wait'].includes(effectiveCutter?.state);
   const cutterActions=toolState ? '' : `<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Measure TLO</button>`:''}</div>`;
   const frame=origin
     ? `<strong>${esc(xyz(origin.result.g54))}</strong><span class="job-subline">Source: SMW ModVise stock probe (G54)</span>`
@@ -539,7 +547,7 @@ export function restartPlanSummary(plan, fmt) {
   return `<dl class="job-review-summary">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${warnings}${leadIn}`;
 }
 
-export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null, selectedJobId = '') {
+export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null, selectedJobId = '', confirmingCutter = false) {
   const recent=[...(Array.isArray(jobs) ? jobs : [])].sort((a, b) => jobTimestampMs(b) - jobTimestampMs(a));
   const active=recent.find(job=>running.includes(job.state));
   const transferring=recent.some(job=>transfers.includes(job.state));
@@ -567,12 +575,12 @@ export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary 
     ? (queuePicker ? `<div class="actions">${queuePicker}</div>` : '')
     : `<div class="actions"><a class="button quiet" href="#prepare">Open Prepare &amp; simulate</a><button type="button" class="quiet" data-action="open-restart-program">Restart from line…</button></div>`;
   return `<div class="jobs-console">
-    ${active?activeJobCard(active, setup, status, toolLibrary):''}
+    ${active?activeJobCard(active, setup, status, toolLibrary, confirmingCutter):''}
     ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs</h2>${headerActions}</div>
       ${active?'':uploadForm(file,!!active||transferring,displayedProgram||!originReady)}
       ${displayedProgram?`<div class="table-wrap"><table aria-label="Programs" class="jobs-queue-table"><tbody>${programRow(displayedProgram,reviewReady&&!file,unavailable,toolLibrary)}</tbody></table></div>`:'<p class="fine">Upload a G-code file here or send a prepared program from Prepare &amp; simulate. Stored locally in CNCdeck; staged to the mill SD card when started.</p>'}
     </section>`:''}
-    ${setupPanel(setup,status,displayedProgram,unavailable,origin,fmt,toolLibrary)}
+    ${setupPanel(setup,status,displayedProgram,unavailable,origin,fmt,toolLibrary,confirmingCutter)}
   </div>`;
 }
 

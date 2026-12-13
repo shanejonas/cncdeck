@@ -610,8 +610,10 @@ func RunPreFlightGauntlet(setup Setup, program []byte, opts GauntletOptions) (Pr
 					return res, 0, 0, false
 				}
 				clearanceZ := 5.0
-				if zExt, ok := baseReport.WorkBounds["G54"]["Z"]; ok && zExt.Max+2.0 > clearanceZ {
-					clearanceZ = math.Ceil(zExt.Max + 2.0)
+				for _, axes := range baseReport.WorkBounds {
+					if zExt, ok := axes["Z"]; ok && zExt.Max+2.0 > clearanceZ {
+						clearanceZ = math.Ceil(zExt.Max + 2.0)
+					}
 				}
 				tested := len(lines)
 				passed := 0
@@ -630,7 +632,14 @@ func RunPreFlightGauntlet(setup Setup, program []byte, opts GauntletOptions) (Pr
 						MachinePosition:  []float64{0, 0, clearanceZ},
 						TLO:              &zero,
 						G92:              []float64{0, 0, 0},
-						WorkOffsets:      map[string][]float64{"G54": {0, 0, 0}},
+						WorkOffsets: map[string][]float64{
+							"G54": {0, 0, 0},
+							"G55": {0, 0, 0},
+							"G56": {0, 0, 0},
+							"G57": {0, 0, 0},
+							"G58": {0, 0, 0},
+							"G59": {0, 0, 0},
+						},
 					})
 					if iErr != nil {
 						res.CriticalWarnings = append(res.CriticalWarnings, fmt.Sprintf("restart_failed: line %d inspect error (%v)", ln, iErr))

@@ -245,10 +245,15 @@ func (s Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /operations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Machine.Record(r.PathValue("id"))
-		if e == nil && v.Kind != "operation" {
-			e = sql.ErrNoRows
+		if e == nil && v.Kind == "job" {
+			respond(w, nil, sql.ErrNoRows)
+			return
 		}
-		respond(w, v, e)
+		if e != nil {
+			respond(w, nil, e)
+			return
+		}
+		respond(w, v, nil)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authorizeHTTP(w, r) {

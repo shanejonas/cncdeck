@@ -636,6 +636,8 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       fields();
     });
     if(b.id==='ws-confirm-probe-load')action(async()=>{
+      b.disabled=true;
+      b.textContent='Confirming & probing TLO…';
       await api('/machining/cutter/continue','POST',{confirmed:true});
       machineStatus=await api('/status');
       fields();

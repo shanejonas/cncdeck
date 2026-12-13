@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math"
 	"regexp"
+	"strings"
 	"time"
 
 	"cncdeck/protocol"
@@ -202,6 +203,14 @@ func (c *Controller) changeCutter(ctx context.Context, before ToolInspection, to
 		if r.State == "Idle" && (last == "Run" || last == "Tool") && len(r.Tool) >= 3 && r.Tool[0] == float64(tool) {
 			t, _, err := c.machiningState(ctx)
 			if err != nil {
+				// Carvera Air firmware can emit a brief transient Idle frame after
+				// M600 resume right before transitioning into Run to probe the
+				// tool-setter. If the controller is now busy probing (Run/Tool),
+				// keep waiting instead of failing a healthy tool change.
+				if strings.Contains(err.Error(), "tool inspection requires Idle state") {
+					last = "Run"
+					continue
+				}
 				return nil, err
 			}
 			if t.Status.Generation != g {
