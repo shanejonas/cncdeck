@@ -112,6 +112,18 @@ func resourceDefinitions() []resourceDefinition {
 			Description: "Empirical Kienzle cutting force, spindle load, and chatter-envelope calibrations learned from real runs, keyed by workpiece material and physical tool geometry signature.",
 			MimeType:    "application/json",
 		},
+		{
+			URI:         "cncdeck://twin/fingerprint",
+			Name:        "Machine Twin Fingerprint",
+			Description: "Self-calibrating Carvera Air physical dynamics fingerprint including empirical no-load PWM curve, max_pwm ceiling, structural resonance modes, stiffness, and spindle thermal rate.",
+			MimeType:    "application/json",
+		},
+		{
+			URI:         "cncdeck://twin/shadow",
+			Name:        "Live Shadow Twin",
+			Description: "Real-time expected-vs-actual divergence status comparing active spindle load and RPM against the calibrated physical twin.",
+			MimeType:    "application/json",
+		},
 	}
 }
 
@@ -190,6 +202,10 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest) *rpcRe
 		data, err = s.ctrl.ListVisualCheckpoints("")
 	case "cncdeck://calibrations":
 		data, err = s.ctrl.CuttingCalibrations()
+	case "cncdeck://twin/fingerprint":
+		data = s.ctrl.MachineFingerprint()
+	case "cncdeck://twin/shadow":
+		data = s.ctrl.ShadowStatus()
 	default:
 		return &rpcResponse{
 			JSONRPC: "2.0",

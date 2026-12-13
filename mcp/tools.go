@@ -1597,6 +1597,7 @@ func (s *Server) registerTools() {
 
 	s.registerPillarTools()
 	s.registerMoonshotTools()
+	s.registerTwinTools()
 }
 
 func (s *Server) simAxisLimits(axis string) (float64, float64) {

@@ -253,14 +253,16 @@ func (s *Server) registerPillarTools() {
 			videoPath, _, vErr := s.ctrl.FlightMediaPath(jobID, "video")
 			audioPath, _, aErr := s.ctrl.FlightMediaPath(jobID, "audio")
 			out := map[string]any{
-				"job_id":     jobID,
-				"job_name":   rec.JobName,
-				"media":      rec.Media,
-				"has_video":  vErr == nil,
-				"has_audio":  aErr == nil,
-				"video_url":  fmt.Sprintf("/telemetry/recordings/%s/video", jobID),
-				"audio_url":  fmt.Sprintf("/telemetry/recordings/%s/audio", jobID),
-				"bundle_url": fmt.Sprintf("/telemetry/recordings/%s/bundle.zip", jobID),
+				"job_id":             jobID,
+				"job_name":           rec.JobName,
+				"media":              rec.Media,
+				"has_video":          vErr == nil,
+				"has_audio":          aErr == nil,
+				"video_url":          fmt.Sprintf("/telemetry/recordings/%s/video", jobID),
+				"filtered_video_url": fmt.Sprintf("/telemetry/recordings/%s/video?filter=spindle", jobID),
+				"audio_url":          fmt.Sprintf("/telemetry/recordings/%s/audio", jobID),
+				"filtered_audio_url": fmt.Sprintf("/telemetry/recordings/%s/audio?filter=spindle", jobID),
+				"bundle_url":         fmt.Sprintf("/telemetry/recordings/%s/bundle.zip", jobID),
 			}
 			if vErr == nil {
 				out["video_path"] = videoPath
