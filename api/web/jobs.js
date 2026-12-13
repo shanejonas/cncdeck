@@ -183,7 +183,7 @@ function programRow(job, highlight, unavailable, toolLibrary) {
 
 export function jobHistory(jobs, date) {
   if(!jobs.length)return '';
-  const canRestart = job => !!job.file && ['halted','canceled','failed','ready','completed'].includes(job.state);
+  const canRestart = job => !!job.file && ['halted','canceled','failed','unknown','ready','completed'].includes(job.state);
   return `<section class="panel job-history"><h2>Job history</h2><table aria-label="Job history"><tbody>${jobs.map(job=>
     `<tr><td><strong>${esc(jobName(job))}</strong><span class="job-subline">${esc(date(job.updated_at))}</span>${job.error?`<span class="job-error">${esc(job.error)}</span>`:''}</td><td><div class="job-row-actions"><span class="job-state">${esc(labels[job.state]??job.state)}</span>${canRestart(job)?`<button class="quiet" data-action="open-restart-job" data-id="${esc(job.id)}">Restart from line…</button>`:''}</div></td></tr>`).join('')}</tbody></table></section>`;
 }

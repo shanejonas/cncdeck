@@ -724,21 +724,69 @@ func mergeProbedOrigin(dst *ProbedWCSOrigin, item parsedGeneralProbe, currentSes
 	dst.CurrentSession = currentSession
 }
 
+func (c *Controller) probedOriginMatchesLiveStatus(po ProbedWCSOrigin) bool {
+	if po.LastRecordID == "" || (!po.ProbedAxes[0] && !po.ProbedAxes[1] && !po.ProbedAxes[2]) {
+		return false
+	}
+	activeWCS := c.ActiveWCS()
+	if activeWCS == "" {
+		activeWCS = "G54"
+	}
+	if po.WCS != activeWCS {
+		return false
+	}
+	status := c.session.snapshot()
+	if !status.Connected || status.Stale || status.Report == nil || len(status.Report.Machine) < 3 || len(status.Report.Work) < 3 {
+		return false
+	}
+	live := workspace.Vec3{
+		status.Report.Machine[0] - status.Report.Work[0],
+		status.Report.Machine[1] - status.Report.Work[1],
+		status.Report.Machine[2] - status.Report.Work[2],
+	}
+	if len(status.Report.Tool) >= 2 && finite(status.Report.Tool[1]) {
+		live[2] -= status.Report.Tool[1]
+	} else if po.ProbedAxes[2] {
+		return false
+	}
+	for i := 0; i < 3; i++ {
+		if po.ProbedAxes[i] && math.Abs(live[i]-po.Origin[i]) > 0.01 {
+			return false
+		}
+	}
+	return true
+}
+
 // probedOriginsForGeneration returns completed general-probe WCS origins from
-// the current controller session and specified connection generation.
+// the current controller session and specified connection generation (or a
+// persisted probe verified against the live machine's active WCS offset).
 func (c *Controller) probedOriginsForGeneration(generation uint64) (map[string]ProbedWCSOrigin, error) {
 	items, err := c.loadCompletedGeneralProbes()
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]ProbedWCSOrigin{}
+	latestAny := map[string]ProbedWCSOrigin{}
 	for _, item := range items {
+		anyCur, exists := latestAny[item.res.WCS]
+		if exists && anyCur.Generation != item.res.Plan.Generation {
+			anyCur = ProbedWCSOrigin{}
+		}
+		mergeProbedOrigin(&anyCur, item, false)
+		latestAny[item.res.WCS] = anyCur
+
 		if !c.generalProbeSessionMatches(item.res, generation) {
 			continue
 		}
 		cur := out[item.res.WCS]
 		mergeProbedOrigin(&cur, item, true)
 		out[item.res.WCS] = cur
+	}
+	for wcs, cand := range latestAny {
+		if _, has := out[wcs]; !has && c.probedOriginMatchesLiveStatus(cand) {
+			cand.CurrentSession = true
+			out[wcs] = cand
+		}
 	}
 	return out, nil
 }
@@ -765,6 +813,12 @@ func (c *Controller) ProbedOrigins() (map[string]ProbedWCSOrigin, error) {
 		}
 		mergeProbedOrigin(&cur, item, isCurrent)
 		out[item.res.WCS] = cur
+	}
+	for wcs, cur := range out {
+		if !cur.CurrentSession && c.probedOriginMatchesLiveStatus(cur) {
+			cur.CurrentSession = true
+			out[wcs] = cur
+		}
 	}
 	return out, nil
 }
