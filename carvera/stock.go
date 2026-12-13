@@ -946,7 +946,7 @@ func (c *Controller) machiningState(ctx context.Context) (ToolInspection, Machin
 		t.TLOConsistent == nil || !*t.TLOConsistent || t.CoordinateTLO == nil {
 		return t, profile, errors.New("wait for Idle with spindle stopped, mm, absolute mode and a valid TLO")
 	}
-	if err = jawModes(r); err != nil {
+	if err = machiningModes(r); err != nil {
 		return t, profile, err
 	}
 	for _, value := range t.Offsets["G92"] {

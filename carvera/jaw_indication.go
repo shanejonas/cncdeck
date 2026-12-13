@@ -303,13 +303,26 @@ func (c *Controller) inspectJawSweep(ctx context.Context, revision int, id, mode
 
 // Firmware 2.2.0c reports O when a height compensation transform is installed.
 func jawModes(r *protocol.Report) error {
+	if err := machiningModes(r); err != nil {
+		return err
+	}
+	rotation, err := strconv.ParseFloat(r.Fields["R"], 64)
+	if err != nil || rotation != 0 {
+		return errors.New("the sweep requires metric absolute mode, zero work rotation, no height compensation and no active tool change or halt")
+	}
+	return nil
+}
+
+// machiningModes verifies metric absolute mode with no height compensation, active tool change, or halt,
+// while allowing finite WCS work rotation (G10 L2 R) handled explicitly by job review and tool changes.
+func machiningModes(r *protocol.Report) error {
 	flags := strings.Split(r.Fields["C"], ",")
 	rotation, err := strconv.ParseFloat(r.Fields["R"], 64)
 	_, comp := r.Fields["O"]
 	_, atc := r.Fields["A"]
 	_, halt := r.Fields["H"]
-	if comp || atc || halt || len(flags) != 4 || flags[2] != "0" || flags[3] != "1" || err != nil || rotation != 0 {
-		return errors.New("the sweep requires metric absolute mode, zero work rotation, no height compensation and no active tool change or halt")
+	if comp || atc || halt || len(flags) != 4 || flags[2] != "0" || flags[3] != "1" || err != nil || !finite(rotation) {
+		return errors.New("machining requires metric absolute mode, no height compensation and no active tool change or halt")
 	}
 	return nil
 }
