@@ -108,6 +108,29 @@ func TestOverridesAndMDICapabilityBoundary(t *testing.T) {
 	}
 }
 
+func verifyClosedCoverForMDI(t *testing.T, c *Controller, sim *simulator.Server, base simulator.Faults) {
+	t.Helper()
+	ctx := context.Background()
+	base.Version = "2.2.0c"
+	rec, err := c.BeginInputCheck(ctx, "cover")
+	if err != nil {
+		t.Fatalf("BeginInputCheck(cover): %v", err)
+	}
+	for i, state := range []string{"closed", "open", "closed"} {
+		f := base
+		f.OpenCover = i == 1
+		sim.SetFaults(f)
+		rec, err = c.SampleInput(ctx, rec.ID, state)
+		if err != nil {
+			t.Fatalf("SampleInput(cover %s): %v", state, err)
+		}
+	}
+	if rec.State != "completed" {
+		t.Fatalf("expected completed cover check, got %+v", rec)
+	}
+	sim.SetFaults(base)
+}
+
 func TestMDIExecutionValidationAndAudit(t *testing.T) {
 	ctx := context.Background()
 	c, sim := openMachiningController(t, simulator.Faults{MotionDelay: 5 * time.Millisecond})
@@ -174,6 +197,11 @@ func TestMDIExecutionValidationAndAudit(t *testing.T) {
 	if _, err := c.RunMDI(ctx, MDIRequest{Command: "M3 S10000", Confirmed: true}); err == nil {
 		t.Fatal("expected M3 to fail without AllowSpindle")
 	}
+	// Spindle start also requires verified closed enclosure lid.
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "M3 S10000", Confirmed: true, AllowSpindle: true}); err == nil {
+		t.Fatal("expected M3 to fail when cover input polarity is unverified")
+	}
+	verifyClosedCoverForMDI(t, c, sim, simulator.Faults{MotionDelay: 5 * time.Millisecond})
 	rec, err = c.RunMDI(ctx, MDIRequest{Command: "M3 S10000", Confirmed: true, AllowSpindle: true})
 	if err != nil || rec.State != "completed" {
 		t.Fatalf("expected M3 with AllowSpindle to succeed: %+v err=%v", rec, err)
@@ -213,6 +241,7 @@ func TestMDIRunStateSpindleAndAuxiliaryMCodes(t *testing.T) {
 	// Match real Carvera 2.2.0c behavior where M3 transitions reported state to "Run" with feed 0.
 	c, sim := openMachiningController(t, simulator.Faults{SpindleRunState: true})
 	setupProfile(t, c)
+	verifyClosedCoverForMDI(t, c, sim, simulator.Faults{SpindleRunState: true})
 	sim.SetPosition([3]float64{-10, -10, -5})
 
 	// Carvera Air wired 3D probe power rail (M831/M832) works via MDI.
@@ -256,5 +285,123 @@ func TestMDIRunStateSpindleAndAuxiliaryMCodes(t *testing.T) {
 	st, err = c.Refresh(ctx)
 	if err != nil || st.Report.State != "Idle" || st.Report.Spindle[0] != 0 {
 		t.Fatalf("expected Idle at 0 RPM after M5, got state=%q spindle=%v err=%v", st.Report.State, st.Report.Spindle, err)
+	}
+}
+
+func TestMDIAlarmRecovery(t *testing.T) {
+	ctx := context.Background()
+	c, sim := openMachiningController(t, simulator.Faults{})
+	setupProfile(t, c)
+
+	// Trigger Alarm via halt.
+	if _, err := c.Control(ctx, "halt"); err != nil {
+		t.Fatalf("halt failed: %v", err)
+	}
+	st, err := c.Refresh(ctx)
+	if err != nil || st.Report.State != "Alarm" {
+		t.Fatalf("expected Alarm state after halt, got %+v err=%v", st, err)
+	}
+
+	// Motion MDI must stay blocked in Alarm.
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "G53 G1 Z-5 F100", Confirmed: true}); err == nil {
+		t.Fatal("expected motion MDI to fail in Alarm state")
+	}
+
+	// E-stop active blocks M999 recovery.
+	sim.SetFaults(simulator.Faults{Version: "2.2.0c", EmergencyStop: true})
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "M999", Confirmed: true}); err == nil {
+		t.Fatal("expected M999 to fail while E-stop is active")
+	}
+
+	// Releasing E-stop allows M999 to clear Alarm back to Idle.
+	sim.SetFaults(simulator.Faults{Version: "2.2.0c"})
+	rec, err := c.RunMDI(ctx, MDIRequest{Command: "M999", Confirmed: true})
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("expected M999 to clear Alarm, got %+v err=%v", rec, err)
+	}
+	st, err = c.Refresh(ctx)
+	if err != nil || st.Report.State != "Idle" {
+		t.Fatalf("expected Idle after M999, got %+v err=%v", st, err)
+	}
+
+	// Alarm recovery commands are rejected once back in Idle.
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "$X", Confirmed: true}); err == nil {
+		t.Fatal("expected $X to be rejected in Idle state")
+	}
+}
+
+func TestMDIAndPreflightImplicitZeroUpperLimitAndLidGate(t *testing.T) {
+	ctx := context.Background()
+	// Physical Carvera Air config.txt specifies only soft_endstop.*_min (no *_max).
+	cfgText := "soft_endstop.x_min -302\nsoft_endstop.y_min -212\nsoft_endstop.z_min -121\n"
+	c, sim := openMachiningController(t, simulator.Faults{
+		Version:     "2.2.0c",
+		MotionDelay: 5 * time.Millisecond,
+		ConfigText:  cfgText,
+	})
+	setupProfile(t, c)
+	verifyClosedCoverForMDI(t, c, sim, simulator.Faults{
+		Version:     "2.2.0c",
+		MotionDelay: 5 * time.Millisecond,
+		ConfigText:  cfgText,
+	})
+	sim.SetPosition([3]float64{-10, -10, -5})
+
+	// 1. Valid negative machine-coordinate move emits ZERO unknown_limits issues.
+	rec, err := c.RunMDI(ctx, MDIRequest{Command: "G53 G0 X-50", Confirmed: true})
+	if err != nil {
+		t.Fatalf("RunMDI(G53 G0 X-50): %v", err)
+	}
+	var mdiRes MDIResult
+	if err := json.Unmarshal(rec.Result, &mdiRes); err != nil {
+		t.Fatalf("unmarshal MDIResult: %v", err)
+	}
+	for _, iss := range mdiRes.Inspection.Issues {
+		if iss.Code == "unknown_limits" {
+			t.Fatalf("expected zero unknown_limits issues with implicit 0.0 max, got %+v", mdiRes.Inspection.Issues)
+		}
+	}
+
+	// 2. Positive out-of-range moves G53 G0 X+50 and G53 G0 Z+50 MUST be rejected with travel_limit!
+	for _, badCmd := range []string{"G53 G0 X+50", "G53 G0 Z+50"} {
+		if _, err := c.RunMDI(ctx, MDIRequest{Command: badCmd, Confirmed: true}); err == nil || !strings.Contains(err.Error(), "travel_limit") {
+			t.Fatalf("expected travel_limit rejection for %q, got %v", badCmd, err)
+		}
+	}
+
+	// 3. Preflight also applies implicit 0.0 upper limit (no unknown_limits on X-50, travel_limit on X+50).
+	pfOK, err := c.Preflight(ctx, []byte("G21 G90 G54\nG53 G0 X-50\n"))
+	if err != nil {
+		t.Fatalf("Preflight(X-50): %v", err)
+	}
+	for _, iss := range pfOK.Program.Issues {
+		if iss.Code == "unknown_limits" {
+			t.Fatalf("Preflight emitted unexpected unknown_limits: %+v", pfOK.Program.Issues)
+		}
+	}
+	pfBad, err := c.Preflight(ctx, []byte("G21 G90 G54\nG53 G0 X+50\n"))
+	if err != nil {
+		t.Fatalf("Preflight(X+50): %v", err)
+	}
+	foundTravel := false
+	for _, iss := range pfBad.Program.Issues {
+		if iss.Code == "travel_limit" {
+			foundTravel = true
+		}
+	}
+	if !foundTravel {
+		t.Fatalf("expected Preflight to flag travel_limit on X+50, got issues=%+v", pfBad.Program.Issues)
+	}
+
+	// 4. Open lid blocks M3 spindle start even with AllowSpindle:true, while permitting spindle-off motion & M5.
+	sim.SetFaults(simulator.Faults{Version: "2.2.0c", MotionDelay: 5 * time.Millisecond, ConfigText: cfgText, OpenCover: true})
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "M3 S10000", Confirmed: true, AllowSpindle: true}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "lid") {
+		t.Fatalf("expected open lid to block M3 MDI, got %v", err)
+	}
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "G53 G0 X-30", Confirmed: true}); err != nil {
+		t.Fatalf("expected spindle-off motion MDI to work with open lid, got %v", err)
+	}
+	if _, err := c.RunMDI(ctx, MDIRequest{Command: "M5", Confirmed: true}); err != nil {
+		t.Fatalf("expected M5 spindle stop to work with open lid, got %v", err)
 	}
 }

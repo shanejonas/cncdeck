@@ -97,6 +97,7 @@
 .ws-hm-ok{background:#22c55e}
 .ws-hm-gouge{background:#ef4444}
 .ws-hm-uncut{background:#3b82f6}
+.ws-hm-cad{background:rgba(226,245,255,.22);border:1.5px solid #f8fafc;box-sizing:border-box}
 .ws-cutsim-cad-summary{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
 .ws-playback-bar{display:flex;align-items:center;gap:12px;padding:12px 14px;background:#111113;border:1px solid var(--line);border-radius:8px;margin:12px 0}
 .ws-playback-bar button{min-width:92px;min-height:36px;padding:6px 12px}
@@ -162,8 +163,8 @@
   border-radius:7px;
 }
 .ws-hud-modes button{
-  min-height:28px;
-  padding:4px 10px;
+  min-height:34px;
+  padding:5px 10px;
   font-size:11px;
   border-radius:5px;
 }
@@ -212,8 +213,8 @@
   flex-wrap:wrap;
 }
 .ws-hud-actions button{
-  min-height:28px;
-  padding:4px 10px;
+  min-height:34px;
+  padding:5px 10px;
   font-size:11px;
 }
 .ws-hud-scrubber-row{
@@ -222,9 +223,9 @@
   gap:10px;
 }
 .ws-hud-scrubber-row button{
-  min-height:28px;
+  min-height:34px;
   min-width:74px;
-  padding:4px 10px;
+  padding:5px 10px;
   font-size:11px;
 }
 .ws-hud-scrubber-row input[type=range]{
@@ -233,8 +234,14 @@
 }
 .ws-hud-frame{
   font:11px var(--mono);
+  font-variant-numeric:tabular-nums;
   color:#e4dfd8;
   white-space:nowrap;
+  flex:0 0 245px;
+  width:245px;
+  text-align:right;
+  overflow:hidden;
+  text-overflow:ellipsis;
 }
 .ws-hud-live-badge{
   font:700 10px var(--mono);
@@ -272,8 +279,8 @@
   color:#75f4ff;
 }
 .ws-move-inspector-close{
-  min-height:24px!important;
-  padding:2px 8px!important;
+  min-height:34px!important;
+  padding:4px 10px!important;
   font-size:11px!important;
 }
 .ws-move-coords{
@@ -322,12 +329,18 @@
   font-size:11px;
 }
 
+.ws-camcraft-wrap{
+  position:relative;
+  display:inline-flex;
+  align-items:center;
+}
 .ws-camcraft-popover{
   position:absolute;
-  top:58px;
-  left:14px;
-  z-index:10;
-  width:min(380px,calc(100% - 28px));
+  top:calc(100% + 8px);
+  right:0;
+  left:auto;
+  z-index:25;
+  width:min(380px,calc(100vw - 48px));
   padding:14px 16px;
   border:1px solid rgba(255,138,54,.5);
   border-radius:10px;
@@ -601,9 +614,18 @@
 }
 .ws-sim-inspector .ws-optipath-head .actions button,
 .ws-sim-inspector .ws-op2-head .actions button{
-  min-height:30px;
-  padding:4px 8px;
+  min-height:34px;
+  padding:5px 9px;
   font-size:11px;
+}
+.ws-optipath-head button[aria-pressed=true],
+.ws-op2-head button[aria-pressed=true]{
+  background:#302014!important;
+  color:#ffa35f!important;
+  border-color:#ff8a36!important;
+}
+.ws-warn-toggle-row{
+  margin-top:8px;
 }
 .ws-wh-sidebar-grid{
   display:grid;
@@ -723,6 +745,13 @@
   border: 1px solid #68332e;
   background: #241413;
 }
+.sp-card-error p {
+  margin: 0;
+  color: inherit;
+}
+.sp-error-actions {
+  margin-top: 8px;
+}
 .sp-tool-row {
   display: flex;
   justify-content: space-between;
@@ -749,9 +778,32 @@
   gap: 6px;
 }
 .sp-jog-steps button {
-  min-height: 32px;
+  min-height: 34px;
   padding: 4px 6px;
   font: 600 11px var(--mono);
+  white-space: nowrap;
+}
+@media (max-width: 1120px) {
+  .ws-move-inspector {
+    width: min(252px, calc(100% - 20px));
+    top: 48px;
+    right: 10px;
+    padding: 10px 11px;
+  }
+  .ws-move-inspector .ws-move-grid {
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+  .ws-move-inspector .ws-move-stat {
+    padding: 4px 6px;
+  }
+  .ws-move-inspector .ws-move-stat strong {
+    font-size: 12px;
+  }
+  .ws-move-inspector .ws-move-coords {
+    font-size: 10.5px;
+    margin-bottom: 7px;
+  }
 }
 .sp-jog-grid {
   display: grid;
@@ -908,12 +960,19 @@
 .ws-prog-tools {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+  min-width: 0;
 }
 .ws-prog-tools .badge {
   font-size: 10px;
-  padding: 4px 8px;
+  padding: 3px 8px;
   text-decoration: none;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+  text-align: left;
+  box-sizing: border-box;
 }
 .ws-prog-handoff {
   margin-top: 2px;
@@ -944,4 +1003,143 @@
   margin-bottom: 10px;
   display: grid;
   gap: 8px;
+}
+.ws-fallback-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ws-fallback-tool-grid[hidden] {
+  display: none;
+}
+
+/* Pre-Flight Dress Rehearsal Gauntlet & Pareto CAM Evolution (#prepare) */
+.ws-twin-card {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #101613;
+  display: grid;
+  gap: 10px;
+}
+.ws-twin-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 10px;
+}
+.ws-twin-card-head h3 {
+  margin: 0 0 2px;
+  font-size: 13px;
+}
+.ws-twin-card-head p {
+  margin: 0;
+}
+.ws-twin-card-head button {
+  min-height: 34px;
+  padding: 6px 11px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ws-gauntlet-scorecard {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.ws-twin-summary-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ws-twin-risks {
+  margin: 0;
+}
+.ws-twin-details {
+  margin-top: 2px;
+}
+.ws-gauntlet-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.ws-gauntlet-row {
+  padding: 9px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(15, 22, 19, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ws-gauntlet-row-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ws-gauntlet-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.ws-pareto-card {
+  margin-top: 12px;
+}
+.ws-pareto-advice {
+  margin: 8px 0 10px;
+}
+.ws-pareto-grid {
+  display: grid;
+  gap: 8px;
+}
+.ws-pareto-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 11px;
+  background: #111513;
+  display: grid;
+  gap: 8px;
+}
+.ws-pareto-item.is-recommended {
+  border-color: #2c6a4a;
+  background: #101d16;
+}
+.ws-pareto-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+.ws-pareto-item-head strong {
+  font-size: 13px;
+}
+.ws-pareto-item-head p {
+  margin: 2px 0 0;
+}
+.ws-pareto-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.ws-pareto-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.ws-pareto-metrics strong {
+  color: #e4eee9;
+}
+.ws-pareto-actions button {
+  min-height: 32px;
+  padding: 5px 11px;
+  font-size: 12px;
+  white-space: nowrap;
 }

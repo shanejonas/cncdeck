@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -667,7 +669,7 @@ function faiCard(state, { fmt, date }) {
               </div>`
             : '';
           return `<tr>
-          <td><strong>${esc(f.name)}</strong>${f.error ? `<span class="job-error">${esc(f.error)}</span>` : ''}</td>
+          <td><strong>${esc(f.name)}</strong>${f.error ? `<span class="job-error">${esc(sentenceCase(f.error))}</span>` : ''}</td>
           <td class="mono">${esc(f.kind)}</td>
           <td class="mono">${fmt(f.nominal_mm, 3)}</td>
           <td class="mono">${fmt(f.measured_mm, 3)}</td>

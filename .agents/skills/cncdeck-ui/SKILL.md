@@ -31,8 +31,9 @@ Update [docs/ui-graph.json](../../../docs/ui-graph.json) alongside the storyboar
   - Never emit inline `<script>` blocks.
   - Never emit inline event attributes (`onclick=`, `onchange=`, etc.); use delegated listeners in ES modules.
   - Never emit inline `style="..."` attributes; define reusable classes in `api/web/style.css` or `api/web/workspace.css`.
-- **Safe polling**: Never replace `#content` or active form DOM during background 2-second status polls while focus is inside an `<input>`, `<textarea>`, or `<select>`; patch live DRO/badges in place instead.
-- **No legacy duplication**: Before adding a control, verify in `docs/ui-graph.json` that no other screen already owns that capability.
+- **Safe polling & wire discipline**: Never replace `#content` or active form DOM during background 2-second status polls while focus is inside an `<input>`, `<textarea>`, or `<select>`; patch live DRO/badges/progress bars in place instead. Never trigger blocking firmware console queries (`diagnose`, `model`, `version`) on background timers while a job is active.
+- **No legacy duplication**: Before adding a control, verify in `docs/ui-graph.json` that no other screen already owns that capability. Hide `#global-run-bar` on `#run` so the active job banner never duplicates the `#run` active job card. Keep the 3D viewport camera toolbar (`ws-toolbar`) strictly camera controls (`3D Perspective | Top | Front | Side | Reset view`)—place export/workflow actions in their owning page header.
+- **Temporal hierarchy & signal-to-noise**: Order `#run` panels top-to-bottom as Active Controls → Real-Time Readouts (Telemetry, Chatter FFT, Camera, Vacuum) → Historical Logs (merged `Job history & flight recordings`). Keep alert/event lists inside a fixed-height scrollable area (`max-height <= 220px`, newest first, sentence-case messages). Sentence-case all user-facing error banners and modal alerts. Omit `"Unknown"` status badges when firmware has not reported a value. Stagger canvas frequency/harmonic labels across vertical lanes so adjacent labels never collide. Clear or render an explicit idle state on live canvases (e.g., Chatter FFT) whenever capture stops.
 
 ---
 
@@ -74,8 +75,8 @@ Update [docs/ui-graph.json](../../../docs/ui-graph.json) alongside the storyboar
 ## 6. Verification & Adversarial Critique Checklist
 
 After any UI change:
-1. Run `python3 scripts/verify-ui-graph.py --live` (or full `./scripts/validate-offline.sh`) to verify graph invariants, wording rules, DOM selector visibility, and zero horizontal overflow / unlabeled controls / wrapped buttons.
-2. Run `uv run --with playwright python3 tests/ux_storyboard.py` and visually inspect the captured `1440×900` and `1024×768` screenshots.
+1. Run `python3 scripts/verify-ui-graph.py --live` (or full `./scripts/validate-offline.sh`) to verify graph invariants, wording rules, DOM selector visibility, live-state `#run` invariants (tool-change target `tool[2]`, hidden `#global-run-bar`, temporal panel order, compact queue picker), and zero horizontal overflow / unlabeled controls / wrapped buttons.
+2. Run `uv run --with playwright python3 tests/ux_storyboard.py` and visually inspect the captured `1440×900` and `1024×768` screenshots—including populated active-cut, `tool_change_wait`, and completed-history `#run` frames (never Idle-only).
 3. For any substantial UI change (new screens, multi-panel refactors, or workflow restructuring), run the full **4-Lens Comprehensive Review** before declaring work complete:
    - **Lens 1**: `scripts/verify-ui-graph.py --live` (0 errors, 0 warnings).
    - **Lens 2 (Interaction Architect)**: Fresh read-only audit of code, `docs/ui-graph.json`, and `docs/UX_TENETS.md` for duplication, ceremony leaks, stale state, and broken handoffs.

@@ -387,3 +387,103 @@ func TestLongJawMoveMaintainsWiFiConnection(t *testing.T) {
 		t.Fatal(err, inspection)
 	}
 }
+
+func TestHardwareJawSweepUpdatesWorkspaceAndDecouplesProbeLabel(t *testing.T) {
+	ctx := context.Background()
+	tool, target, tlo := 999990, -1, 48.402
+	f := simulator.Faults{
+		Version:     "2.2.0c",
+		JawStart:    &[3]float64{-160, -110, -60},
+		ToolNumber:  &tool,
+		TargetTool:  &target,
+		ToolOffset:  &tlo,
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ConfigText:  "coordinate.clearance_z -3\ncoordinate.anchor1_x -287.765\ncoordinate.anchor1_y -202.14\ncoordinate.anchor_width 15\nsoft_endstop.x_min -302\nsoft_endstop.y_min -212\nsoft_endstop.z_min -121\n",
+	}
+	c, sim := openMachiningController(t, f)
+	setupProfile(t, c)
+
+	s := workspace.Default()
+	s.Stock.Removed = true
+	s.Probe.Kind = "xyz"
+	j, err := workspace.PreviewJaws(workspace.JawRequest{Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X073-Y171"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = c.SaveWorkspace(j.Setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.Vises[0].Jaws.Fixed.NeedsReposition {
+		t.Fatal("expected NeedsReposition=true before hardware indication")
+	}
+
+	// Verify E-Stop casing and sentence-cased jawInputs problem in ReviewJaw.
+	f.EmergencyStop = true
+	sim.SetFaults(f)
+	pEstop, err := c.PreviewJawSweep(ctx, s.Revision, "vise-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(pEstop.Problems, " ")
+	if !strings.Contains(joined, "Spindle, laser, E-Stop and setter inputs must be known and inactive.") {
+		t.Fatalf("expected sentence-cased E-Stop problem, got %v", pEstop.Problems)
+	}
+	f.EmergencyStop = false
+	sim.SetFaults(f)
+
+	p, err := c.PreviewJawSweep(ctx, s.Revision, "vise-1")
+	if err != nil || p.ID == "" || len(p.Problems) > 0 {
+		t.Fatalf("PreviewJawSweep: id=%q probs=%v err=%v", p.ID, p.Problems, err)
+	}
+	rec, err := c.RunJawSweep(ctx, p.ID, true)
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("RunJawSweep: state=%s err=%v detail=%s", rec.State, err, rec.Error)
+	}
+
+	// Reload workspace: NeedsReposition must be cleared and hardware FaceRegistration persisted.
+	after, err := c.Workspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Vises[0].Jaws.Fixed.NeedsReposition {
+		t.Fatal("expected fixed.NeedsReposition to be cleared after completed hardware jaw sweep")
+	}
+	reg := after.Vises[0].Jaws.Registration
+	if reg == nil || reg.Source != "machine" || reg.State != "indicated" || !reg.HardwareVerified {
+		t.Fatalf("expected hardware-verified machine FaceRegistration, got %+v", reg)
+	}
+	if err := after.Validate(); err != nil {
+		t.Fatalf("workspace with persisted hardware registration failed validation: %v", err)
+	}
+	placed, err := workspace.PreviewJaws(workspace.JawRequest{Setup: after, ViseID: "vise-1", Action: "place-stock"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if placed.Setup.Stock.Holding.Basis != "measured-registration" {
+		t.Fatalf("expected measured-registration basis after PlaceStock, got %q", placed.Setup.Stock.Holding.Basis)
+	}
+
+	// Cosmetic Probe.Label edit must NOT invalidate LatestJawReading matching.
+	after.Probe.Label = "Renamed 3D Probe"
+	after, err = c.SaveWorkspace(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, err := c.LatestJawReading("vise-1")
+	if err != nil || latest["matches_fixed_setup"] != true {
+		t.Fatalf("cosmetic Probe.Label edit invalidated LatestJawReading: %+v err=%v", latest, err)
+	}
+
+	// Changing TipDiameter MUST invalidate LatestJawReading matching.
+	after.Probe.TipDiameter = 3.0
+	after, err = c.SaveWorkspace(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	latest, err = c.LatestJawReading("vise-1")
+	if err != nil || latest["matches_fixed_setup"] != false {
+		t.Fatalf("TipDiameter edit retained LatestJawReading match: %+v err=%v", latest, err)
+	}
+}

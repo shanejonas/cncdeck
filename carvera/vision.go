@@ -33,7 +33,36 @@ const (
 	visionMaxRefIDRunes        = 128
 )
 
-var usbCameraCaptureMu sync.Mutex
+var (
+	usbCameraCaptureMu   sync.Mutex
+	usbCameraLastStopAt  time.Time
+)
+
+func noteUSBCameraStopped() {
+	usbCameraCaptureMu.Lock()
+	usbCameraLastStopAt = time.Now()
+	usbCameraCaptureMu.Unlock()
+}
+
+// isUSBCameraSource reports whether raw parses as a local USB camera backend
+// (avfoundation or v4l2) that cannot be opened concurrently by two processes.
+func isUSBCameraSource(raw string) bool {
+	backend, _, err := ParseCameraSource(raw)
+	return err == nil && (backend == "avfoundation" || backend == "v4l2")
+}
+
+// isValidJPEG verifies both JPEG SOI (0xFF 0xD8) and trailing EOI (0xFF 0xD9)
+// markers so truncated mid-write snapshots are rejected cleanly.
+func isValidJPEG(data []byte) bool {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return false
+	}
+	tailStart := len(data) - 16
+	if tailStart < 2 {
+		tailStart = 2
+	}
+	return bytes.LastIndex(data[tailStart:], []byte{0xFF, 0xD9}) >= 0
+}
 
 // Visual checkpoint lifecycle stages.
 const (
@@ -337,39 +366,37 @@ func captureUSBCameraJPEG(ctx context.Context, backend, spec string) ([]byte, st
 	defer usbCameraCaptureMu.Unlock()
 
 	if backend == "avfoundation" {
-		// Most UVC webcams on macOS require an explicit framerate and uyvy422 pixel format.
-		data, firstErr := runFFmpegCameraFrame(ctx, ffmpegPath, []string{
-			"-nostdin",
-			"-loglevel", "error",
-			"-f", "avfoundation",
-			"-framerate", "30",
-			"-video_size", "640x480",
-			"-pixel_format", "uyvy422",
-			"-i", spec,
-			"-frames:v", "1",
-			"-q:v", "4",
-			"-f", "image2pipe",
-			"-vcodec", "mjpeg",
-			"pipe:1",
-		})
-		if firstErr == nil {
-			return data, "image/jpeg", nil
+		// Try full HD first, then HD/VGA and ffmpeg defaults so high-res UVC
+		// cameras (such as Logitech C920) capture sharp 1080p snapshots while
+		// older/simpler webcams still fall back cleanly.
+		attempts := [][]string{
+			{"-framerate", "30", "-video_size", "1920x1080", "-pixel_format", "uyvy422"},
+			{"-framerate", "30", "-video_size", "1920x1080", "-pixel_format", "nv12"},
+			{"-framerate", "30", "-video_size", "1280x720", "-pixel_format", "uyvy422"},
+			{"-framerate", "30", "-video_size", "640x480", "-pixel_format", "uyvy422"},
+			{"-framerate", "30"},
 		}
-		// Fallback to letting ffmpeg negotiate default device resolution/pixel format.
-		if ctx.Err() == nil {
-			if fallbackData, fallbackErr := runFFmpegCameraFrame(ctx, ffmpegPath, []string{
-				"-nostdin",
-				"-loglevel", "error",
-				"-f", "avfoundation",
-				"-framerate", "30",
+		var firstErr error
+		for _, mode := range attempts {
+			if ctx.Err() != nil {
+				break
+			}
+			args := []string{"-nostdin", "-loglevel", "error", "-f", "avfoundation"}
+			args = append(args, mode...)
+			args = append(args,
 				"-i", spec,
 				"-frames:v", "1",
-				"-q:v", "4",
+				"-q:v", "2",
 				"-f", "image2pipe",
 				"-vcodec", "mjpeg",
 				"pipe:1",
-			}); fallbackErr == nil {
-				return fallbackData, "image/jpeg", nil
+			)
+			data, err := runFFmpegCameraFrame(ctx, ffmpegPath, args)
+			if err == nil {
+				return data, "image/jpeg", nil
+			}
+			if firstErr == nil {
+				firstErr = err
 			}
 		}
 		return nil, "", firstErr
@@ -381,7 +408,7 @@ func captureUSBCameraJPEG(ctx context.Context, backend, spec string) ([]byte, st
 		"-f", "v4l2",
 		"-i", spec,
 		"-frames:v", "1",
-		"-q:v", "4",
+		"-q:v", "2",
 		"-f", "image2pipe",
 		"-vcodec", "mjpeg",
 		"pipe:1",
@@ -431,7 +458,7 @@ func runFFmpegCameraFrame(ctx context.Context, ffmpegPath string, args []string)
 	if len(data) > visionMaxImageBytes {
 		return nil, errors.New("camera image exceeds 10 MiB limit")
 	}
-	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
+	if !isValidJPEG(data) {
 		return nil, errors.New("camera capture did not produce a valid JPEG image")
 	}
 	return data, nil
@@ -512,7 +539,7 @@ func (c *Controller) CaptureVisualCheckpoint(ctx context.Context, cameraURL stri
 		return VisualCheckpoint{}, errors.New("notes must be at most 1000 characters")
 	}
 
-	data, contentType, err := fetchVisionImage(ctx, cameraURL)
+	data, contentType, err := c.LiveCameraSnapshot(ctx, cameraURL)
 	if err != nil {
 		return VisualCheckpoint{}, err
 	}

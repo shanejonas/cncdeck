@@ -38,15 +38,16 @@ var defaultMaterialMaxForceN = map[string]float64{
 
 // FeedOptimizeOptions configures automatic per-line G-code feed-rate optimization.
 type FeedOptimizeOptions struct {
-	Material            string  `json:"material,omitempty"`
-	MaxForceN           float64 `json:"max_force_n,omitempty"`
-	MaxDeflectionMM     float64 `json:"max_deflection_mm,omitempty"`
-	MaxPowerW           float64 `json:"max_power_w,omitempty"`
-	CornerEngagementDeg float64 `json:"corner_engagement_deg,omitempty"`
-	MinFeedScale        float64 `json:"min_feed_scale,omitempty"`
-	MaxFeedScale        float64 `json:"max_feed_scale,omitempty"`
-	MaxFeedMMMin        float64 `json:"max_feed_mm_min,omitempty"`
-	MinFeedMMMin        float64 `json:"min_feed_mm_min,omitempty"`
+	Material            string               `json:"material,omitempty"`
+	MaxForceN           float64              `json:"max_force_n,omitempty"`
+	MaxDeflectionMM     float64              `json:"max_deflection_mm,omitempty"`
+	MaxPowerW           float64              `json:"max_power_w,omitempty"`
+	CornerEngagementDeg float64              `json:"corner_engagement_deg,omitempty"`
+	MinFeedScale        float64              `json:"min_feed_scale,omitempty"`
+	MaxFeedScale        float64              `json:"max_feed_scale,omitempty"`
+	MaxFeedMMMin        float64              `json:"max_feed_mm_min,omitempty"`
+	MinFeedMMMin        float64              `json:"min_feed_mm_min,omitempty"`
+	Calibrations        []CuttingCalibration `json:"calibrations,omitempty"`
 }
 
 // FeedChange records one feed-rate adjustment applied to a G-code line.
@@ -78,11 +79,13 @@ type FeedOptimizeResult struct {
 	ModifiedLines             int          `json:"modified_lines"`
 	SlowedLines               int          `json:"slowed_lines"`
 	AcceleratedLines          int          `json:"accelerated_lines"`
-	Changes                   []FeedChange `json:"changes"`
-	ChangesTruncated          bool         `json:"changes_truncated,omitempty"`
-	OptimizedProgram          string       `json:"optimized_program"`
-	BeforeSim                 CutSimResult `json:"before_sim"`
-	AfterSim                  CutSimResult `json:"after_sim"`
+	Changes                   []FeedChange              `json:"changes"`
+	ChangesTruncated          bool                      `json:"changes_truncated,omitempty"`
+	OptimizedProgram          string                    `json:"optimized_program"`
+	BeforeSim                 CutSimResult              `json:"before_sim"`
+	AfterSim                  CutSimResult              `json:"after_sim"`
+	AppliedCalibrations       []ResolvedToolCalibration `json:"applied_calibrations,omitempty"`
+	ChatterAdvisories         []string                  `json:"chatter_advisories,omitempty"`
 }
 
 func normalizeFeedOptimizeOptions(opt FeedOptimizeOptions, fallbackMaterial string) (FeedOptimizeOptions, MaterialLimits, error) {
@@ -164,6 +167,9 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 
 	effectiveSimOpts := simOpts
 	effectiveSimOpts.Material = matLimits.Name
+	if len(optOpts.Calibrations) > 0 {
+		effectiveSimOpts.Calibrations = optOpts.Calibrations
+	}
 
 	// Omit snapshots in the before pass so BeforeSim stays lean, but retain all
 	// cutting moves so large multi-tool 3D programs are optimized end-to-end.
@@ -174,6 +180,34 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 	beforeSim, err := SimulateCut(setup, program, beforeOpts)
 	if err != nil {
 		return FeedOptimizeResult{}, err
+	}
+
+	// Build normalized per-tool map and resolved empirical calibrations.
+	optDefaultTool, _ := normalizeCutTool(effectiveSimOpts.DefaultTool, true)
+	optTools := make(map[int]CutTool, len(effectiveSimOpts.Tools))
+	for num, t := range effectiveSimOpts.Tools {
+		if norm, normErr := normalizeCutTool(t, false); normErr == nil {
+			optTools[num] = norm
+		}
+	}
+	resolveOptTool := func(toolNum int) CutTool {
+		if t, ok := optTools[toolNum]; ok {
+			return t
+		}
+		return optDefaultTool
+	}
+	toolCalByNum := make(map[int]ResolvedToolCalibration)
+	if len(effectiveSimOpts.Calibrations) > 0 {
+		for num, t := range optTools {
+			if cal, ok := ResolveToolCalibration(matLimits.Name, t, effectiveSimOpts.Calibrations); ok {
+				toolCalByNum[num] = cal
+			}
+		}
+		if cal, ok := ResolveToolCalibration(matLimits.Name, optDefaultTool, effectiveSimOpts.Calibrations); ok {
+			if _, exists := toolCalByNum[optDefaultTool.Number]; !exists {
+				toolCalByNum[optDefaultTool.Number] = cal
+			}
+		}
 	}
 
 	invKienzleExp := 1.0 / (1.0 - matLimits.Mc)
@@ -224,9 +258,55 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 	slowedLines := 0
 	acceleratedLines := 0
 
+	chatterAdvisorySeen := make(map[string]bool)
+	var chatterAdvisories []string
+
 	for _, lineNum := range lineOrder {
 		st := lineStats[lineNum]
-		scale, reason := computeOptimizedFeedScale(st, opt, matLimits, invKienzleExp)
+		lineOpt := opt
+		if cal, ok := toolCalByNum[st.Tool]; ok {
+			if optOpts.MaxForceN == 0 && cal.MaxForceN > 0 {
+				lineOpt.MaxForceN = cal.MaxForceN
+			}
+			if optOpts.MaxDeflectionMM == 0 && cal.MaxDeflection > 0 {
+				lineOpt.MaxDeflectionMM = cal.MaxDeflection
+			}
+			if optOpts.MaxPowerW == 0 && cal.MaxPowerW > 0 {
+				lineOpt.MaxPowerW = cal.MaxPowerW
+			}
+			if len(cal.AvoidChatterHz) > 0 && st.SpindleRPM > 0 {
+				tool := resolveOptTool(st.Tool)
+				flutes := maxInt(tool.Flutes, 1)
+				toothHz := st.SpindleRPM * float64(flutes) / 60.0
+				for _, hz := range cal.AvoidChatterHz {
+					if hz <= 0 || toothHz <= 0 {
+						continue
+					}
+					harm := math.Round(hz / toothHz)
+					if harm < 1 {
+						harm = 1
+					}
+					relDiff := math.Abs(hz-harm*toothHz) / hz
+					if relDiff <= 0.08 {
+						advKey := fmt.Sprintf("T%d|%.0f|%.0f", st.Tool, st.SpindleRPM, hz)
+						if !chatterAdvisorySeen[advKey] {
+							chatterAdvisorySeen[advKey] = true
+							altRPMs := suggestChatterAvoidanceRPMs(hz, flutes, st.SpindleRPM)
+							altText := ""
+							if len(altRPMs) > 0 {
+								parts := make([]string, len(altRPMs))
+								for i, r := range altRPMs {
+									parts[i] = fmt.Sprintf("%d", r)
+								}
+								altText = fmt.Sprintf(" Try RPM %s.", strings.Join(parts, " or "))
+							}
+							chatterAdvisories = append(chatterAdvisories, fmt.Sprintf("T%d (%s) at %.0f RPM excites learned %.0f Hz chatter band (harmonic %.0f× tooth-passing %.0f Hz).%s", st.Tool, cal.ToolSignature, st.SpindleRPM, hz, harm, toothHz, altText))
+						}
+					}
+				}
+			}
+		}
+		scale, reason := computeOptimizedFeedScale(st, lineOpt, matLimits, invKienzleExp)
 		if reason == "" {
 			continue
 		}
@@ -331,6 +411,8 @@ func OptimizeGCodeFeeds(setup Setup, program []byte, simOpts CutSimOptions, optO
 		OptimizedProgram:          optimizedProgram,
 		BeforeSim:                 beforeSim,
 		AfterSim:                  afterSim,
+		AppliedCalibrations:       afterSim.AppliedCalibrations,
+		ChatterAdvisories:         chatterAdvisories,
 	}, nil
 }
 

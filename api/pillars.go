@@ -2,13 +2,14 @@ package api
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -24,17 +25,19 @@ const (
 )
 
 type cutSimRequest struct {
-	Program        string                    `json:"program"`
-	Material       string                    `json:"material"`
-	ResolutionMM   float64                   `json:"resolution_mm"`
-	UseToolLibrary *bool                     `json:"use_tool_library"`
-	DefaultTool    *workspace.CutTool        `json:"default_tool"`
-	Tools          map[int]workspace.CutTool `json:"tools"`
-	MaxSnapshots   int                       `json:"max_snapshots"`
-	TargetModelID  string                    `json:"target_model_id"`
-	TargetMesh     *workspace.Mesh           `json:"target_mesh"`
-	TargetPose     *workspace.Pose           `json:"target_pose"`
-	ToleranceMM    float64                   `json:"tolerance_mm"`
+	Program               string                    `json:"program"`
+	ProgramID             string                    `json:"program_id"`
+	Material              string                    `json:"material"`
+	ResolutionMM          float64                   `json:"resolution_mm"`
+	UseToolLibrary        *bool                     `json:"use_tool_library"`
+	UseLearnedCalibration *bool                     `json:"use_learned_calibration"`
+	DefaultTool           *workspace.CutTool        `json:"default_tool"`
+	Tools                 map[int]workspace.CutTool `json:"tools"`
+	MaxSnapshots          int                       `json:"max_snapshots"`
+	TargetModelID         string                    `json:"target_model_id"`
+	TargetMesh            *workspace.Mesh           `json:"target_mesh"`
+	TargetPose            *workspace.Pose           `json:"target_pose"`
+	ToleranceMM           float64                   `json:"tolerance_mm"`
 }
 
 func (s Server) pillarRoutes(mux *http.ServeMux) {
@@ -103,12 +106,224 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /telemetry/recordings", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.Machine.ListFlightRecordings()
+		v, err := s.Machine.ListFlightRecordingSummaries()
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /telemetry/recordings/{jobId}", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Machine.GetFlightRecording(r.PathValue("jobId"))
 		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/analysis", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.AnalyzeFlightRecording(r.Context(), r.PathValue("jobId"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /telemetry/media-policy", func(w http.ResponseWriter, r *http.Request) {
+		respond(w, s.Machine.MediaRecorderStatus(), nil)
+	})
+	handlePutMediaPolicy := func(w http.ResponseWriter, r *http.Request) {
+		var q carvera.MediaRecordingPolicy
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		if q.VideoCRF != 0 && (q.VideoCRF < 16 || q.VideoCRF > 35) {
+			respond(w, nil, errors.New("video_crf must be between 16 and 35"))
+			return
+		}
+		if q.VideoMaxBitrateKbps != 0 && (q.VideoMaxBitrateKbps < 250 || q.VideoMaxBitrateKbps > 20000) {
+			respond(w, nil, errors.New("video_max_bitrate_kbps must be between 250 and 20000"))
+			return
+		}
+		v, err := s.Machine.SetMediaRecordingPolicy(q)
+		respond(w, v, err)
+	}
+	mux.HandleFunc("PUT /telemetry/media-policy", handlePutMediaPolicy)
+	mux.HandleFunc("PUT /media/policy", handlePutMediaPolicy)
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/media", func(w http.ResponseWriter, r *http.Request) {
+		jobID := r.PathValue("jobId")
+		rec, err := s.Machine.GetFlightRecording(jobID)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		videoPath, _, videoErr := s.Machine.FlightMediaPath(jobID, "video")
+		audioPath, _, audioErr := s.Machine.FlightMediaPath(jobID, "audio")
+		respond(w, map[string]any{
+			"job_id":     jobID,
+			"job_name":   rec.JobName,
+			"media":      rec.Media,
+			"has_video":  videoErr == nil && videoPath != "",
+			"has_audio":  audioErr == nil && audioPath != "",
+			"video_url":  fmt.Sprintf("/telemetry/recordings/%s/video", jobID),
+			"audio_url":  fmt.Sprintf("/telemetry/recordings/%s/audio", jobID),
+			"bundle_url": fmt.Sprintf("/telemetry/recordings/%s/bundle.zip", jobID),
+		}, nil)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/video", func(w http.ResponseWriter, r *http.Request) {
+		segIdx := -1
+		if raw := strings.TrimSpace(r.URL.Query().Get("seg")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				respond(w, nil, errors.New("seg must be a non-negative integer"))
+				return
+			}
+			segIdx = n
+		}
+		jobID := r.PathValue("jobId")
+		download := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("filter")), "spindle") {
+			mp4Path, stats, fallback, err := s.Machine.EnsureSpindleFilteredVideo(r.Context(), jobID, segIdx)
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			if fallback {
+				w.Header().Set("X-CNCdeck-Audio-Filter", "raw-fallback")
+			} else {
+				w.Header().Set("X-CNCdeck-Audio-Filter", "spindle")
+				w.Header().Set("X-CNCdeck-Noise-Reduction-DB", fmt.Sprintf("%.1f", stats.NoiseFloorReductionDB))
+				if stats.Method != "" {
+					w.Header().Set("X-CNCdeck-Filter-Method", stats.Method)
+				}
+			}
+			serveMediaFileContent(w, r, mp4Path, "video/mp4", download)
+			return
+		}
+		filePath, ct, err := s.Machine.FlightMediaSegmentPath(jobID, segIdx, "video")
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		serveMediaFileContent(w, r, filePath, ct, download)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/audio", func(w http.ResponseWriter, r *http.Request) {
+		segIdx := -1
+		if raw := strings.TrimSpace(r.URL.Query().Get("seg")); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 {
+				respond(w, nil, errors.New("seg must be a non-negative integer"))
+				return
+			}
+			segIdx = n
+		}
+		jobID := r.PathValue("jobId")
+		download := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("filter")), "spindle") {
+			wavPath, stats, err := s.Machine.EnsureSpindleFilteredAudio(jobID, segIdx)
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			w.Header().Set("X-CNCdeck-Audio-Filter", "spindle")
+			w.Header().Set("X-CNCdeck-Noise-Reduction-DB", fmt.Sprintf("%.1f", stats.NoiseFloorReductionDB))
+			if stats.Method != "" {
+				w.Header().Set("X-CNCdeck-Filter-Method", stats.Method)
+			}
+			serveMediaFileContent(w, r, wavPath, "audio/wav", download)
+			return
+		}
+		filePath, ct, err := s.Machine.FlightMediaSegmentPath(jobID, segIdx, "audio")
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		serveMediaFileContent(w, r, filePath, ct, download)
+	})
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/bundle.zip", func(w http.ResponseWriter, r *http.Request) {
+		jobID := strings.TrimSpace(r.PathValue("jobId"))
+		_, recErr := s.Machine.GetFlightRecording(jobID)
+		_, _, jobErr := s.Machine.JobProgram(r.Context(), jobID)
+		if recErr != nil && jobErr != nil {
+			respond(w, nil, recErr)
+			return
+		}
+		safeName := strings.Map(func(ch rune) rune {
+			if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+				return ch
+			}
+			return '_'
+		}, jobID)
+		if safeName == "" {
+			safeName = "job"
+		}
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="cncdeck-debug-%s.zip"`, safeName))
+		w.WriteHeader(http.StatusOK)
+		_, _ = s.Machine.WriteJobDebugBundle(r.Context(), jobID, w)
+	})
+	handleGenerateTimelapse := func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" {
+			id = strings.TrimSpace(r.PathValue("jobId"))
+		}
+		var q struct {
+			Mode string `json:"mode"`
+		}
+		if r.Body != nil {
+			if err := decodeOptional(w, r, &q); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		mode := strings.TrimSpace(q.Mode)
+		if mode == "" {
+			mode = carvera.TimelapseModeStepdowns
+		}
+		v, err := s.Machine.GenerateFlightTimelapse(r.Context(), id, mode)
+		respond(w, v, err)
+	}
+	handleServeTimelapse := func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" {
+			id = strings.TrimSpace(r.PathValue("jobId"))
+		}
+		filename := strings.TrimSpace(r.PathValue("filename"))
+		if !validTimelapseFilenameParam(filename) {
+			respond(w, nil, errors.New("invalid timelapse filename"))
+			return
+		}
+		filePath, err := s.Machine.FlightTimelapseFilePath(id, filename)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		download := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		w.Header().Set("Content-Type", "video/mp4")
+		if download {
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(filePath)))
+		}
+		http.ServeFile(w, r, filePath)
+	}
+	mux.HandleFunc("POST /flights/{id}/timelapse", handleGenerateTimelapse)
+	mux.HandleFunc("GET /flights/{id}/media/timelapse/{filename}", handleServeTimelapse)
+	mux.HandleFunc("POST /telemetry/recordings/{jobId}/timelapse", handleGenerateTimelapse)
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/timelapse/{filename}", handleServeTimelapse)
+
+	// -------------------------------------------------------------------------
+	// Learned Cutting Physics Calibrations (keyed by material + tool signature)
+	// -------------------------------------------------------------------------
+	mux.HandleFunc("GET /calibrations", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.CuttingCalibrations()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("PUT /calibrations", func(w http.ResponseWriter, r *http.Request) {
+		var q workspace.CuttingCalibration
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.UpsertCuttingCalibration(q)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /calibrations", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.URL.Query().Get("id"))
+		err := s.Machine.DeleteCuttingCalibration(id)
+		respond(w, map[string]any{"deleted": id}, err)
+	})
+	mux.HandleFunc("DELETE /calibrations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		err := s.Machine.DeleteCuttingCalibration(id)
+		respond(w, map[string]any{"deleted": id}, err)
 	})
 
 	// -------------------------------------------------------------------------
@@ -167,7 +382,22 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			opts.TargetPart = mergeMeshData(meshData)
 		}
 
-		res, err := workspace.SimulateCut(setup, []byte(q.Program), opts)
+		program := q.Program
+		if program == "" && strings.TrimSpace(q.ProgramID) != "" {
+			_, data, err := s.Machine.JobProgram(r.Context(), strings.TrimSpace(q.ProgramID))
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			program = string(data)
+		}
+		if q.UseLearnedCalibration == nil || *q.UseLearnedCalibration {
+			if cals, err := s.Machine.CuttingCalibrations(); err == nil && len(cals) > 0 {
+				opts.Calibrations = cals
+			}
+		}
+
+		res, err := workspace.SimulateCut(setup, []byte(program), opts)
 		respond(w, res, err)
 	})
 
@@ -176,6 +406,10 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 	// -------------------------------------------------------------------------
 	mux.HandleFunc("GET /metrology/probe-calibration", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Machine.GetProbeCalibration()
+		if errors.Is(err, carvera.ErrProbeCalibrationNotFound) {
+			respond(w, map[string]any{"calibrated": false}, nil)
+			return
+		}
 		respond(w, v, err)
 	})
 	mux.HandleFunc("POST /metrology/probe-calibration/run", func(w http.ResponseWriter, r *http.Request) {
@@ -274,6 +508,19 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			"report":  report,
 		}, nil)
 	})
+	mux.HandleFunc("POST /metrology/surface-maps/{id}/apply-max-z", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			WCS string `json:"wcs"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if err := decode(w, r, &q); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		v, err := s.Machine.ApplySurfaceMapMaxZ(r.Context(), r.PathValue("id"), q.WCS)
+		respond(w, v, err)
+	})
 
 	// -------------------------------------------------------------------------
 	// Pillar 4: Workholding Presets & BVH Mesh Clearance
@@ -361,19 +608,7 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
-		job, err := s.Machine.Record(r.PathValue("id"))
-		if err == nil && job.Kind != "job" {
-			err = sql.ErrNoRows
-		}
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if strings.TrimSpace(job.File) == "" {
-			respond(w, nil, errors.New("job record does not reference a controller file"))
-			return
-		}
-		data, err := s.Machine.Download(r.Context(), job.File)
+		_, data, err := s.Machine.JobProgram(r.Context(), r.PathValue("id"))
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -433,6 +668,44 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			"operation": op,
 		})
 	})
+}
+
+func validTimelapseFilenameParam(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || filepath.Base(name) != name {
+		return false
+	}
+	low := strings.ToLower(name)
+	if !strings.HasPrefix(low, "timelapse_") || !strings.HasSuffix(low, ".mp4") {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func serveMediaFileContent(w http.ResponseWriter, r *http.Request, filePath, contentType string, download bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		respond(w, nil, carvera.ErrMediaNotFound)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		respond(w, nil, carvera.ErrMediaNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	if download {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(filePath)))
+	}
+	http.ServeContent(w, r, filepath.Base(filePath), info.ModTime(), f)
 }
 
 func cutToolFromDefinition(td carvera.ToolDefinition) (workspace.CutTool, bool) {

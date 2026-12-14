@@ -1,0 +1,109 @@
+---
+name: carvera-cadcam
+description: Design, program, verify, and finish aluminum and metal parts for the Makera Carvera Air using SolidCraft, CamCraft, and CNCdeck (including Digital Twin stability lobes, Virtual FAI, Adversarial Gauntlet, and Pareto optimization). Activate whenever creating CAD features, generating or post-processing CAM toolpaths, checking tool stickout/clearance, planning Op 1 -> Op 2 flips, or tuning surface finish (ball-nose 3D, engraving, chamfers, threadmilling) for the Carvera Air.
+---
+
+# Carvera Air + CNCdeck CAD/CAM Machining Skill
+
+General, portable engineering rules, safety checks, Digital Twin pre-flight gates, and surface-finish recipes for machining aluminum (such as 6061-T6) on a Makera Carvera Air (`200 W` brushless spindle, closed-loop steppers, vacuum-only chip evacuation) with CNCdeck.
+
+> **Live machine data comes from CNCdeck — never hardcode shop specifics.**
+> Before programming or posting CAM, query the active machine's live tool crib (`cncdeck://tool-library`), workspace/vise setup (`cncdeck://workspace`), calibrated physical fingerprint (`cncdeck://twin/fingerprint` / `get_machine_fingerprint`), and learned per-tool calibrations (`cncdeck://calibrations` / `list_cutting_calibrations`).
+
+---
+
+## 1. Carvera Air Hardware Envelope & Coordinate Convention
+
+- **Spindle power envelope (`max_spindle_pwm = 0.90`):** `200 W` brushless DC spindle with closed-loop speed control. Stock Carvera Air firmware hard-clamps PWM at `0.90`, so available cutting headroom is `0.90 - base_pwm(rpm)` (not `1.0 - base_pwm`). Read the active machine's measured no-load PWM curve and structural resonance modes from `get_machine_fingerprint` rather than assuming defaults.
+- **Spin-up surge & thermal range:** Exclude the ~2.5 s BLDC spin-up surge (`PWM = 0.90`) when evaluating steady-state cutting load. Well-tuned aluminum cutting keeps spindle temperature moderate (`~28–38 °C`).
+- **Closed-loop stall behavior (`H:41`):** Stock Carvera Air `config.txt` sets `spindle.control_smoothing 2.5` (a 2.5 s low-pass filter inside the closed-loop spindle PID — keep firmware stock). A sudden bind trips the ESC's hardware alarm (`H:41`) before `PWM:` visibly spikes, and `H:41` does not clear with `$X` or `M999` — it requires a physical power-cycle (verify the cutter turns freely by hand while powered off, then `$H` homes Z straight up first). Rely on CNCdeck's ~50 ms acoustic RPM tracker and live Shadow Twin (`get_shadow_twin`) for early overload detection.
+- **Plate-aligned stock coordinate convention:** In CNCdeck, `Stock.Size` is always plate/machine `[X, Y, Z]` with `Stock.Pose.Yaw = 0`. Clamping orientation (`0°` / `90°` / `180°` / `270°`) lives strictly on the vise jaws, never as a rotated stock frame. Always align `WorkOrigin` in CNCdeck with the program's actual `G54`/`G55` datum (e.g., stock center vs. front-left corner) so CutSim and post-run `kc11_scale` calibration match 100% of cutting moves.
+- **Workholding rule:** Clamp the long side of rectangular stock in the vise whenever possible, and never fudge physical tool stickout in the tool library — split deep features across Op 1 and Op 2 instead.
+
+---
+
+## 2. Physical Tool Stickout, Collars & Tool Identity
+
+- **Query the live tool library first:** Always inspect `cncdeck://tool-library` (and confirm physically with the operator before cutting) for each cutter's actual diameter, flute count, flute length (LOC), and **stickout below the depth collar / collet nut**.
+- **Collar-limited stickout:** Many `1/8"` carbide tools have press-fit depth collars (~`18–19 mm` below collar). Always verify max cutting depth against stickout below the collar (relative to both raw stock `Z = 0` and faced top), leaving `≥ 1.0 mm` safety margin above the collar.
+- **Verify tool identity via collared TLO:** Lookalike tool tubes (e.g., `1/8"` vs. `1/16"` ball nose) are easy to swap by accident; collared tools repeat TLO within ~`0.01 mm`, so an unexpected TLO shift immediately flags a wrong cutter or unseated collar.
+
+---
+
+## 3. Deep Holes & Helical Boring in 6061 (Vacuum-Only)
+
+Never run an unpecked tight helical bore deep into aluminum without flood/air-blast — chips pack solid, load ramps quickly, and the ESC latches `H:41`.
+
+1. **Minimum hole-to-tool diameter ratio:** Require **`D_hole ≥ 1.25 × D_tool`** (`orbit_radius ≥ 0.15 × D_tool`) for unpiloted helical boring. For tight tap holes near tool diameter, **pilot-drill first** or use short `0.50 mm` chip-clearing pecks at conservative plunge feed (`~F100`).
+2. **Check true 3D helix ramp angle, not just Z-pitch:**
+   - Compute `ramp_deg = atan(pitch_per_rev / (2 · π · R_orbit))`.
+   - Keep `ramp_deg ≤ 3–5°` in 6061 aluminum (a `0.10 mm` pitch on a `0.0625 mm` orbit is a **14.3°** plunge).
+3. **Mandatory chip-clearing peck retracts:** Whenever blind hole depth exceeds **`2 × D_tool`**, retract fully above `Z = 0` (`Z = +2.0 mm`) every **`1.5–2.0 mm`** so the shop vacuum evacuates chips from the bore.
+4. **Carbide peck drilling:** Use `0.75 mm` full chip-clearing retracts above the faced top. Watch RPM droop at lower speeds (`~7,000 RPM` has less closed-loop torque reserve than `10–12k RPM`); keep plunge feed conservative (`~F80–F100`) or step up RPM slightly if droop exceeds ~`7%`.
+5. **Preflight check:** Run `simulate_cut` and `run_adversarial_gauntlet` and confirm **`warning_counts["steep_tight_helix"] == 0`**.
+
+---
+
+## 4. Surface Finish & Cosmetic Recipes (Solve It on the Mill)
+
+### 3D Ball-Nose Mirror Finish
+- **Leave real finishing stock:** Roughing must leave **`0.15–0.25 mm`** on 3D surfaces so the finishing ball nose takes a clean continuous chip (leaving `< 0.05 mm` risks skipping over roughing ridges).
+- **Climb-only constant-scallop passes:** Use **100% climb milling** (same cut direction on every Z-slice, retract/return in air outside the wall — never zig-zag conventional+climb on visible curved faces).
+- **Scallop target:** Keep surface step **`ds ≤ 0.075–0.080 mm`** on a `1/8"` (`R = 1.5875 mm`) ball nose → theoretical cusp height `ds² / (8 · R) ≤ 0.45–0.50 µm` (mirror-smooth to fingertip).
+- **Analytic arcs:** Emit true **`G2`/`G3`** circular arcs on spherical/cylindrical slices (zero polygon faceting, zero Smoothieware lookahead stutter) and choose RPM via `predict_stability_lobes`.
+
+### Curved-Rim & Perimeter Chamfers
+- Whenever a 3D curved relief (such as a finger-grip hemisphere) intersects a flat top face, sweep a matching **`0.45–0.60 mm` × 45°** circular arc chamfer along the intersection curve, starting and ending cleanly outside the finished wall so it blends seamlessly into the perimeter chamfer.
+- Verify exact finished wall coordinates from the outer finish pass before placing chamfer entry/exit points.
+
+### Crisp Burr-Free Engraving + Top Face Sheen
+- A `30°` V-bit always pushes a tiny `~0.03–0.05 mm` raised micro-burr lip along aluminum lettering.
+- **Two-step finish:**
+  1. Engrave **`0.30 mm`** deep with a fine `30°` metal engraving V-bit — inspect the posted `.nc` to verify every text group emitted cutting moves.
+  2. Follow with a **`0.05 mm` (`2 thou`) single-direction climb skim-face** using a sharp single-flute aluminum flat endmill (lifting `1.0 mm` on return moves). This slices off 100% of the engraving burr, leaves `0.25 mm` crisp lettering, and gives the top face a uniform parallel machined sheen.
+
+### Wet Mirror Facing (Single-Flute Aluminum Endmills)
+- **Wide unidirectional climb stepover (`~65–70% D`):** Use `4.0–4.5 mm` stepover for a `1/4"` (`6.35 mm`) single-flute endmill and always cut in the same climb direction, lifting **`Z +1.0 mm`** on every return stroke. Avoid ultra-tight `0.5 mm` stepovers that drag the trailing edge across the finished surface 12× and leave scuff lines.
+- **Skim DOC + thin wet lube film (vacuum OFF):** Take a **`0.03–0.05 mm`** finish skim with a light wet lubricant film applied across the face and the **shop vacuum OFF** so chips stay wet and clear without stripping the film.
+- **Align cut vector with spindle tram:** Orient the unidirectional facing passes along the axis with the **least spindle tram nod** so adjacent stepovers blend smoothly without witness ridges.
+
+### Single-Form Threadmilling
+- Always check `predict_stability_lobes` and `list_cutting_calibrations` before picking threadmilling RPM — 3-flute single-form threadmills on larger pitches (e.g., M5) can excite high-frequency spindle/frame resonance if tooth-passing harmonics land on a structural mode.
+- Climb helical upward pass from the bottom of the thread; for M5 and larger threads in 6061, prefer **2 radial passes** (e.g., 70% rough + 30% finish/spring pass) or shift RPM onto the tool's stability-lobe sweet spot.
+- **Pre-unclamp rule:** Always **test-thread physical screws while the part is still clamped on its work offset**! If any thread feels snug from aluminum springback, run a quick `+0.04 mm` pitch-diameter spring pass before unclamping.
+
+---
+
+## 5. Multi-Op Flip & Registration (Op 1 → Op 2, Two-Probe Option 2 Strategy)
+
+1. **Design Op 1 for Op 2 datum transfer:** Machine the outer perimeter and at least one primary circular through-bore **`0.50 mm` past finished part thickness** so they provide flat parallel clamping walls and an exposed through-bore datum as soon as Op 2 faces off the carrier hat.
+2. **Two-Probe Z Datum (immune to uneven saw-cut stock):**
+   - Clamp the machined Op 1 outer walls upside-down resting cleanly on the vise step or parallels.
+   - **Never infer parallel ledge Z from jaw-insert-top minus nominal `jaw_height_mm` without physical measurement:** Physical vise step heights can differ from nominal CAD by several tenths of a millimeter. Always **probe the exposed parallel, vise step, or fixture plate directly** (or record the physically measured `measured_step_height_mm` on the jaw pair); treat any unmeasured nominal step offset as rough-only.
+   - Zero `G55 Z` at `Z_finished_top = Z_step + finished_part_height` so the finished bottom face is `Z = 0` and all saw-cut hat stock sits at `Z > 0`.
+   - Run a **Z Surface Map** (`review_surface_map` → `run_surface_map`) across the uneven saw-cut hat top to measure `Z_max_hat` and set a guaranteed-safe first facing pass Z without air-cutting or crashing into a high corner.
+3. **Two-stage Op 2 (`G55`) with mandatory `+0.50 mm` proud caliper checkpoint:**
+   - **Stage 2A (Hat removal to `+0.50 mm` proud):** Locate rough `G55` XY (boss center on machined outer walls) and face off the carrier hat from `Z_max_hat` down to **`Z = +0.50 mm` proud** of finished thickness to expose the Op 1 through-bore datum. Stop and **caliper actual part thickness front and back** to verify total height and parallelism, then skim the exact measured delta down to `Z = 0.00` (using the wet mirror facing recipe above for cosmetic finishes).
+   - **Stage 2B (Precision re-zero):** Probe **Bore Center (`G55`)** inside the exposed through-bore (`±0.01 mm` Op 1 ↔ Op 2 registration). Then break through any Op 1 collar-capped through-holes (`2–3 mm` shallow cut) and chamfer all bottom edges.
+
+---
+
+## 6. G-Code & CNCdeck Preflight Hygiene
+
+- **Z-only first move:** Always start every program with a Z-only rapid (`G0 Z15.000`) before any XY motion.
+- **Explicit XYZ after `M6`:** Always emit explicit `X`, `Y`, and `Z` on the first move after any `M6` tool change so CNCdeck's preflight path checker tracks 100% of moves (`geometry_complete: true`).
+- **Sliced/continuation programs:** Convert any sub-`Z = 0` rapid approaches (`G0 ... Z<0`) entering previously machined pockets into feed-controlled `G1 ... F600` moves (and verify every following cutting move sets its own explicit `F`).
+- **End-of-job clearance park:** End every program after `M5` by retracting and parking the gantry cleanly clear of the vise (e.g., `G0 Z45.000` → `G0 X130.000 Y90.000 Z45.000` in work coords for multi-tool programs, or `G53 G0 Z-2.000` → `G53 G0 X-2.000 Y-2.000` on single-tool programs).
+
+---
+
+## 7. Digital Twin Pre-Flight Gate (Before Cutting Metal)
+
+Before running any new or modified aluminum program on the mill, run these CNCdeck MCP tools against the staged program:
+
+1. **RPM Stability Lobes (`predict_stability_lobes`):** Query each cutter's stable RPM pockets against the machine's calibrated structural modes before posting CAM (or let Pareto tune `S` words automatically).
+2. **CutSim + Preflight Review (`simulate_cut` + `review_job`):** Confirm `0` blockers and `0` `steep_tight_helix` / `holder_stock_overlap` / `rapid_into_uncut_stock` / `through_cut_into_parallels` warnings.
+3. **Adversarial Gauntlet (`run_adversarial_gauntlet`):** Stress-test all 7 real-shop perturbations (nominal baseline, `+0.40 mm` saw-cut tall stock, `0.35°` skewed stock, `+0.05 mm` cutter runout, `-0.25 mm` proud-collar TLO, `+25%` chip-packing helix load, and mid-job Restart-from-Line safety). Address any critical failures before cutting.
+4. **Virtual FAI (`run_virtual_fai`):** For critical bores, bosses, walls, or overall heights (especially Op 2 flips), pass the feature list and tolerances to verify predicted 95% CI, Cpk, and dominant error contributor (deflection, thermal drift, or probe/TLO stackup) before cutting metal.
+5. **Pareto Optimization (`optimize_pareto_gcode`):** Compare the 4 Pareto candidates (`Fastest Safe`, `Balanced`, `Mirror Quiet`, `Chatter Tuned`) and persist the chosen candidate with `save_program`.
+6. **Optional Full Simulator Dress Rehearsal (simulator-only):** Switch the simulator to `configure_simulator_faults(profile: "carvera-air", time_scale: 25, saw_cut_ripple_mm: 0.4)` to dry-run multi-tool jobs, probing, `inject_simulator_fault`, and `power_cycle_simulator` recovery before touching physical stock.

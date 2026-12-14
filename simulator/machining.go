@@ -67,6 +67,12 @@ func (p *peer) toolLength(cmd string) {
 	epoch := p.s.jobEpoch
 	p.s.measuringTool = true
 	p.s.state = "Run"
+	isAir220c := p.s.isCarveraAir220cLocked()
+	probeWait := 500 * time.Millisecond
+	if isAir220c {
+		// Realistic Carvera Air M490.2 silent probe window scaled by TimeScale (>= 40 ms).
+		probeWait = p.s.scaleDurationLocked(2*time.Second, 40*time.Millisecond)
+	}
 	p.s.mu.Unlock()
 	p.text("ok\n")
 	p.status()
@@ -76,7 +82,7 @@ func (p *peer) toolLength(cmd string) {
 		select {
 		case <-p.ctx.Done():
 			return
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(probeWait):
 		}
 		p.s.mu.Lock()
 		if p.s.jobEpoch != epoch {
@@ -84,10 +90,47 @@ func (p *peer) toolLength(cmd string) {
 			p.s.mu.Unlock()
 			return
 		}
-		tlo, target := 34.230, -1
+		var tlo float64
+		if isAir220c {
+			p.s.tloMeasureSeq++
+			tlo = measureToolTLO(tool, p.s.tloMeasureSeq, p.s.toolTLOMap)
+		} else {
+			tlo = 34.230
+		}
+		if p.s.tloShiftMM != 0 {
+			tlo += p.s.tloShiftMM
+			p.s.tloShiftMM = 0
+		}
+		target := -1
 		p.s.faults.ToolNumber = &tool
 		p.s.faults.ToolOffset = &tlo
 		p.s.faults.TargetTool = &target
+		if isAir220c && midJob && p.s.playing {
+			// Real Carvera Air 2.2.0c briefly emits Idle with P[3]==1 (playing)
+			// during the post-M490.2 retract tick before resuming Run.
+			p.s.state = "Idle"
+			retractTick := p.s.scaleDurationLocked(150*time.Millisecond, 15*time.Millisecond)
+			p.s.mu.Unlock()
+			p.status()
+			select {
+			case <-p.ctx.Done():
+				return
+			case <-time.After(retractTick):
+			}
+			p.s.mu.Lock()
+			if p.s.jobEpoch != epoch {
+				p.s.measuringTool = false
+				p.s.mu.Unlock()
+				return
+			}
+			p.s.measuringTool = false
+			if p.s.playing {
+				p.s.state = "Run"
+			}
+			p.s.mu.Unlock()
+			p.status()
+			return
+		}
 		p.s.measuringTool = false
 		if midJob && p.s.playing {
 			p.s.state = "Run"

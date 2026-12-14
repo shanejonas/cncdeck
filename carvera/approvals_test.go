@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -250,5 +251,218 @@ func TestApprovalBuiltInDispatcherAndRestartPersistence(t *testing.T) {
 	res, err := c2.ApproveProposal(context.Background(), unknownProp.ID, "operator", "", nil)
 	if err == nil || res.State != ProposalFailed {
 		t.Fatalf("expected failure for unsupported built-in kind, got res=%+v err=%v", res, err)
+	}
+}
+
+func TestApprovalDeduplicationErrBusyAndReconciliation(t *testing.T) {
+	ctx := context.Background()
+	tool, target, tlo := 11, -1, -10.0
+	c, sim := openMachiningController(t, simulator.Faults{
+		Version:      "2.2.0c",
+		MotionDelay:  10 * time.Millisecond,
+		ToolNumber:   &tool,
+		TargetTool:   &target,
+		ToolOffset:   &tlo,
+		StockFixture: &simulator.StockFixture{},
+	})
+	setupProfile(t, c)
+
+	if _, err := c.SetAutonomy(AutonomyPolicy{Level: AutonomyPropose}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Deduplication: identical pending kind + canonical payload returns same ID and refreshes metadata.
+	p1, err := c.CreateProposal(ProposalRequest{
+		Actor:   "mcp",
+		Action:  ActionManualMove,
+		Kind:    "manual_jog",
+		Title:   "Jog X +5",
+		Summary: "Initial",
+		Payload: json.RawMessage(`{"axis":"X", "distance_mm": 5}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1Dup, err := c.CreateProposal(ProposalRequest{
+		Actor:   "mcp",
+		Action:  ActionManualMove,
+		Kind:    "manual_jog",
+		Title:   "Jog X +5 (updated)",
+		Summary: "Updated summary",
+		Payload: json.RawMessage(`{"distance_mm":5,"axis":"X"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p1Dup.ID != p1.ID || p1Dup.Title != "Jog X +5 (updated)" || p1Dup.Summary != "Updated summary" {
+		t.Fatalf("expected deduplicated proposal with same ID %q, got %+v", p1.ID, p1Dup)
+	}
+	pending, err := c.ListProposals(ProposalPending)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("expected 1 pending proposal after dedup, got %d (%+v)", len(pending), pending)
+	}
+
+	// 2. ErrBusy before dispatch leaves proposal pending instead of permanently failing it.
+	busyRes, err := c.ApproveProposal(ctx, p1.ID, "operator", "try while busy", func(ctx context.Context, prop Proposal) (string, error) {
+		return "", ErrBusy
+	})
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("expected ErrBusy, got %v", err)
+	}
+	if busyRes.State != ProposalPending || busyRes.Error != "" {
+		t.Fatalf("expected ErrBusy to leave proposal pending, got %+v", busyRes)
+	}
+	// Retry once machine is idle succeeds.
+	okRes, err := c.ApproveProposal(ctx, p1.ID, "operator", "retry", func(ctx context.Context, prop Proposal) (string, error) {
+		return "rec-ok", nil
+	})
+	if err != nil || okRes.State != ProposalCompleted || okRes.ExecutionRecordID != "rec-ok" {
+		t.Fatalf("expected retry after ErrBusy to complete, got %+v err=%v", okRes, err)
+	}
+
+	// 3. ApproveProposal on prepare_tool(11) when T11 is already loaded & Idle with valid TLO
+	// resolves cleanly as completed without sending M491 or M6!
+	cmdsBefore := len(sim.Commands())
+	pLoaded, err := c.CreateProposal(ProposalRequest{
+		Actor:   "mcp",
+		Action:  ActionToolChange,
+		Kind:    "prepare_tool",
+		Title:   "Prepare tool T11",
+		Payload: json.RawMessage(`{"tool":11}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciled, err := c.ApproveProposal(ctx, pLoaded.ID, "operator", "", nil)
+	if err != nil {
+		t.Fatalf("ApproveProposal for already-loaded T11 failed: %v", err)
+	}
+	if reconciled.State != ProposalCompleted || !strings.Contains(reconciled.DecisionNote, "already loaded") {
+		t.Fatalf("expected already-loaded reconciliation, got %+v", reconciled)
+	}
+	for _, cmd := range sim.Commands()[cmdsBefore:] {
+		if strings.HasPrefix(cmd, "M491") || strings.HasPrefix(cmd, "M6") {
+			t.Fatalf("expected no redundant M491/M6 when tool already loaded, saw %q", cmd)
+		}
+	}
+
+	// 4. ApproveProposal on prepare_tool(2) when T2 tool change is already in-flight resolves as superseded.
+	pInFlight, err := c.CreateProposal(ProposalRequest{
+		Actor:   "mcp",
+		Action:  ActionToolChange,
+		Kind:    "prepare_tool",
+		Title:   "Prepare tool T2",
+		Payload: json.RawMessage(`{"tool":2}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.toolChangeRunning = true
+	c.toolChangeTarget = 2
+	c.mu.Unlock()
+	supInFlight, err := c.ApproveProposal(ctx, pInFlight.ID, "operator", "", nil)
+	c.mu.Lock()
+	c.toolChangeRunning = false
+	c.toolChangeTarget = 0
+	c.mu.Unlock()
+	if err != nil {
+		t.Fatalf("ApproveProposal while matching tool change in-flight failed: %v", err)
+	}
+	if supInFlight.State != ProposalSuperseded || !strings.Contains(supInFlight.DecisionNote, "already in progress") {
+		t.Fatalf("expected in-flight tool change to resolve as superseded, got %+v", supInFlight)
+	}
+
+	// 5. Direct Manual("home") supersedes pending manual_home proposal.
+	pHome, err := c.CreateProposal(ProposalRequest{
+		Actor:  "mcp",
+		Action: ActionManualMove,
+		Kind:   "manual_home",
+		Title:  "Home XYZ",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeRec, err := c.Manual(ctx, "home", ManualRequest{Confirmed: true}, "direct-home-key")
+	if err != nil {
+		t.Fatalf("Manual(home): %v", err)
+	}
+	until(t, c, homeRec.ID, "completed")
+	gotHome, err := c.GetProposal(pHome.ID)
+	if err != nil || gotHome.State != ProposalSuperseded || gotHome.ExecutionRecordID != homeRec.ID {
+		t.Fatalf("expected manual_home proposal to be superseded by direct Manual(home), got %+v err=%v", gotHome, err)
+	}
+
+	// 6. Direct Manual("clear-alarm") supersedes pending manual_clear_alarm proposal.
+	if _, err := c.Control(ctx, "halt"); err != nil {
+		t.Fatalf("halt: %v", err)
+	}
+	pClear, err := c.CreateProposal(ProposalRequest{
+		Actor:  "mcp",
+		Action: ActionManualMove,
+		Kind:   "manual_clear_alarm",
+		Title:  "Clear alarm",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearRec, err := c.Manual(ctx, "clear-alarm", ManualRequest{Confirmed: true}, "direct-clear-key")
+	if err != nil {
+		t.Fatalf("Manual(clear-alarm): %v", err)
+	}
+	until(t, c, clearRec.ID, "completed")
+	gotClear, err := c.GetProposal(pClear.ID)
+	if err != nil || gotClear.State != ProposalSuperseded || gotClear.ExecutionRecordID != clearRec.ID {
+		t.Fatalf("expected manual_clear_alarm proposal to be superseded, got %+v err=%v", gotClear, err)
+	}
+
+	// 7. Re-home after alarm clear, then verify direct CalibrateTool supersedes pending calibrate_tool proposal.
+	reHomeRec, err := c.Manual(ctx, "home", ManualRequest{Confirmed: true}, "direct-rehome-key")
+	if err != nil {
+		t.Fatalf("Manual(re-home): %v", err)
+	}
+	until(t, c, reHomeRec.ID, "completed")
+	pCal, err := c.CreateProposal(ProposalRequest{
+		Actor:   "mcp",
+		Action:  ActionToolChange,
+		Kind:    "calibrate_tool",
+		Title:   "Calibrate T11",
+		Payload: json.RawMessage(`{"tool":11}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	calRec, err := c.CalibrateTool(ctx, 11, true)
+	if err != nil {
+		t.Fatalf("CalibrateTool(11): %v", err)
+	}
+	until(t, c, calRec.ID, "completed")
+	gotCal, err := c.GetProposal(pCal.ID)
+	if err != nil || gotCal.State != ProposalSuperseded || gotCal.ExecutionRecordID != calRec.ID {
+		t.Fatalf("expected calibrate_tool proposal to be superseded, got %+v err=%v", gotCal, err)
+	}
+
+	// 8. Direct StartJob supersedes pending start_job proposal for the same job_id.
+	cSim := machine(t, simulator.Faults{})
+	job := prepared(t, cSim)
+	jobPayload, _ := json.Marshal(map[string]string{"job_id": job.ID})
+	pJob, err := cSim.CreateProposal(ProposalRequest{
+		Actor:   "mcp",
+		Action:  ActionJobStart,
+		Kind:    "start_job",
+		Title:   "Start job",
+		Payload: jobPayload,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	startOp, err := cSim.StartJob(ctx, job.ID, "direct-start-job-key")
+	if err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	until(t, cSim, startOp.ID, "completed")
+	gotJobProp, err := cSim.GetProposal(pJob.ID)
+	if err != nil || gotJobProp.State != ProposalSuperseded || gotJobProp.ExecutionRecordID != startOp.ID {
+		t.Fatalf("expected start_job proposal to be superseded by direct StartJob, got %+v err=%v", gotJobProp, err)
 	}
 }

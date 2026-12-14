@@ -114,7 +114,14 @@ func (c *Controller) Probe(ctx context.Context, spec ProbeSpec, key string) (Rec
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				c.release()
+			}
+		}
+		defer release()
 		ctx, cancel := context.WithTimeout(c.ctx, time.Duration(plan.TimeoutSeconds*float64(time.Second)))
 		defer cancel()
 		var result protocol.ProbeResult
@@ -217,9 +224,11 @@ func (c *Controller) Probe(ctx context.Context, spec ProbeSpec, key string) (Rec
 			return c.fresh(t)
 		})
 		if err != nil {
+			release()
 			_ = c.transition(r.ID, outcome(err), err.Error(), map[string]any{"plan": plan, "measurement": result, "retract_confirmed": false})
 			return
 		}
+		release()
 		_ = c.transition(r.ID, "completed", "planner barrier acknowledged and fresh Idle observed (simulated)", map[string]any{"plan": plan, "measurement": result, "retract_confirmed": true})
 	}()
 	return r, nil

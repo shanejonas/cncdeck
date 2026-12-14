@@ -152,7 +152,14 @@ func (c *Controller) motion(ctx context.Context, spec *MoveSpec, key string) (Re
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				c.release()
+			}
+		}
+		defer release()
 		ctx, cancel := context.WithTimeout(c.ctx, time.Duration(plan.TimeoutSeconds*float64(time.Second)))
 		defer cancel()
 		err := c.session.transaction(ctx, func(t *transaction) error {
@@ -200,9 +207,11 @@ func (c *Controller) motion(ctx context.Context, spec *MoveSpec, key string) (Re
 			c.mu.Lock()
 			c.armedGeneration = 0
 			c.mu.Unlock()
+			release()
 			_ = c.transition(record.ID, outcome(err), err.Error(), plan)
 			return
 		}
+		release()
 		_ = c.transition(record.ID, "completed", "simulated completion observed", plan)
 	}()
 	return record, nil

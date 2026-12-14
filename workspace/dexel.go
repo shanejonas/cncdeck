@@ -132,14 +132,15 @@ var carveraAirMaterialLimits = map[string]MaterialLimits{
 
 // CutSimOptions configures 2.5D dexel material removal simulation.
 type CutSimOptions struct {
-	ResolutionMM float64         `json:"resolution_mm,omitempty"`
-	Material     string          `json:"material,omitempty"`
-	DefaultTool  CutTool         `json:"default_tool,omitempty"`
-	Tools        map[int]CutTool `json:"tools,omitempty"`
-	MaxSnapshots int             `json:"max_snapshots,omitempty"`
-	TargetPart   *Mesh           `json:"target_part,omitempty"`
-	TargetPose   *Pose           `json:"target_pose,omitempty"`
-	ToleranceMM  float64         `json:"tolerance_mm,omitempty"`
+	ResolutionMM float64              `json:"resolution_mm,omitempty"`
+	Material     string               `json:"material,omitempty"`
+	DefaultTool  CutTool              `json:"default_tool,omitempty"`
+	Tools        map[int]CutTool      `json:"tools,omitempty"`
+	Calibrations []CuttingCalibration `json:"calibrations,omitempty"`
+	MaxSnapshots int                  `json:"max_snapshots,omitempty"`
+	TargetPart   *Mesh                `json:"target_part,omitempty"`
+	TargetPose   *Pose                `json:"target_pose,omitempty"`
+	ToleranceMM  float64              `json:"tolerance_mm,omitempty"`
 	// AllMoveStats keeps every move in MoveStats without capping at maxMoveCutStats.
 	// Used internally by feed optimization so large 3D programs are optimized end-to-end.
 	AllMoveStats bool `json:"-"`
@@ -208,6 +209,8 @@ type PhysicsWarning struct {
 type DexelSnapshot struct {
 	MoveIndex        int       `json:"move_index"`
 	Line             int       `json:"line"`
+	Tool             int       `json:"tool,omitempty"`
+	ToolPlate        *Vec3     `json:"tool_plate_mm,omitempty"`
 	ElapsedSeconds   float64   `json:"elapsed_seconds"`
 	RemovedVolumeMM3 float64   `json:"removed_volume_mm3"`
 	Heights          []float32 `json:"heights_mm"`
@@ -234,9 +237,10 @@ type CutSimResult struct {
 	MoveStatsTruncated bool             `json:"move_stats_truncated,omitempty"`
 	Warnings           []PhysicsWarning `json:"warnings"`
 	WarningCounts      map[string]int   `json:"warning_counts,omitempty"`
-	WarningsTruncated  bool             `json:"warnings_truncated,omitempty"`
-	Snapshots          []DexelSnapshot  `json:"snapshots,omitempty"`
-	CADDiff            *CADDiffResult   `json:"cad_diff,omitempty"`
+	WarningsTruncated   bool                      `json:"warnings_truncated,omitempty"`
+	Snapshots           []DexelSnapshot           `json:"snapshots,omitempty"`
+	CADDiff             *CADDiffResult            `json:"cad_diff,omitempty"`
+	AppliedCalibrations []ResolvedToolCalibration `json:"applied_calibrations,omitempty"`
 }
 
 func defaultFallbackTool() CutTool {
@@ -559,6 +563,7 @@ func buildDexelGrid(stock Stock, requestedResMM float64) (DexelGrid, float64, er
 // evaluates per-move cutting engagement against Carvera Air material limits, and
 // optionally compares the finished dexel surface against a target CAD mesh.
 func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult, error) {
+	NormalizeStockOrientation(&setup)
 	if !validPose(setup.WorkOrigin) {
 		return CutSimResult{}, errors.New("invalid work origin pose")
 	}
@@ -696,9 +701,47 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	lastSnapshotCutMove := -1
 	hasLowEngagementPass := false
 	lastToolNum := -1
+	var lastCutTool int
+	var lastCutPlate *Vec3
+
+	// Resolve empirical cutting calibrations once per physical tool signature.
+	toolCalCache := make(map[string]ResolvedToolCalibration)
+	toolCalMatched := make(map[string]bool)
+	appliedCalSeen := make(map[string]bool)
+	resolveSimCal := func(t CutTool) (MaterialLimits, ResolvedToolCalibration, bool) {
+		if len(opts.Calibrations) == 0 {
+			return matLimits, ResolvedToolCalibration{}, false
+		}
+		sig := ToolSignature(t)
+		cal, cached := toolCalCache[sig]
+		matched := toolCalMatched[sig]
+		if !cached {
+			cal, matched = ResolveToolCalibration(matLimits.Name, t, opts.Calibrations)
+			toolCalCache[sig] = cal
+			toolCalMatched[sig] = matched
+		}
+		if !matched {
+			return matLimits, ResolvedToolCalibration{}, false
+		}
+		if !appliedCalSeen[cal.CalibrationID] {
+			appliedCalSeen[cal.CalibrationID] = true
+			res.AppliedCalibrations = append(res.AppliedCalibrations, cal)
+		}
+		eff := matLimits
+		if cal.Kc11Scale > 0 {
+			eff.Kc11MPa *= cal.Kc11Scale
+		}
+		return eff, cal, true
+	}
+
+	var helixActive bool
+	var helixCenterX, helixCenterY, helixStartZ float64
+	var helixWarned bool
 
 	for moveIdx, m := range report.Moves {
 		if !isSimulatableMove(m) {
+			helixActive = false
+			helixWarned = false
 			continue
 		}
 
@@ -753,6 +796,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			hasLowEngagementPass = false
 		}
 		lastToolNum = toolNum
+		stepMatLimits, stepCal, hasStepCal := resolveSimCal(tool)
 
 		var moveDurSec float64
 		if pathLen > 0 {
@@ -847,6 +891,12 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					Limit:       rapidStockMarginMM,
 					Coordinates: setup.Stock.Pose.Apply(worstStockPt),
 				})
+			}
+			if m.Motion == "G0" {
+				if stockPts[len(stockPts)-1][2]-stockPts[0][2] > 0.5 || xyLen > tool.DiameterMM {
+					helixActive = false
+					helixWarned = false
+				}
 			}
 			continue
 		}
@@ -1046,7 +1096,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 							effectiveWinDepth = pitchEst
 						}
 					}
-					forceN, powerW, deflMM := computeStepPhysics(stepEngDeg, effectiveWinDepth, feedVal, rpmVal, tool, matLimits)
+					forceN, powerW, deflMM := computeStepPhysics(stepEngDeg, effectiveWinDepth, feedVal, rpmVal, tool, stepMatLimits)
 					if forceN > moveMaxForceN {
 						moveMaxForceN = forceN
 					}
@@ -1232,6 +1282,37 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 				})
 			}
 			dz := stockPts[len(stockPts)-1][2] - stockPts[0][2]
+			if dz > 0.5 {
+				helixActive = false
+				helixWarned = false
+			} else if m.Arc != nil && m.Arc.Plane == "G17" && dz < -1e-4 && xyLen > 1e-6 && tool.Kind != "threadmill" && tool.DiameterMM > 0 {
+				rampDeg := math.Atan2(-dz, xyLen) * 180.0 / math.Pi
+				cx, cy := m.Arc.Center[0], m.Arc.Center[1]
+				if !helixActive || math.Hypot(cx-helixCenterX, cy-helixCenterY) > tool.DiameterMM*0.5 {
+					helixActive = true
+					helixCenterX, helixCenterY = cx, cy
+					helixStartZ = stockPts[0][2]
+					helixWarned = false
+				}
+				continuousDepth := helixStartZ - stockPts[len(stockPts)-1][2]
+				tightGap := m.Arc.Radius < tool.DiameterMM*0.15
+				steepRamp := rampDeg > 6.0
+				if !helixWarned && continuousDepth > tool.DiameterMM*2.0 && (tightGap || steepRamp) {
+					helixWarned = true
+					addWarning(PhysicsWarning{
+						Line:        m.Line,
+						Code:        "steep_tight_helix",
+						Severity:    "warning",
+						Message:     fmt.Sprintf("Line %d (%s): continuous helical bore descends %.1f mm without a chip-clearing peck retract (orbit radius %.3f mm, %.1f° ramp) — pilot-drill or add peck retracts every ~2 mm to prevent chip packing", m.Line, m.Motion, continuousDepth, m.Arc.Radius, rampDeg),
+						Metric:      continuousDepth,
+						Limit:       tool.DiameterMM * 2.0,
+						Coordinates: warnPlatePt,
+					})
+				}
+			} else if xyLen > tool.DiameterMM {
+				helixActive = false
+				helixWarned = false
+			}
 			if dz < -1e-6 && feedVal > 0 && pathLen > 1e-9 {
 				plungeRate := feedVal * (-dz / pathLen)
 				if plungeRate > matLimits.MaxPlungeMMMin {
@@ -1277,37 +1358,51 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					hasLowEngagementPass = true
 				}
 			}
-			if moveMaxDeflectionMM > maxDeflectionWarningMM {
+			deflWarnLimit := maxDeflectionWarningMM
+			if hasStepCal && stepCal.MaxDeflection > 0 && stepCal.MaxDeflection < deflWarnLimit {
+				deflWarnLimit = stepCal.MaxDeflection
+			}
+			if moveMaxDeflectionMM > deflWarnLimit {
 				addWarning(PhysicsWarning{
 					Line:        m.Line,
 					Code:        "excessive_deflection",
 					Severity:    "warning",
-					Message:     fmt.Sprintf("Line %d (%s): cantilever tool deflection %.4f mm exceeds %.2f mm limit", m.Line, m.Motion, moveMaxDeflectionMM, maxDeflectionWarningMM),
+					Message:     fmt.Sprintf("Line %d (%s): cantilever tool deflection %.4f mm exceeds %.3f mm limit", m.Line, m.Motion, moveMaxDeflectionMM, deflWarnLimit),
 					Metric:      moveMaxDeflectionMM,
-					Limit:       maxDeflectionWarningMM,
+					Limit:       deflWarnLimit,
 					Coordinates: setup.Stock.Pose.Apply(moveMaxDeflectionPt),
 				})
 			}
-			if moveMaxPowerW > maxSpindlePowerWarningW {
+			powerWarnLimit := maxSpindlePowerWarningW
+			if hasStepCal && stepCal.MaxPowerW > 0 {
+				powerWarnLimit = stepCal.MaxPowerW
+			}
+			if moveMaxPowerW > powerWarnLimit {
 				addWarning(PhysicsWarning{
 					Line:        m.Line,
 					Code:        "spindle_power_limit",
 					Severity:    "warning",
-					Message:     fmt.Sprintf("Line %d (%s): cutting power %.1f W exceeds Carvera Air %.0f W limit (200 W spindle envelope)", m.Line, m.Motion, moveMaxPowerW, maxSpindlePowerWarningW),
+					Message:     fmt.Sprintf("Line %d (%s): cutting power %.1f W exceeds Carvera Air %.0f W limit (200 W spindle envelope)", m.Line, m.Motion, moveMaxPowerW, powerWarnLimit),
 					Metric:      moveMaxPowerW,
-					Limit:       maxSpindlePowerWarningW,
+					Limit:       powerWarnLimit,
 					Coordinates: setup.Stock.Pose.Apply(moveMaxPowerPt),
 				})
 			}
 		}
 
 		cutMoveCount++
+		ptCopy := endPlate
+		lastCutTool = toolNum
+		lastCutPlate = &ptCopy
 		if snapshotInterval > 0 && (cutMoveCount%snapshotInterval == 0 || cutMoveCount == totalCutMoves) && len(res.Snapshots) < maxSnapshots {
 			snapHeights := make([]float32, len(heights))
 			copy(snapHeights, heights)
+			snapPt := endPlate
 			res.Snapshots = append(res.Snapshots, DexelSnapshot{
 				MoveIndex:        moveIdx,
 				Line:             m.Line,
+				Tool:             toolNum,
+				ToolPlate:        &snapPt,
 				ElapsedSeconds:   elapsedSec,
 				RemovedVolumeMM3: totalRemovedVol,
 				Heights:          snapHeights,
@@ -1323,6 +1418,8 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		res.Snapshots = append(res.Snapshots, DexelSnapshot{
 			MoveIndex:        len(report.Moves) - 1,
 			Line:             report.Lines,
+			Tool:             lastCutTool,
+			ToolPlate:        lastCutPlate,
 			ElapsedSeconds:   elapsedSec,
 			RemovedVolumeMM3: totalRemovedVol,
 			Heights:          snapHeights,
@@ -1339,7 +1436,7 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	res.Grid = grid
 
 	if opts.TargetPart != nil {
-		targetPose := setup.Stock.Pose
+		targetPose := Pose{Position: setup.Stock.Pose.Position, Yaw: 0}
 		if opts.TargetPose != nil {
 			targetPose = *opts.TargetPose
 		}

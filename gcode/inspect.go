@@ -68,11 +68,12 @@ type ArcParams struct {
 
 // ToolSegment summarizes motion blocks and work extents recorded under one tool.
 type ToolSegment struct {
-	Tool         int               `json:"tool"`
-	StartLine    int               `json:"start_line"`
-	EndLine      int               `json:"end_line"`
-	MotionBlocks int               `json:"motion_blocks"`
-	WorkBounds   map[string]Extent `json:"work_bounds_mm,omitempty"`
+	Tool             int               `json:"tool"`
+	StartLine        int               `json:"start_line"`
+	EndLine          int               `json:"end_line"`
+	MotionBlocks     int               `json:"motion_blocks"`
+	EstimatedSeconds float64           `json:"estimated_seconds,omitempty"`
+	WorkBounds       map[string]Extent `json:"work_bounds_mm,omitempty"`
 }
 
 // Move records interpreted endpoints and modal context. Nil coordinates remain unknown.
@@ -104,6 +105,7 @@ type Report struct {
 	FeedMMMin              *Extent                      `json:"feed_mm_min"`
 	SpindleRPM             *Extent                      `json:"spindle_rpm_commands"`
 	Actions                []Action                     `json:"actions"`
+	TotalActions           int                          `json:"total_actions,omitempty"`
 	Issues                 []Issue                      `json:"issues"`
 	DetailsTruncated       bool                         `json:"details_truncated"`
 	Notes                  []string                     `json:"notes"`
@@ -117,6 +119,85 @@ type word struct {
 type point [3]*float64
 
 func ptr(v float64) *float64 { return &v }
+
+func checkAxisFeedLimits(p *inspector, line int, start, end point, arcParams *ArcParams) {
+	axes := [3]string{"X", "Y", "Z"}
+	feed := *p.feed
+	if arcParams != nil {
+		arcLen := arcParams.Radius * arcParams.Sweep
+		hIdx := 2
+		switch arcParams.Plane {
+		case "G18":
+			hIdx = 1
+		case "G19":
+			hIdx = 0
+		}
+		var dh float64
+		if start[hIdx] != nil && end[hIdx] != nil {
+			dh = math.Abs(*end[hIdx] - *start[hIdx])
+		}
+		totalLen := math.Hypot(arcLen, dh)
+		if totalLen > 0 {
+			for i, axis := range axes {
+				l := p.setup.Limits[axis]
+				if l.MaxFeed == nil {
+					continue
+				}
+				var axisFeed float64
+				if i == hIdx {
+					if dh == 0 {
+						continue
+					}
+					axisFeed = (dh / totalLen) * feed
+				} else {
+					if arcLen == 0 {
+						continue
+					}
+					axisFeed = (arcLen / totalLen) * feed
+				}
+				if axisFeed > *l.MaxFeed+1e-6 {
+					p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
+				}
+			}
+			return
+		}
+	}
+
+	allKnown := true
+	var d [3]float64
+	for i := 0; i < 3; i++ {
+		if end[i] != nil {
+			if start[i] == nil {
+				allKnown = false
+				break
+			}
+			d[i] = *end[i] - *start[i]
+		}
+	}
+	if allKnown {
+		dist := math.Sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2])
+		if dist > 0 {
+			for i, axis := range axes {
+				l := p.setup.Limits[axis]
+				if l.MaxFeed == nil || d[i] == 0 {
+					continue
+				}
+				axisFeed := (math.Abs(d[i]) / dist) * feed
+				if axisFeed > *l.MaxFeed+1e-6 {
+					p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
+				}
+			}
+			return
+		}
+	}
+
+	for i, axis := range axes {
+		l := p.setup.Limits[axis]
+		if l.MaxFeed != nil && feed > *l.MaxFeed && end[i] != nil && (start[i] == nil || *start[i] != *end[i]) {
+			p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
+		}
+	}
+}
 func finite(v float64) bool  { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 func wcs(s string) bool {
 	switch s {
@@ -228,10 +309,15 @@ func (p *inspector) issue(line int, code, message string, geometry bool) {
 	}
 }
 func (p *inspector) action(line int, code string, value *float64) {
+	p.report.TotalActions++
 	if len(p.report.Actions) < 1000 {
 		p.report.Actions = append(p.report.Actions, Action{line, code, value})
-	} else {
-		p.report.DetailsTruncated = true
+		return
+	}
+	// Once the 1,000-entry detail slice is full, keep the final spindle state
+	// transition visible at the tail without setting DetailsTruncated.
+	if code == "M3" || code == "M4" || code == "M5" {
+		p.report.Actions[len(p.report.Actions)-1] = Action{line, code, value}
 	}
 }
 func addExtent(m map[string]Extent, key string, v float64) {
@@ -491,8 +577,19 @@ func (p *inspector) block(line int, ws []word) {
 				p.plane = g
 			case wcs(g):
 				modal("coordinate system")
-				p.coord = g
-				p.work = p.convert(p.machine, false)
+				if g != p.coord {
+					prevCoord := p.coord
+					prevWorkZ := p.work[2]
+					p.coord = g
+					p.work = p.convert(p.machine, false)
+					if p.work[2] == nil && prevWorkZ != nil && p.pendingToolChangeTLO && prevCoord != "" {
+						oldOff := p.setup.WorkOffsets[prevCoord]
+						newOff := p.setup.WorkOffsets[g]
+						if len(oldOff) >= 3 && len(newOff) >= 3 && p.setup.Rotations[prevCoord] == 0 && p.setup.Rotations[g] == 0 {
+							p.work[2] = ptr(*prevWorkZ + oldOff[2] - newOff[2])
+						}
+					}
+				}
 			case g == "G0" || g == "G1" || g == "G2" || g == "G3":
 				modal("motion")
 				p.motion = g
@@ -701,14 +798,6 @@ func (p *inspector) block(line int, ws []word) {
 	if p.motion != "G0" && p.feedMode == "G94" && p.feed == nil {
 		p.issue(line, "unknown_feed", "Cutting feed is not established by the program or setup", false)
 	}
-	if p.feed != nil && p.motion != "G0" {
-		for i, axis := range []string{"X", "Y", "Z"} {
-			l := p.setup.Limits[axis]
-			if l.MaxFeed != nil && *p.feed > *l.MaxFeed && end[i] != nil && (start[i] == nil || *start[i] != *end[i]) {
-				p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
-			}
-		}
-	}
 	points := []point{start, end}
 	var arcParams *ArcParams
 	if p.motion == "G2" || p.motion == "G3" {
@@ -720,18 +809,33 @@ func (p *inspector) block(line int, ws []word) {
 			return
 		}
 	}
+	if p.feed != nil && p.motion != "G0" {
+		checkAxisFeedLimits(p, line, start, end, arcParams)
+	}
+	prevWork := p.work
+	_, zCommanded := values['Z']
 	for _, q := range points {
 		if machineBlock {
-			p.record(line, p.convert(q, false), q)
+			w := p.convert(q, false)
+			// After M6 with pending TLO, work Z cannot be derived from machine Z.
+			// Preserve known pre-block work Z for the move start (before G53 moves Z)
+			// or when this G53 block does not move Z, so valid G53 parks do not
+			// clear GeometryComplete.
+			if w[2] == nil && p.pendingToolChangeTLO && prevWork[2] != nil && (!zCommanded || q[2] == nil) {
+				w[2] = prevWork[2]
+			}
+			p.record(line, w, q)
 		} else {
 			p.record(line, q, p.convert(q, true))
 		}
 	}
-	p.report.EstimatedSeconds += segmentDurationSeconds(p.motion, start, end, arcParams, p.feed)
+	segDur := segmentDurationSeconds(p.motion, start, end, arcParams, p.feed)
+	p.report.EstimatedSeconds += segDur
 	if p.activeSeg >= 0 {
 		seg := &p.report.ToolSegments[p.activeSeg]
 		seg.MotionBlocks++
 		seg.EndLine = line
+		seg.EstimatedSeconds += segDur
 	}
 	if p.setup.IncludeMoves {
 		limit := maxRecordedMoves
@@ -766,6 +870,15 @@ func (p *inspector) block(line int, ws []word) {
 	if machineBlock {
 		p.machine = end
 		p.work = p.convert(end, false)
+		if p.work[2] == nil && p.pendingToolChangeTLO {
+			if !zCommanded && prevWork[2] != nil {
+				p.work[2] = prevWork[2]
+			} else if zCommanded && p.machine[2] != nil {
+				// Machine Z changed while TLO is pending; work Z is unknown until
+				// re-established by a subsequent absolute work-frame Z move.
+				p.postM6UnknownAxis[2] = true
+			}
+		}
 	} else {
 		p.work = end
 		p.machine = p.convert(end, true)

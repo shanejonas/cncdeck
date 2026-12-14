@@ -243,7 +243,7 @@ func (c *Controller) inspectJawSweep(ctx context.Context, revision int, id, mode
 		p.TLO = *t.StatusTLO
 	}
 	if err := jawInputs(t.Diagnostic, false); err != nil {
-		p.Problems = append(p.Problems, err.Error())
+		p.Problems = append(p.Problems, sentenceCaseProblem(err.Error()))
 	}
 
 	status := t.Status
@@ -258,7 +258,7 @@ func (c *Controller) inspectJawSweep(ctx context.Context, revision int, id, mode
 		p.Problems = append(p.Problems, "Set the machine feed override to 100%.")
 	}
 	if err := jawModes(status.Report); err != nil {
-		p.Problems = append(p.Problems, err.Error())
+		p.Problems = append(p.Problems, sentenceCaseProblem(err.Error()))
 	}
 	start := workspace.Vec3(status.Report.Machine[:3])
 	if mode != "" {
@@ -303,20 +303,47 @@ func (c *Controller) inspectJawSweep(ctx context.Context, revision int, id, mode
 
 // Firmware 2.2.0c reports O when a height compensation transform is installed.
 func jawModes(r *protocol.Report) error {
+	if err := machiningModes(r); err != nil {
+		return err
+	}
+	rotation, err := strconv.ParseFloat(r.Fields["R"], 64)
+	if err != nil || rotation != 0 {
+		return errors.New("the sweep requires metric absolute mode, zero work rotation, no height compensation and no active tool change or halt")
+	}
+	return nil
+}
+
+// machiningModes verifies metric absolute mode with no height compensation, active tool change, or halt,
+// while allowing finite WCS work rotation (G10 L2 R) handled explicitly by job review and tool changes.
+func machiningModes(r *protocol.Report) error {
 	flags := strings.Split(r.Fields["C"], ",")
 	rotation, err := strconv.ParseFloat(r.Fields["R"], 64)
 	_, comp := r.Fields["O"]
 	_, atc := r.Fields["A"]
 	_, halt := r.Fields["H"]
-	if comp || atc || halt || len(flags) != 4 || flags[2] != "0" || flags[3] != "1" || err != nil || rotation != 0 {
-		return errors.New("the sweep requires metric absolute mode, zero work rotation, no height compensation and no active tool change or halt")
+	if comp || atc || halt || len(flags) != 4 || flags[2] != "0" || flags[3] != "1" || err != nil || !finite(rotation) {
+		return errors.New("machining requires metric absolute mode, no height compensation and no active tool change or halt")
 	}
 	return nil
 }
+func sentenceCaseProblem(msg string) string {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return msg
+	}
+	if msg[0] >= 'a' && msg[0] <= 'z' {
+		msg = strings.ToUpper(msg[:1]) + msg[1:]
+	}
+	if !strings.HasSuffix(msg, ".") && !strings.HasSuffix(msg, "!") && !strings.HasSuffix(msg, "?") {
+		msg += "."
+	}
+	return msg
+}
+
 func jawInputs(d protocol.DiagnosticReport, permitContact bool) error {
 	for _, pin := range []*bool{d.SpindleOn, d.LaserOn, d.EmergencyStop, d.CalibrationTriggered} {
 		if pin == nil || *pin {
-			return errors.New("spindle, laser, E-stop and setter inputs must be known and inactive")
+			return errors.New("spindle, laser, E-Stop and setter inputs must be known and inactive")
 		}
 	}
 	if d.ProbeTriggered == nil || (!permitContact && *d.ProbeTriggered) {
@@ -423,8 +450,93 @@ func (c *Controller) RunJawSweep(ctx context.Context, id string, confirmed bool)
 		if err = c.transition(id, "completed", "Five fresh contacts measured and final retract confirmed.", result); err != nil {
 			return rec, err
 		}
+		if p.Source == "machine" && result.Fit != nil {
+			c.recordHardwareJawIndication(id, *p, result)
+		}
 	}
 	return c.Record(id)
+}
+
+// recordHardwareJawIndication persists a completed live-hardware 5-point jaw
+// indication into the saved workspace (clearing fixed.NeedsReposition and
+// recording a hardware-verified FaceRegistration) without bumping Revision.
+func (c *Controller) recordHardwareJawIndication(id string, p JawSweep, result JawReading) {
+	if result.Fit == nil {
+		return
+	}
+	offsetErr := 0.0
+	if prof, err := c.Profile(); err == nil && len(result.Centers) > 0 {
+		if snapSetup, err := c.Workspace(); err == nil {
+			if snapVise, err := jawVise(snapSetup, p.Vise); err == nil && workspace.FixedKey(snapSetup, snapVise) == p.Key {
+				if _, plate, err := c.jawPosition(snapSetup, snapVise, prof, result.Centers[0]); err == nil {
+					insetVal := workspace.SmoothInsert().Inset
+					if snapVise.Jaws.Reference.Inset != nil {
+						insetVal = *snapVise.Jaws.Reference.Inset
+					}
+					nominalMach := plate.Apply(snapVise.Jaws.Fixed.Pose.Apply(workspace.Vec3{0, insetVal, 0}))
+					faceYawRad := (plate.Yaw + snapVise.Jaws.Fixed.Pose.Yaw) * math.Pi / 180.0
+					nx, ny := -math.Sin(faceYawRad), math.Cos(faceYawRad)
+					delta := (result.Fit.FaceMidXY[0]-nominalMach[0])*nx + (result.Fit.FaceMidXY[1]-nominalMach[1])*ny
+					if finite(delta) && math.Abs(delta) <= 5 {
+						offsetErr = delta
+					}
+				}
+			}
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.workspace()
+	if err != nil {
+		return
+	}
+	var vise *workspace.Vise
+	for i := range s.Vises {
+		if s.Vises[i].ID == p.Vise && s.Vises[i].Jaws != nil {
+			vise = &s.Vises[i]
+			break
+		}
+	}
+	if vise == nil || workspace.FixedKey(s, *vise) != p.Key {
+		return
+	}
+	insetVal := workspace.SmoothInsert().Inset
+	if vise.Jaws.Reference.Inset != nil {
+		insetVal = *vise.Jaws.Reference.Inset
+	}
+	facePose := vise.Jaws.Fixed.Pose
+	facePose.Position = facePose.Apply(workspace.Vec3{0, insetVal + offsetErr, 0})
+	facePose.Yaw += result.Fit.Angle
+
+	reg := workspace.FaceRegistration{
+		ID:               id,
+		Key:              p.Key,
+		State:            "indicated",
+		Source:           "machine",
+		HardwareVerified: true,
+		Face:             facePose,
+		AngleError:       result.Fit.Angle,
+		OffsetError:      offsetErr,
+		AcrossSpan:       result.Fit.Across,
+		RMS:              result.Fit.RMS,
+		WithinTolerance:  math.Abs(result.Fit.Angle) <= 0.02,
+		Contacts:         slices.Clone(result.Centers),
+		Reason:           "Measured fixed jaw face via 5-point hardware indication sweep.",
+		MeasuredAt:       time.Now().UTC(),
+	}
+	if vise.Jaws.Registration != nil {
+		vise.Jaws.RegistrationHistory = append(vise.Jaws.RegistrationHistory, *vise.Jaws.Registration)
+		if len(vise.Jaws.RegistrationHistory) > 20 {
+			vise.Jaws.RegistrationHistory = vise.Jaws.RegistrationHistory[len(vise.Jaws.RegistrationHistory)-20:]
+		}
+	}
+	vise.Jaws.Fixed.NeedsReposition = false
+	vise.Jaws.Registration = &reg
+	workspace.RefreshDependencies(&s)
+	if err := s.Validate(); err != nil {
+		return
+	}
+	_ = c.store.setSetting("workspace", s)
 }
 
 func (c *Controller) jawAt(t *transaction, p JawSweep, want workspace.Vec3, permitContact bool) error {
@@ -582,7 +694,10 @@ func (c *Controller) LatestJawReading(id string) (map[string]any, error) {
 		}
 		rec := row
 		latest = &rec
-		current = row.State == "completed" && reading.Plan.Key == workspace.FixedKey(s, v) && reading.Plan.Probe == s.Probe
+		current = row.State == "completed" &&
+			reading.Plan.Key == workspace.FixedKey(s, v) &&
+			reading.Plan.Probe.Kind == s.Probe.Kind &&
+			math.Abs(reading.Plan.Probe.TipDiameter-s.Probe.TipDiameter) <= 1e-6
 	}
 	return map[string]any{"record": latest, "matches_fixed_setup": current}, nil
 }

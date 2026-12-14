@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
 	"cncdeck/carvera"
 	"cncdeck/gcode"
@@ -125,6 +126,454 @@ func (s *Server) registerPillarTools() {
 		},
 	)
 
+	s.addTool(
+		"analyze_flight_recording",
+		"Correlate a saved flight recording's spindle load, PWM headroom, RPM droop, and acoustic chatter against CutSim physics predictions line-by-line, returning per-operation scorecards, hotspots, and conservatively damped CuttingCalibration proposals keyed by physical tool signature.",
+		objSchema(map[string]any{
+			"job_id": map[string]any{"type": "string", "description": "Job record ID."},
+		}, "job_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				JobID string `json:"job_id"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if strings.TrimSpace(args.JobID) == "" {
+				return toolErrMsg("job_id is required")
+			}
+			v, err := s.ctrl.AnalyzeFlightRecording(ctx, args.JobID)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(v)
+		},
+	)
+
+	s.addTool(
+		"get_media_recording_status",
+		"Read the per-job webcam MP4 and microphone WAV recording policy and live recorder status.",
+		nil,
+		func(_ context.Context, _ json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			return toolJSON(s.ctrl.MediaRecorderStatus())
+		},
+	)
+
+	s.addTool(
+		"set_media_recording_policy",
+		"Configure automatic per-job webcam MP4 and microphone WAV capture (including spindle-active-only gating, video FPS, CRF, bitrate cap, and retention cap).",
+		objSchema(map[string]any{
+			"enabled":                map[string]any{"type": "boolean", "description": "Enable automatic per-job A/V recording."},
+			"record_video":           map[string]any{"type": "boolean", "description": "Record H.264 MP4 from the configured shop camera."},
+			"record_audio":           map[string]any{"type": "boolean", "description": "Record 16 kHz mono WAV from the configured microphone."},
+			"spindle_active_only":    map[string]any{"type": "boolean", "description": "Record only while the spindle is running (pauses during tool changes and holds)."},
+			"split_by_operation":     map[string]any{"type": "boolean", "description": "Split multi-operation jobs into separate per-operation MP4 and WAV files under ops/ (default true)."},
+			"video_fps":              map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Target webcam recording framerate (default 12 fps)."},
+			"video_crf":              map[string]any{"type": "integer", "minimum": 16, "maximum": 35, "description": "H.264 Constant Rate Factor quality target (16–35; lower is higher quality, default 26)."},
+			"video_max_bitrate_kbps": map[string]any{"type": "integer", "minimum": 250, "maximum": 20000, "description": "Maximum H.264 video bitrate cap in kbps (250–20000, default 2500)."},
+			"max_storage_mb":         map[string]any{"type": "integer", "minimum": 100, "maximum": 512000, "description": "Disk cap in MiB before pruning oldest job media directories (default 10240 MiB)."},
+		}),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			cur, err := s.ctrl.MediaRecordingPolicy()
+			if err != nil {
+				cur = carvera.DefaultMediaRecordingPolicy()
+			}
+			var patch struct {
+				Enabled             *bool `json:"enabled"`
+				RecordVideo         *bool `json:"record_video"`
+				RecordAudio         *bool `json:"record_audio"`
+				SpindleActiveOnly   *bool `json:"spindle_active_only"`
+				SplitByOperation    *bool `json:"split_by_operation"`
+				VideoFPS            *int  `json:"video_fps"`
+				VideoCRF            *int  `json:"video_crf"`
+				VideoMaxBitrateKbps *int  `json:"video_max_bitrate_kbps"`
+				MaxStorageMB        *int  `json:"max_storage_mb"`
+			}
+			if err := decodeArgs(raw, &patch); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if patch.Enabled != nil {
+				cur.Enabled = *patch.Enabled
+			}
+			if patch.RecordVideo != nil {
+				cur.RecordVideo = *patch.RecordVideo
+			}
+			if patch.RecordAudio != nil {
+				cur.RecordAudio = *patch.RecordAudio
+			}
+			if patch.SpindleActiveOnly != nil {
+				cur.SpindleActiveOnly = *patch.SpindleActiveOnly
+			}
+			if patch.SplitByOperation != nil {
+				cur.SplitByOperation = *patch.SplitByOperation
+			}
+			if patch.VideoFPS != nil {
+				cur.VideoFPS = *patch.VideoFPS
+			}
+			if patch.VideoCRF != nil {
+				if *patch.VideoCRF < 16 || *patch.VideoCRF > 35 {
+					return toolErrMsg("video_crf must be between 16 and 35")
+				}
+				cur.VideoCRF = *patch.VideoCRF
+			}
+			if patch.VideoMaxBitrateKbps != nil {
+				if *patch.VideoMaxBitrateKbps < 250 || *patch.VideoMaxBitrateKbps > 20000 {
+					return toolErrMsg("video_max_bitrate_kbps must be between 250 and 20000")
+				}
+				cur.VideoMaxBitrateKbps = *patch.VideoMaxBitrateKbps
+			}
+			if patch.MaxStorageMB != nil {
+				cur.MaxStorageMB = *patch.MaxStorageMB
+			}
+			saved, err := s.ctrl.SetMediaRecordingPolicy(cur)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(saved)
+		},
+	)
+
+	s.addTool(
+		"get_flight_media",
+		"Inspect recorded webcam video (video.mp4), microphone audio (audio.wav), cutting-segment timestamps, and HTTP/local paths for a completed job.",
+		objSchema(map[string]any{
+			"job_id": map[string]any{"type": "string", "description": "Job record ID."},
+		}, "job_id"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				JobID string `json:"job_id"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			jobID := strings.TrimSpace(args.JobID)
+			if jobID == "" {
+				return toolErrMsg("job_id is required")
+			}
+			rec, err := s.ctrl.GetFlightRecording(jobID)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			videoPath, _, vErr := s.ctrl.FlightMediaPath(jobID, "video")
+			audioPath, _, aErr := s.ctrl.FlightMediaPath(jobID, "audio")
+			out := map[string]any{
+				"job_id":             jobID,
+				"job_name":           rec.JobName,
+				"media":              rec.Media,
+				"has_video":          vErr == nil,
+				"has_audio":          aErr == nil,
+				"video_url":          fmt.Sprintf("/telemetry/recordings/%s/video", jobID),
+				"filtered_video_url": fmt.Sprintf("/telemetry/recordings/%s/video?filter=spindle", jobID),
+				"audio_url":          fmt.Sprintf("/telemetry/recordings/%s/audio", jobID),
+				"filtered_audio_url": fmt.Sprintf("/telemetry/recordings/%s/audio?filter=spindle", jobID),
+				"bundle_url":         fmt.Sprintf("/telemetry/recordings/%s/bundle.zip", jobID),
+			}
+			if vErr == nil {
+				out["video_path"] = videoPath
+			}
+			if aErr == nil {
+				out["audio_path"] = audioPath
+			}
+			return toolJSON(out)
+		},
+	)
+
+	s.addTool(
+		"generate_flight_timelapse",
+		"Generate a telemetry-synced H.264 MP4 timelapse from a completed flight recording's recorded video segments (mode: stepdowns or passes).",
+		objSchema(map[string]any{
+			"flight_id": map[string]any{
+				"type":        "string",
+				"description": "Completed flight recording / job ID.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"enum":        []string{"stepdowns", "passes"},
+				"description": "Keyframe selection mode: stepdowns (default) or passes.",
+			},
+		}, "flight_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				FlightID string `json:"flight_id"`
+				Mode     string `json:"mode"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			flightID := strings.TrimSpace(args.FlightID)
+			if flightID == "" {
+				return toolErrMsg("flight_id is required")
+			}
+			mode := strings.TrimSpace(args.Mode)
+			if mode == "" {
+				mode = carvera.TimelapseModeStepdowns
+			}
+			tl, err := s.ctrl.GenerateFlightTimelapse(ctx, flightID, mode)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(tl)
+		},
+	)
+
+	s.addTool(
+		"export_job_debug_bundle",
+		"Package a job's G-code, flight telemetry/FFT JSON, post-run physics analysis, workspace & tool snapshots, visual checkpoints, video.mp4, and audio.wav into a single debug bundle .zip file on disk.",
+		objSchema(map[string]any{
+			"job_id":      map[string]any{"type": "string", "description": "Job record ID."},
+			"output_path": map[string]any{"type": "string", "description": "Optional destination path for the .zip archive (defaults inside the job media directory)."},
+		}, "job_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				JobID      string `json:"job_id"`
+				OutputPath string `json:"output_path"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			manifest, writtenPath, err := s.ctrl.ExportJobDebugBundle(ctx, args.JobID, args.OutputPath)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(map[string]any{
+				"path":     writtenPath,
+				"manifest": manifest,
+			})
+		},
+	)
+
+	// -------------------------------------------------------------------------
+	// Learned Cutting Physics Calibrations (keyed by material + physical tool)
+	// -------------------------------------------------------------------------
+
+	s.addTool(
+		"list_cutting_calibrations",
+		"List empirical cutting physics calibrations learned from real runs, keyed by workpiece material and physical tool geometry signature (independent of tool slot number).",
+		nil,
+		func(_ context.Context, _ json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			v, err := s.ctrl.CuttingCalibrations()
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(v)
+		},
+	)
+
+	s.addTool(
+		"upsert_cutting_calibration",
+		"Save or update an empirical cutting calibration keyed by workpiece material and physical tool_signature (e.g. endmill:d6.35:f3:carbide), used automatically by CutSim and OptiPath.",
+		objSchema(map[string]any{
+			"material":              map[string]any{"type": "string", "description": "Workpiece material (e.g. aluminum_6061, brass, delrin)."},
+			"tool_signature":        map[string]any{"type": "string", "description": "Physical tool fingerprint (<kind>:d<diam2dp>:f<flutes>:<tool_material>[:r<cr>][:a<angle>])."},
+			"tool_family":           map[string]any{"type": "string", "description": "Optional broader family signature (<kind>:f<flutes>:<tool_material>); auto-derived if omitted."},
+			"tool_label":            map[string]any{"type": "string", "description": "Human-readable tool description for UI display."},
+			"reference_stickout_mm": map[string]any{"type": "number", "description": "Stickout length in mm when this calibration was measured (used for L^3 cantilever scaling)."},
+			"kc11_scale":            map[string]any{"type": "number", "description": "Empirical multiplier on nominal Kienzle specific cutting force kc1.1 (0.25–2.50)."},
+			"max_power_w":           map[string]any{"type": "number", "description": "Calibrated spindle cutting power ceiling in Watts (0 = default)."},
+			"max_force_n":           map[string]any{"type": "number", "description": "Calibrated cutting force ceiling in Newtons at reference_stickout_mm (0 = default)."},
+			"max_deflection_mm":     map[string]any{"type": "number", "description": "Calibrated cantilever deflection ceiling in mm (0 = default)."},
+			"avoid_chatter_hz":      map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "description": "Observed chatter frequencies in Hz whose tooth-passing harmonics should be avoided."},
+			"sample_count":          map[string]any{"type": "integer", "description": "Number of matched cutting telemetry samples supporting this calibration."},
+			"confidence":            map[string]any{"type": "string", "enum": []string{"low", "medium", "high"}},
+			"source_job_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"notes":                 map[string]any{"type": "string", "description": "Rationale and run notes."},
+		}, "material", "tool_signature"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var cal workspace.CuttingCalibration
+			if err := decodeArgs(raw, &cal); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			saved, err := s.ctrl.UpsertCuttingCalibration(cal)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(saved)
+		},
+	)
+
+	s.addTool(
+		"delete_cutting_calibration",
+		"Delete a learned cutting physics calibration by its canonical ID (\"<material>|<tool_signature>\").",
+		objSchema(map[string]any{
+			"id": map[string]any{"type": "string", "description": "Canonical calibration ID, e.g. aluminum_6061|endmill:d6.35:f3:carbide."},
+		}, "id"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				ID string `json:"id"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if err := s.ctrl.DeleteCuttingCalibration(args.ID); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(map[string]any{"deleted": true, "id": args.ID})
+		},
+	)
+
+	// -------------------------------------------------------------------------
+	// Offline DB Program Library (System of Record in SQLite)
+	// -------------------------------------------------------------------------
+
+	s.addTool(
+		"list_programs",
+		"List all G-code programs stored in CNCdeck's SQLite database (works offline and while cutting; mill SD is staged just-in-time on job start).",
+		nil,
+		func(_ context.Context, _ json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			v, err := s.ctrl.Jobs()
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(v)
+		},
+	)
+
+	s.addTool(
+		"get_program",
+		"Read the canonical G-code program text and metadata for a program_id from CNCdeck's SQLite database (works offline).",
+		objSchema(map[string]any{
+			"program_id": map[string]any{"type": "string", "description": "Program / job ID."},
+			"start_line": map[string]any{"type": "integer", "minimum": 1, "description": "Optional 1-based start line for slicing large programs."},
+			"max_lines":  map[string]any{"type": "integer", "minimum": 1, "description": "Optional maximum lines to return (omit to return full program)."},
+		}, "program_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				ProgramID string `json:"program_id"`
+				StartLine int    `json:"start_line"`
+				MaxLines  int    `json:"max_lines"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			job, data, err := s.ctrl.JobProgram(ctx, strings.TrimSpace(args.ProgramID))
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			text := string(data)
+			truncated := false
+			lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+			totalLines := len(lines)
+			if args.StartLine > 1 || args.MaxLines > 0 {
+				startIdx := 0
+				if args.StartLine > 1 {
+					startIdx = args.StartLine - 1
+				}
+				if startIdx > len(lines) {
+					startIdx = len(lines)
+				}
+				endIdx := len(lines)
+				if args.MaxLines > 0 && startIdx+args.MaxLines < endIdx {
+					endIdx = startIdx + args.MaxLines
+					truncated = true
+				}
+				text = strings.Join(lines[startIdx:endIdx], "\n")
+			}
+			return toolJSON(map[string]any{
+				"program_id":  job.ID,
+				"name":        job.Name,
+				"state":       job.State,
+				"sha256":      job.SHA256,
+				"bytes":       len(data),
+				"total_lines": totalLines,
+				"truncated":   truncated,
+				"program":     text,
+			})
+		},
+	)
+
+	s.addTool(
+		"save_program",
+		"Store a new or revised G-code program directly into CNCdeck's SQLite program library (zero mill SD I/O; works offline and while cutting).",
+		objSchema(map[string]any{
+			"name":            map[string]any{"type": "string", "description": "Filename (e.g. part1_op1_tuned.nc)."},
+			"program":         map[string]any{"type": "string", "description": "G-code program text."},
+			"idempotency_key": map[string]any{"type": "string", "description": "Optional idempotency key."},
+		}, "name", "program"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				Name           string `json:"name"`
+				Program        string `json:"program"`
+				IdempotencyKey string `json:"idempotency_key"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			key := strings.TrimSpace(args.IdempotencyKey)
+			if key == "" {
+				key = fmt.Sprintf("mcp-save-%d", time.Now().UnixNano())
+			}
+			op, err := s.ctrl.Prepare(ctx, args.Name, []byte(args.Program), key)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			job, _ := s.ctrl.Record(op.JobID)
+			return toolJSON(map[string]any{
+				"program_id": op.JobID,
+				"operation":  op,
+				"job":        job,
+			})
+		},
+	)
+
+	s.addTool(
+		"delete_program",
+		"Remove a non-active program/job record from CNCdeck's library.",
+		objSchema(map[string]any{
+			"program_id": map[string]any{"type": "string", "description": "Program / job ID to delete."},
+		}, "program_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				ProgramID string `json:"program_id"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if err := s.ctrl.DeleteJob(ctx, strings.TrimSpace(args.ProgramID)); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(map[string]any{"deleted": true, "program_id": args.ProgramID})
+		},
+	)
+
 	// -------------------------------------------------------------------------
 	// Pillar 2: 3D Dexel Cut Simulation & CAD-vs-Cut Diff (Plan)
 	// -------------------------------------------------------------------------
@@ -172,7 +621,11 @@ func (s *Server) registerPillarTools() {
 		objSchema(map[string]any{
 			"program": map[string]any{
 				"type":        "string",
-				"description": "G-code program text to simulate.",
+				"description": "G-code program text to simulate (optional if program_id is given).",
+			},
+			"program_id": map[string]any{
+				"type":        "string",
+				"description": "Optional CNCdeck DB program/job ID to load and simulate directly without passing inline G-code.",
 			},
 			"material": map[string]any{
 				"type":        "string",
@@ -186,6 +639,10 @@ func (s *Server) registerPillarTools() {
 			"use_tool_library": map[string]any{
 				"type":        "boolean",
 				"description": "When true (default), populate cutting tools from the CNCdeck tool library before applying explicit tools overrides.",
+			},
+			"use_learned_calibration": map[string]any{
+				"type":        "boolean",
+				"description": "When true (default), apply persisted empirical cutting calibrations matching material and physical tool geometry.",
 			},
 			"default_tool": cutToolSchema,
 			"tools": map[string]any{
@@ -204,29 +661,39 @@ func (s *Server) registerPillarTools() {
 			"target_mesh":  meshSchema,
 			"target_pose":  poseSchema,
 			"tolerance_mm": map[string]any{"type": "number", "description": "CAD-vs-cut deviation tolerance in mm (default 0.05 mm)."},
-		}, "program"),
-		func(_ context.Context, raw json.RawMessage) toolCallResult {
+		}),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
 			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
 				return res
 			}
 			var args struct {
-				Program        string                    `json:"program"`
-				Material       string                    `json:"material"`
-				ResolutionMM   float64                   `json:"resolution_mm"`
-				UseToolLibrary *bool                     `json:"use_tool_library"`
-				DefaultTool    *workspace.CutTool        `json:"default_tool"`
-				Tools          map[int]workspace.CutTool `json:"tools"`
-				MaxSnapshots   int                       `json:"max_snapshots"`
-				TargetModelID  string                    `json:"target_model_id"`
-				TargetMesh     *workspace.Mesh           `json:"target_mesh"`
-				TargetPose     *workspace.Pose           `json:"target_pose"`
-				ToleranceMM    float64                   `json:"tolerance_mm"`
+				Program               string                    `json:"program"`
+				ProgramID             string                    `json:"program_id"`
+				Material              string                    `json:"material"`
+				ResolutionMM          float64                   `json:"resolution_mm"`
+				UseToolLibrary        *bool                     `json:"use_tool_library"`
+				UseLearnedCalibration *bool                     `json:"use_learned_calibration"`
+				DefaultTool           *workspace.CutTool        `json:"default_tool"`
+				Tools                 map[int]workspace.CutTool `json:"tools"`
+				MaxSnapshots          int                       `json:"max_snapshots"`
+				TargetModelID         string                    `json:"target_model_id"`
+				TargetMesh            *workspace.Mesh           `json:"target_mesh"`
+				TargetPose            *workspace.Pose           `json:"target_pose"`
+				ToleranceMM           float64                   `json:"tolerance_mm"`
 			}
 			if err := decodeArgs(raw, &args); err != nil {
 				return toolErrMsg(err.Error())
 			}
-			if args.Program == "" {
-				return toolErrMsg("program is required")
+			program := args.Program
+			if program == "" && strings.TrimSpace(args.ProgramID) != "" {
+				_, data, err := s.ctrl.JobProgram(ctx, strings.TrimSpace(args.ProgramID))
+				if err != nil {
+					return toolErrMsg(err.Error())
+				}
+				program = string(data)
+			}
+			if program == "" {
+				return toolErrMsg("program or program_id is required")
 			}
 			setup, err := s.ctrl.Workspace()
 			if err != nil {
@@ -272,7 +739,13 @@ func (s *Server) registerPillarTools() {
 				opts.TargetPart = mergeCachedMeshData(meshData)
 			}
 
-			res, err := workspace.SimulateCut(setup, []byte(args.Program), opts)
+			if args.UseLearnedCalibration == nil || *args.UseLearnedCalibration {
+				if cals, err := s.ctrl.CuttingCalibrations(); err == nil && len(cals) > 0 {
+					opts.Calibrations = cals
+				}
+			}
+
+			res, err := workspace.SimulateCut(setup, []byte(program), opts)
 			if err != nil {
 				return toolErrMsg(err.Error())
 			}
@@ -527,20 +1000,11 @@ func (s *Server) registerPillarTools() {
 			}
 			var data []byte
 			if strings.TrimSpace(args.JobID) != "" {
-				job, err := s.ctrl.Record(strings.TrimSpace(args.JobID))
+				_, programData, err := s.ctrl.JobProgram(ctx, strings.TrimSpace(args.JobID))
 				if err != nil {
 					return toolErrMsg(err.Error())
 				}
-				if job.Kind != "job" {
-					return toolErrMsg("record is not a job")
-				}
-				if strings.TrimSpace(job.File) == "" {
-					return toolErrMsg("job record does not reference a controller file")
-				}
-				data, err = s.ctrl.Download(ctx, job.File)
-				if err != nil {
-					return toolErrMsg(err.Error())
-				}
+				data = programData
 			} else if args.Program != "" {
 				data = []byte(args.Program)
 			} else {
@@ -717,6 +1181,10 @@ func (s *Server) registerPillarTools() {
 			"search_mm":      map[string]any{"type": "number"},
 			"feed_mm_min":    map[string]any{"type": "number"},
 			"apply_rotation": map[string]any{"type": "boolean"},
+			"auto_stage": map[string]any{
+				"type":        "boolean",
+				"description": "Automatically transit at safe clearance Z to the stock edge start position before probing (zero-jog workflow).",
+			},
 		}, "edge", "span_mm"),
 		func(ctx context.Context, raw json.RawMessage) toolCallResult {
 			var spec carvera.StockAngleSpec

@@ -86,9 +86,14 @@ func PrepareMultiToolProgram(data []byte, loadedTool int) ([]byte, ProgramToolPl
 		}
 		if change == 0 {
 			if tool > 0 {
-				activeTool = tool
 				if len(plan.Tools) == 0 {
 					plan.InitialTool = tool
+					// A standalone T<n> does not load a tool, and if the program's
+					// initial tool differs from loadedTool, loadedTool must not
+					// collapse a later M6 for a different tool.
+					if activeTool > 0 && activeTool != tool {
+						activeTool = 0
+					}
 				}
 				if len(plan.Tools) == 0 || plan.Tools[len(plan.Tools)-1] != tool {
 					plan.Tools = append(plan.Tools, tool)

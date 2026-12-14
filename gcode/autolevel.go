@@ -33,8 +33,9 @@ type SurfaceGrid struct {
 	HeightY    float64     `json:"height_y_mm"`
 	NX         int         `json:"nx"`
 	NY         int         `json:"ny"`
-	Z          [][]float64 `json:"z_mm"`
-	ReferenceZ float64     `json:"reference_z_mm"`
+	Z             [][]float64 `json:"z_mm"`
+	BaseOriginZMM *float64    `json:"base_origin_z_mm,omitempty"`
+	ReferenceZ    float64     `json:"reference_z_mm"`
 	MinZ       float64     `json:"min_z_mm"`
 	MaxZ       float64     `json:"max_z_mm"`
 	RangeZ     float64     `json:"range_z_mm"`

@@ -38,7 +38,11 @@ func (s *Server) registerMoonshotTools() {
 		objSchema(map[string]any{
 			"gcode": map[string]any{
 				"type":        "string",
-				"description": "G-code program text to optimize.",
+				"description": "G-code program text to optimize (optional if program_id is given).",
+			},
+			"program_id": map[string]any{
+				"type":        "string",
+				"description": "Optional CNCdeck DB program/job ID to load and optimize directly without passing inline G-code.",
 			},
 			"material": map[string]any{
 				"type":        "string",
@@ -77,35 +81,41 @@ func (s *Server) registerMoonshotTools() {
 				"type":        "boolean",
 				"description": "When true (default), populate cutting tools from the CNCdeck tool library.",
 			},
+			"use_learned_calibration": map[string]any{
+				"type":        "boolean",
+				"description": "When true (default), apply persisted empirical cutting calibrations matching material and physical tool geometry.",
+			},
 			"cutter": cutToolSchema,
 			"tools": map[string]any{
 				"type":                 "object",
 				"description":          "Optional map of tool number strings to CutTool overrides.",
 				"additionalProperties": cutToolSchema,
 			},
-		}, "gcode"),
-		func(_ context.Context, raw json.RawMessage) toolCallResult {
+		}),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
 			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
 				return res
 			}
 			var args struct {
-				GCode               string                    `json:"gcode"`
-				Program             string                    `json:"program"`
-				Material            string                    `json:"material"`
-				MaxCuttingForceN    float64                   `json:"max_cutting_force_n"`
-				MaxForceN           float64                   `json:"max_force_n"`
-				MaxDeflectionMM     float64                   `json:"max_deflection_mm"`
-				MaxSpindlePowerW    float64                   `json:"max_spindle_power_w"`
-				MaxPowerW           float64                   `json:"max_power_w"`
-				TargetEngagementDeg float64                   `json:"target_engagement_deg"`
-				CornerEngagementDeg float64                   `json:"corner_engagement_deg"`
-				MinFeedScale        float64                   `json:"min_feed_scale"`
-				MaxFeedScale        float64                   `json:"max_feed_scale"`
-				CellMM              float64                   `json:"cell_mm"`
-				ResolutionMM        float64                   `json:"resolution_mm"`
-				UseToolLibrary      *bool                     `json:"use_tool_library"`
-				Cutter              *workspace.CutTool        `json:"cutter"`
-				Tools               map[int]workspace.CutTool `json:"tools"`
+				GCode                 string                    `json:"gcode"`
+				Program               string                    `json:"program"`
+				ProgramID             string                    `json:"program_id"`
+				Material              string                    `json:"material"`
+				MaxCuttingForceN      float64                   `json:"max_cutting_force_n"`
+				MaxForceN             float64                   `json:"max_force_n"`
+				MaxDeflectionMM       float64                   `json:"max_deflection_mm"`
+				MaxSpindlePowerW      float64                   `json:"max_spindle_power_w"`
+				MaxPowerW             float64                   `json:"max_power_w"`
+				TargetEngagementDeg   float64                   `json:"target_engagement_deg"`
+				CornerEngagementDeg   float64                   `json:"corner_engagement_deg"`
+				MinFeedScale          float64                   `json:"min_feed_scale"`
+				MaxFeedScale          float64                   `json:"max_feed_scale"`
+				CellMM                float64                   `json:"cell_mm"`
+				ResolutionMM          float64                   `json:"resolution_mm"`
+				UseToolLibrary        *bool                     `json:"use_tool_library"`
+				UseLearnedCalibration *bool                     `json:"use_learned_calibration"`
+				Cutter                *workspace.CutTool        `json:"cutter"`
+				Tools                 map[int]workspace.CutTool `json:"tools"`
 			}
 			if err := decodeArgs(raw, &args); err != nil {
 				return toolErrMsg(err.Error())
@@ -114,8 +124,15 @@ func (s *Server) registerMoonshotTools() {
 			if program == "" {
 				program = args.Program
 			}
+			if program == "" && strings.TrimSpace(args.ProgramID) != "" {
+				_, data, err := s.ctrl.JobProgram(ctx, strings.TrimSpace(args.ProgramID))
+				if err != nil {
+					return toolErrMsg(err.Error())
+				}
+				program = string(data)
+			}
 			if program == "" {
-				return toolErrMsg("gcode is required")
+				return toolErrMsg("gcode or program_id is required")
 			}
 
 			setup, err := s.ctrl.Workspace()
@@ -153,6 +170,12 @@ func (s *Server) registerMoonshotTools() {
 				CornerEngagementDeg: cornerEng,
 				MinFeedScale:        args.MinFeedScale,
 				MaxFeedScale:        args.MaxFeedScale,
+			}
+			if args.UseLearnedCalibration == nil || *args.UseLearnedCalibration {
+				if cals, err := s.ctrl.CuttingCalibrations(); err == nil && len(cals) > 0 {
+					simOpts.Calibrations = cals
+					optOpts.Calibrations = cals
+				}
 			}
 
 			res, err := workspace.OptimizeGCodeFeeds(setup, []byte(program), simOpts, optOpts)

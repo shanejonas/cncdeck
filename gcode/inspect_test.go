@@ -625,3 +625,247 @@ func TestInspectMoveCap100000(t *testing.T) {
 		t.Fatalf("100002 moves cap mismatch: truncated=%v moves=%d motionBlocks=%d", r100k.MovesTruncated, len(r100k.Moves), r100k.MotionBlocks)
 	}
 }
+
+func TestInspectPostM6RepeatedWCSPreservesWorkZ(t *testing.T) {
+	s := setup()
+	s.AllowMultiTool = true
+	s.IncludeMoves = true
+
+	// After M6 T2, the first op establishes XYZ. A second same-tool op re-states
+	// G17 G90 G54 before G0 Z15 -> G0 X... Y...; GeometryComplete must stay true
+	// and every move after the first post-M6 re-positioning must retain known Z.
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T1",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-1 F200",
+		"G0 Z15",
+		"M5",
+		"M6 T2",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X20 Y20",
+		"G1 Z-2 F200",
+		"G0 Z15",
+		"M5",
+		"G17 G90 G54",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X30 Y30",
+		"G1 Z-3 F200",
+		"G0 Z15",
+		"M5",
+		"M30",
+	}, "\n")
+
+	r, err := Inspect([]byte(prog), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true when post-M6 operation repeats active G54, issues=%+v", r.Issues)
+	}
+	// Check line 18 (G0 Z15 after repeated G54) has known start XYZ.
+	found := false
+	for _, mv := range r.Moves {
+		if mv.Line == 18 {
+			found = true
+			for axis := 0; axis < 3; axis++ {
+				if mv.Start[axis] == nil || mv.End[axis] == nil {
+					t.Fatalf("line 18 move lost known axis %d after repeated G54: start=%+v end=%+v", axis, mv.Start, mv.End)
+				}
+			}
+		}
+	}
+	if !found {
+		t.Fatal("did not record move for line 18")
+	}
+}
+
+func TestInspectPostM6G53ParkPreservesGeometryComplete(t *testing.T) {
+	s := setup()
+	s.AllowMultiTool = true
+	s.IncludeMoves = true
+
+	// Multi-tool program: T20 -> M6 T32 -> work cuts -> G53 G0 Z-2 park (and G53 XY park).
+	prog := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T20",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-2 F200",
+		"G1 X30 Y10 F400",
+		"G0 Z15",
+		"M5",
+		"M6 T32",
+		"M3 S16000",
+		"G0 Z15",
+		"G0 X20 Y20",
+		"G1 Z-3 F250",
+		"G1 X40 Y20 F500",
+		"G0 Z15",
+		"M5",
+		"G53 G0 Z-2",
+		"G53 G0 X-5 Y-5",
+		"M30",
+	}, "\n")
+
+	r, err := Inspect([]byte(prog), s)
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if !r.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true after post-M6 G53 park, got issues=%+v", r.Issues)
+	}
+	if !r.UsesMachineCoordinates {
+		t.Fatal("expected UsesMachineCoordinates=true")
+	}
+	// Verify G53 machine Z=-2 was checked against travel limits and recorded in MachineBounds.
+	if b, ok := r.MachineBounds["Z"]; !ok || b.Min > -2 || b.Max < -2 {
+		t.Fatalf("expected MachineBounds[Z] to include -2, got %+v", r.MachineBounds["Z"])
+	}
+
+	// G53 XY park (without Z) followed by G53 Z park and a subsequent absolute work move also stays complete.
+	progFollowUp := strings.Join([]string{
+		"G21 G90 G54 G17",
+		"T20",
+		"M3 S12000",
+		"G0 Z15",
+		"G0 X10 Y10",
+		"G1 Z-2 F200",
+		"M5",
+		"M6 T32",
+		"M3 S16000",
+		"G0 Z15",
+		"G0 X20 Y20",
+		"G1 Z-2 F200",
+		"G0 Z15",
+		"G53 G0 X-5 Y-5",
+		"G53 G0 Z-2",
+		"G0 X25 Y25",
+		"G0 Z15",
+		"G1 Z-1 F200",
+		"M5",
+		"M30",
+	}, "\n")
+	rFollow, err := Inspect([]byte(progFollowUp), s)
+	if err != nil {
+		t.Fatalf("Inspect follow-up failed: %v", err)
+	}
+	if !rFollow.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true for post-M6 G53 XY/Z park + absolute work resume, issues=%+v", rFollow.Issues)
+	}
+
+	// Negative safety check 1: G53 Z exceeding travel limit still reports travel_limit.
+	overLimit := strings.Replace(prog, "G53 G0 Z-2", "G53 G0 Z150", 1)
+	rOver, err := Inspect([]byte(overLimit), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasIssue(rOver, "travel_limit") {
+		t.Fatalf("expected travel_limit issue for out-of-range post-M6 G53 Z150, got issues=%+v", rOver.Issues)
+	}
+
+	// Negative safety check 2: Incremental G91 Z move right after post-M6 G53 Z-2
+	// still marks GeometryComplete=false because work Z is unknown after machine-Z move with pending TLO.
+	badInc := strings.Replace(prog, "G53 G0 X-5 Y-5", "G91 G1 Z-1 F200", 1)
+	rBadInc, err := Inspect([]byte(badInc), s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rBadInc.GeometryComplete {
+		t.Fatal("expected GeometryComplete=false for G91 Z move after post-M6 G53 Z-2")
+	}
+}
+
+func TestInspectOver1000ActionsNotTruncated(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("G21 G90 G54 G17\n")
+	b.WriteString("T1\n")
+	b.WriteString("M3 S10000\n")
+	b.WriteString("G0 Z10\n")
+	b.WriteString("G0 X0 Y0\n")
+	for i := 0; i < 400; i++ {
+		b.WriteString("S12000\n")
+		b.WriteString("G4 P0.1\n")
+		b.WriteString("M851 S80\n")
+	}
+	b.WriteString("G1 X10 Y0 Z-1 F300\n")
+	b.WriteString("G0 Z10\n")
+	b.WriteString("M852\n")
+	b.WriteString("M5\n")
+	b.WriteString("M30\n")
+
+	r, err := Inspect([]byte(b.String()), setup())
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if !r.GeometryComplete {
+		t.Fatalf("expected GeometryComplete=true for 1200+ actions, got issues=%+v", r.Issues)
+	}
+	if r.DetailsTruncated {
+		t.Fatalf("expected DetailsTruncated=false when only Actions exceeded 1000 (issues=%d)", len(r.Issues))
+	}
+	if r.TotalActions < 1200 {
+		t.Fatalf("expected TotalActions >= 1200, got %d", r.TotalActions)
+	}
+	if len(r.Actions) != 1000 {
+		t.Fatalf("expected Actions slice capped at 1000, got %d", len(r.Actions))
+	}
+	// Verify the final spindle state transition (M5) is preserved in Actions so downstream spindle-stop checks succeed.
+	spindleOn := false
+	for _, a := range r.Actions {
+		switch a.Code {
+		case "M3", "M4":
+			spindleOn = true
+		case "M5":
+			spindleOn = false
+		}
+	}
+	if spindleOn {
+		t.Fatalf("expected final M5 preserved in Actions tail so spindle ends stopped; last action=%+v", r.Actions[len(r.Actions)-1])
+	}
+}
+
+func TestPerAxisFeedLimitVectorMath(t *testing.T) {
+	s := setup()
+	xLim := s.Limits["X"]
+	xLim.MaxFeed = ptr(3000)
+	s.Limits["X"] = xLim
+	yLim := s.Limits["Y"]
+	yLim.MaxFeed = ptr(3000)
+	s.Limits["Y"] = yLim
+	zLim := s.Limits["Z"]
+	zLim.MaxFeed = ptr(2000)
+	s.Limits["Z"] = zLim
+
+	// 3D ramp: X moves 100 mm while Z moves -1 mm at F2400 -> Z velocity is ~24 mm/min <= 2000.
+	rRamp, err := Inspect([]byte("G21 G90 G54\nG0 X0 Y0 Z0\nG1 X100 Y0 Z-1 F2400\n"), s)
+	if err != nil {
+		t.Fatalf("Inspect ramp: %v", err)
+	}
+	if hasIssue(rRamp, "feed_limit") {
+		t.Fatalf("expected 3D ramp Z component (~24 mm/min) to pass Z max=2000, got issues=%+v", rRamp.Issues)
+	}
+
+	// Pure vertical plunge at F2400 exceeds Z max=2000 -> must emit feed_limit.
+	rPlunge, err := Inspect([]byte("G21 G90 G54\nG0 X0 Y0 Z0\nG1 Z-10 F2400\n"), s)
+	if err != nil {
+		t.Fatalf("Inspect plunge: %v", err)
+	}
+	if !hasIssue(rPlunge, "feed_limit") {
+		t.Fatalf("expected pure Z plunge F2400 to trigger feed_limit for Z max=2000, got issues=%+v", rPlunge.Issues)
+	}
+
+	// Helical arc ramp: R=10 half-circle (~31.4 mm) with dZ=-0.5 at F2400 -> Z component ~38 mm/min <= 2000.
+	rHelix, err := Inspect([]byte("G21 G90 G54 G17\nG0 X10 Y0 Z0\nG3 X-10 Y0 Z-0.5 I-10 J0 F2400\n"), s)
+	if err != nil {
+		t.Fatalf("Inspect helix: %v", err)
+	}
+	if hasIssue(rHelix, "feed_limit") {
+		t.Fatalf("expected shallow helical ramp Z component to pass Z max=2000, got issues=%+v", rHelix.Issues)
+	}
+}

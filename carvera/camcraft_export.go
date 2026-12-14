@@ -505,6 +505,7 @@ func (c *Controller) ExportWorkspaceFixturesSTL() ([]byte, workspace.STLExportSu
 	if err != nil {
 		return nil, workspace.STLExportSummary{}, err
 	}
+	workspace.NormalizeStockOrientation(&setup)
 	origin, _, _, err := c.resolveExportOriginAndSpans(setup)
 	if err != nil {
 		return nil, workspace.STLExportSummary{}, err
@@ -527,6 +528,7 @@ func (c *Controller) ExportCamCraft(ctx context.Context) (CamCraftBundle, error)
 	if err != nil {
 		return CamCraftBundle{}, err
 	}
+	workspace.NormalizeStockOrientation(&setup)
 	tools, err := c.ListTools()
 	if err != nil {
 		return CamCraftBundle{}, err

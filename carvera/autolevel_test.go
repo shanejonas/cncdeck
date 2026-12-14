@@ -232,6 +232,25 @@ func TestSurfaceMapValidationLimitsAndAuthorization(t *testing.T) {
 		t.Fatalf("expected travel limit error, got %v", err)
 	}
 
+	// Implicit upper=0.0 travel limit when soft_endstop.*_max is omitted and min < 0.
+	cImplicit := setupMachine(t, "framed", simulator.Faults{
+		ToolNumber: intPtr(999990),
+		ConfigText: "soft_endstop.x_min -302\nsoft_endstop.y_min -212\nsoft_endstop.z_min -121\n",
+	})
+	setupProfile(t, cImplicit)
+	cImplicit.sim.SetPosition([3]float64{-20, -20, -10})
+	if _, err := cImplicit.ReviewSurfaceMap(ctx, SurfaceMapSpec{
+		WCS:     "G54",
+		OriginX: -5,
+		OriginY: -20,
+		WidthX:  10, // maxX = +5 > implicit upper 0.0
+		HeightY: 10,
+		NX:      2,
+		NY:      2,
+	}); err == nil || !strings.Contains(err.Error(), "maximum travel limit") {
+		t.Fatalf("expected implicit 0.0 maximum travel limit error, got %v", err)
+	}
+
 	// Unconfirmed and moved position rejected.
 	surface := -2.0
 	cMove := machine(t, simulator.Faults{

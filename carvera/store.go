@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -19,22 +20,42 @@ type Observation struct {
 	State  string    `json:"state"`
 	Detail string    `json:"detail,omitempty"`
 }
+type ToolSegmentSummary struct {
+	Tool             int     `json:"tool"`
+	StartLine        int     `json:"start_line"`
+	EndLine          int     `json:"end_line"`
+	EstimatedSeconds float64 `json:"estimated_seconds,omitempty"`
+}
+
+type JobVerifyProgress struct {
+	Stage      string  `json:"stage"` // "verifying_sd", "checking_setup", "starting_firmware"
+	Bytes      int     `json:"bytes,omitempty"`
+	TotalBytes int     `json:"total_bytes,omitempty"`
+	Percent    float64 `json:"percent"`
+}
+
 type Record struct {
-	ID              string          `json:"id"`
-	Kind            string          `json:"kind"`
-	Target          string          `json:"target"`
-	State           string          `json:"state"`
-	RequestedAction string          `json:"requested_action,omitempty"`
-	JobID           string          `json:"job_id,omitempty"`
-	File            string          `json:"file,omitempty"`
-	Name            string          `json:"name,omitempty"`
-	RequiredTools   []int           `json:"required_tools,omitempty"`
-	SHA256          string          `json:"sha256,omitempty"`
-	Error           string          `json:"error,omitempty"`
-	Result          json.RawMessage `json:"result,omitempty"`
-	Observations    []Observation   `json:"observations"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	ID               string               `json:"id"`
+	Kind             string               `json:"kind"`
+	Target           string               `json:"target"`
+	State            string               `json:"state"`
+	RequestedAction  string               `json:"requested_action,omitempty"`
+	JobID            string               `json:"job_id,omitempty"`
+	File             string               `json:"file,omitempty"`
+	Name             string               `json:"name,omitempty"`
+	RequiredTools    []int                `json:"required_tools,omitempty"`
+	TotalLines       int                  `json:"total_lines,omitempty"`
+	EstimatedSeconds float64              `json:"estimated_seconds,omitempty"`
+	ToolSchedule     []ToolSegmentSummary `json:"tool_schedule,omitempty"`
+	VerifyProgress     *JobVerifyProgress   `json:"verify_progress,omitempty"`
+	RestartSourceJobID string               `json:"restart_source_job_id,omitempty"`
+	RestartTargetLine  int                  `json:"restart_target_line,omitempty"`
+	SHA256             string               `json:"sha256,omitempty"`
+	Error            string               `json:"error,omitempty"`
+	Result           json.RawMessage      `json:"result,omitempty"`
+	Observations     []Observation        `json:"observations"`
+	CreatedAt        time.Time            `json:"created_at"`
+	UpdatedAt        time.Time            `json:"updated_at"`
 }
 type File struct {
 	Path     string `json:"path"`
@@ -82,7 +103,8 @@ func openStore(name, target string) (*store, error) {
 	CREATE TABLE IF NOT EXISTS settings (target TEXT NOT NULL, key TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,key));
  CREATE TABLE IF NOT EXISTS records (id TEXT PRIMARY KEY, target TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
 	CREATE TABLE IF NOT EXISTS requests (target TEXT NOT NULL, scope TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(target,scope,key));
-	CREATE TABLE IF NOT EXISTS files (target TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,path));`)
+	CREATE TABLE IF NOT EXISTS files (target TEXT NOT NULL, path TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(target,path));
+	CREATE TABLE IF NOT EXISTS program_blobs (sha256 TEXT PRIMARY KEY, data BLOB NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL);`)
 	if err != nil {
 		db.Close()
 		if dbLock != nil {
@@ -121,6 +143,10 @@ func (s *store) get(id string) (Record, error) {
 	err = json.Unmarshal([]byte(b), &r)
 	return r, err
 }
+func (s *store) delete(id string) error {
+	_, err := s.db.Exec(`DELETE FROM records WHERE id=? AND target=?`, id, s.target)
+	return err
+}
 func (s *store) list(kind string) ([]Record, error) {
 	rows, err := s.db.Query(`SELECT data FROM records WHERE target=? AND (?='' OR kind=?) ORDER BY id`, s.target, kind, kind)
 	if err != nil {
@@ -139,7 +165,16 @@ func (s *store) list(kind string) ([]Record, error) {
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
 }
 func terminal(state string) bool {
 	switch state {
@@ -207,6 +242,73 @@ func (s *store) file(name string) (File, error) {
 }
 func (s *store) forgetFile(name string) error {
 	_, err := s.db.Exec(`DELETE FROM files WHERE target=? AND path=?`, s.target, name)
+	return err
+}
+
+func (s *store) listFiles() ([]File, error) {
+	rows, err := s.db.Query(`SELECT data FROM files WHERE target=?`, s.target)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []File{}
+	for rows.Next() {
+		var b string
+		var f File
+		if err = rows.Scan(&b); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(b), &f); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *store) saveProgramBlob(sum string, data []byte) error {
+	if sum == "" || len(data) == 0 {
+		return errors.New("program blob requires non-empty sha256 and data")
+	}
+	_, err := s.db.Exec(
+		`INSERT INTO program_blobs(sha256,data,bytes,created_at) VALUES(?,?,?,?) ON CONFLICT(sha256) DO NOTHING`,
+		sum, data, len(data), time.Now().UTC().Format(time.RFC3339Nano),
+	)
+	return err
+}
+
+func (s *store) programBlob(sum string) ([]byte, error) {
+	if sum == "" {
+		return nil, sql.ErrNoRows
+	}
+	var data []byte
+	err := s.db.QueryRow(`SELECT data FROM program_blobs WHERE sha256=?`, sum).Scan(&data)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func (s *store) deleteProgramBlobIfUnreferenced(sum string) error {
+	if sum == "" {
+		return nil
+	}
+	pattern := "%" + sum + "%"
+	var recRefs int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM records WHERE kind != 'operation' AND data LIKE ?`, pattern).Scan(&recRefs); err != nil {
+		return err
+	}
+	if recRefs > 0 {
+		return nil
+	}
+	var settingRefs int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM settings WHERE data LIKE ?`, pattern).Scan(&settingRefs); err != nil {
+		return err
+	}
+	if settingRefs > 0 {
+		return nil
+	}
+	_, err := s.db.Exec(`DELETE FROM program_blobs WHERE sha256=?`, sum)
 	return err
 }
 

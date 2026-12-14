@@ -1,11 +1,15 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"cncdeck/carvera"
+	"cncdeck/workspace"
 )
 
 func (s Server) machiningRoutes(mux *http.ServeMux) {
@@ -68,15 +72,40 @@ func (s Server) machiningRoutes(mux *http.ServeMux) {
 				activeWCS = "G54"
 			}
 		}
+		hasProbedOrigin := (records["origin"] != nil && records["origin"].State == "completed") ||
+			(records["measurement"] != nil && records["measurement"].State == "completed")
+		if !hasProbedOrigin && activeWCS != "" {
+			if _, ok := probedOrigins[activeWCS]; ok {
+				hasProbedOrigin = true
+			}
+		}
+		if !hasProbedOrigin {
+			if _, ok := probedOrigins["G54"]; ok {
+				hasProbedOrigin = true
+			}
+		}
+		var resolvedPlate *carvera.ResolvedPlateTransform
+		var resolvedWorkOrigin *workspace.Pose
+		if pt, ok := s.Machine.ResolvedPlateTransform(); ok {
+			resolvedPlate = &pt
+			if hasProbedOrigin {
+				if simSetup, simErr := s.Machine.WorkspaceForSimulation(); simErr == nil && simSetup.WorkOrigin != (workspace.Pose{}) {
+					wo := simSetup.WorkOrigin
+					resolvedWorkOrigin = &wo
+				}
+			}
+		}
 		respond(w, map[string]any{
-			"workspace_revision": setup.Revision,
-			"measurement":        records["measurement"],
-			"origin":             records["origin"],
-			"cutter":             records["cutter"],
-			"can_apply_origin":   s.Machine.CanApplyStockOrigin(records["measurement"]),
-			"active_wcs":         activeWCS,
-			"probed_origins":     probedOrigins,
-			"stock_angle":        stockAngle,
+			"workspace_revision":       setup.Revision,
+			"measurement":              records["measurement"],
+			"origin":                   records["origin"],
+			"cutter":                   records["cutter"],
+			"can_apply_origin":         s.Machine.CanApplyStockOrigin(records["measurement"]),
+			"active_wcs":               activeWCS,
+			"probed_origins":           probedOrigins,
+			"stock_angle":              stockAngle,
+			"resolved_plate_transform": resolvedPlate,
+			"resolved_work_origin":     resolvedWorkOrigin,
 		}, nil)
 	})
 	mux.HandleFunc("POST /machining/stock/replace", func(w http.ResponseWriter, r *http.Request) {
@@ -170,7 +199,28 @@ func (s Server) machiningRoutes(mux *http.ServeMux) {
 		respond(w, v, e)
 	})
 	mux.HandleFunc("POST /machining/jobs/{id}/review", func(w http.ResponseWriter, r *http.Request) {
-		v, e := s.Machine.ReviewJob(r.Context(), r.PathValue("id"))
+		var opts carvera.JobReviewOptions
+		if r.Body != nil {
+			bodyBytes, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 64*1024))
+			if readErr != nil {
+				respond(w, nil, readErr)
+				return
+			}
+			if len(bytes.TrimSpace(bodyBytes)) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&opts); err != nil {
+					respond(w, nil, err)
+					return
+				}
+				var trailing any
+				if err := dec.Decode(&trailing); err != io.EOF {
+					respond(w, nil, errors.New("expected exactly one JSON object"))
+					return
+				}
+			}
+		}
+		v, e := s.Machine.ReviewJob(r.Context(), r.PathValue("id"), opts)
 		respond(w, v, e)
 	})
 	mux.HandleFunc("POST /machining/jobs/{id}/start", func(w http.ResponseWriter, r *http.Request) {

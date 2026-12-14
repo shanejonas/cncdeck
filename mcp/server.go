@@ -390,8 +390,6 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcRespon
 	}
 }
 
-// FetchCameraSnapshot retrieves a JPEG, PNG, or WebP image from rawURL with a
-// 5-second timeout and a 10 MiB size limit.
 // FetchCameraSnapshot retrieves a single image snapshot from the configured
 // HTTP/HTTPS snapshot URL or local USB camera (avfoundation: / v4l2:).
 func FetchCameraSnapshot(ctx context.Context, rawURL string) ([]byte, string, error) {

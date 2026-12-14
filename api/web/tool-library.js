@@ -255,7 +255,37 @@ function toolImportResultBox(result, isPreview = false) {
   </div>`;
 }
 
-export function toolLibraryPanel(state, { fmt, date }) {
+export function syncToolDraftFromForm(form, draft) {
+  if (!form || !draft) return draft;
+  const fd = new FormData(form);
+  const numVal = (key, fallback) => {
+    const raw = fd.get(key);
+    if (raw === null || raw === '') return raw === '' ? '' : fallback;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : raw;
+  };
+  return {
+    ...draft,
+    number: numVal('number', draft.number),
+    name: String(fd.get('name') ?? draft.name ?? ''),
+    kind: String(fd.get('kind') || draft.kind || 'endmill'),
+    diameter_mm: numVal('diameter_mm', draft.diameter_mm),
+    flute_length_mm: numVal('flute_length_mm', draft.flute_length_mm),
+    stickout_mm: numVal('stickout_mm', draft.stickout_mm),
+    flutes: numVal('flutes', draft.flutes),
+    corner_radius_mm: numVal('corner_radius_mm', draft.corner_radius_mm),
+    pitch_mm: numVal('pitch_mm', draft.pitch_mm ?? 0),
+    pitch_min_mm: numVal('pitch_min_mm', draft.pitch_min_mm ?? 0),
+    tip_angle_deg: numVal('tip_angle_deg', draft.tip_angle_deg ?? 0),
+    single_form: fd.get('single_form') === 'on',
+    holder_diameter_mm: numVal('holder_diameter_mm', draft.holder_diameter_mm),
+    holder_length_mm: numVal('holder_length_mm', draft.holder_length_mm),
+    material: String(fd.get('material') ?? draft.material ?? ''),
+    notes: String(fd.get('notes') ?? draft.notes ?? ''),
+  };
+}
+
+export function toolLibraryTableMarkup(state, { fmt, date }) {
   const allTools = state.toolLibrary || [];
   const filter = state.toolFilter || 'all';
   const query = state.toolSearch || '';
@@ -272,7 +302,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
     const tlo = t.last_measured_tlo_mm != null
       ? `<span class="mono">${fmt(t.last_measured_tlo_mm, 3)} mm</span>${t.last_calibrated_at ? `<span class="job-subline">${esc(date(t.last_calibrated_at))}</span>` : ''}`
       : '<span class="fine">Uncalibrated</span>';
-    const geometry = `Ø${formatDiameter(t.diameter_mm)} · L${fmt(t.stickout_mm, 1)} mm` +
+    const geometry = `Ø${formatDiameter(t.diameter_mm)} · L${fmt(t.stickout_mm, 1)}\u00a0mm` +
       (t.flutes ? ` · ${t.flutes}F` : '') +
       (t.corner_radius_mm > 0 ? ` · R${fmt(t.corner_radius_mm, 2)}` : '') +
       (t.pitch_mm > 0 ? ` · P${t.pitch_min_mm > 0 ? fmt(t.pitch_min_mm, 2) + '–' : ''}${fmt(t.pitch_mm, 2)}` : '') +
@@ -302,6 +332,21 @@ export function toolLibraryPanel(state, { fmt, date }) {
       </td>
     </tr>`;
   }).join('');
+
+  return filtered.length
+    ? `<div class="table-wrap"><table>
+        <thead><tr><th>Tool</th><th>Name &amp; kind</th><th>Cutter</th><th>Holder</th><th>Last TLO</th><th>Usage</th><th>Actions</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`
+    : allTools.length
+      ? `<div class="empty"><strong>No matching tools</strong>Adjust your search or category filter (${allTools.length} total tools in library).</div>`
+      : `<div class="empty"><strong>No tools in library</strong>Add cutters or import a tool library to populate clearance envelopes, tool-change prompts, and simulation geometry.</div>`;
+}
+
+export function toolLibraryPanel(state, { fmt, date }) {
+  const allTools = state.toolLibrary || [];
+  const filter = state.toolFilter || 'all';
+  const query = state.toolSearch || '';
 
   const importOpen = !!state.toolImportOpen || !!state.toolImportResult || !!state.toolImportPreview;
   const autoAssign = state.toolImportAutoAssign !== false;
@@ -356,14 +401,7 @@ export function toolLibraryPanel(state, { fmt, date }) {
     </div>
   </div>`;
 
-  const tableHtml = filtered.length
-    ? `<div class="table-wrap"><table>
-        <thead><tr><th>Tool</th><th>Name &amp; kind</th><th>Cutter</th><th>Holder</th><th>Last TLO</th><th>Usage</th><th>Actions</th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table></div>`
-    : allTools.length
-      ? `<div class="empty"><strong>No matching tools</strong>Adjust your search or category filter (${allTools.length} total tools in library).</div>`
-      : `<div class="empty"><strong>No tools in library</strong>Add cutters or import a tool library to populate clearance envelopes, tool-change prompts, and simulation geometry.</div>`;
+  const tableHtml = `<div id="tl-table-container">${toolLibraryTableMarkup(state, { fmt, date })}</div>`;
 
   return `<section class="panel tool-library-panel">
     <div class="panel-head">

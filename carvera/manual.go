@@ -153,7 +153,14 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
+		released := false
+		release := func() {
+			if !released {
+				released = true
+				c.release()
+			}
+		}
+		defer release()
 		run, cancel := context.WithTimeout(c.ctx, limit)
 		defer cancel()
 		if c.transition(record.ID, "running", action, nil) != nil {
@@ -164,8 +171,19 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 		if err != nil {
 			state, detail = outcome(err), err.Error()
 		}
+		release()
 		_ = c.transition(record.ID, state, detail, nil)
 	}()
+	switch action {
+	case "home":
+		c.supersedePendingProposals(func(p Proposal) bool {
+			return p.Kind == "manual_home"
+		}, "Superseded by direct homing.", record.ID)
+	case "clear-alarm":
+		c.supersedePendingProposals(func(p Proposal) bool {
+			return p.Kind == "manual_clear_alarm"
+		}, "Superseded by direct alarm clear.", record.ID)
+	}
 	return record, nil
 }
 
@@ -203,6 +221,7 @@ func (c *Controller) runManual(ctx context.Context, before Readiness, epoch uint
 			return ErrDisconnected
 		}
 		if action == "clear-alarm" {
+			var haltCode string
 			if err := c.dispatch(t.ctx, t, queryStatus, ""); err != nil {
 				return err
 			}
@@ -218,15 +237,60 @@ func (c *Controller) runManual(ctx context.Context, before Readiness, epoch uint
 				if err != nil || r.State != "Alarm" || len(r.Spindle) == 0 || r.Spindle[0] != 0 {
 					return errors.New("the machine alarm changed before clearing it")
 				}
+				haltCode = strings.TrimSpace(r.Fields["H"])
 				break
 			}
+			okMatch := func(line string) bool { return line == "ok" || strings.HasPrefix(line, "ok ") }
+			// Try $X first; Carvera/Smoothieware HALT states (for example H:41)
+			// often stay in Alarm after $X and require M999 to exit HALT.
+			var firstErr error
 			if err := c.dispatch(t.ctx, t, manualCommand, cmd); err != nil {
 				return err
 			}
-			if _, err := readTextWithAlarm(t, func(line string) bool { return line == "ok" }, true); err != nil {
+			if _, err := readTextWithAlarm(t, okMatch, true); err != nil {
+				firstErr = err
+			}
+			after, err := c.queryStatusInTx(t)
+			if err != nil {
 				return err
 			}
-			return c.fresh(t)
+			if after.State == "Idle" {
+				return nil
+			}
+			if err := c.dispatch(t.ctx, t, manualCommand, "M999"); err != nil {
+				return err
+			}
+			_, secondErr := readTextWithAlarm(t, okMatch, true)
+			for i := 0; i < 6; i++ {
+				after, err = c.queryStatusInTx(t)
+				if err != nil {
+					return err
+				}
+				if after.State == "Idle" {
+					return nil
+				}
+				select {
+				case <-t.stop:
+					return ErrHalted
+				case <-t.ctx.Done():
+					return t.ctx.Err()
+				case <-time.After(250 * time.Millisecond):
+				}
+			}
+			if h := strings.TrimSpace(after.Fields["H"]); h != "" {
+				haltCode = h
+			}
+			reason := after.State
+			if haltCode != "" {
+				reason = fmt.Sprintf("%s (H:%s)", after.State, haltCode)
+			}
+			if secondErr != nil {
+				return fmt.Errorf("machine remained in %s after $X and M999 (%v) — check for a physical bind or power-cycle the controller", reason, secondErr)
+			}
+			if firstErr != nil {
+				return fmt.Errorf("machine remained in %s after $X (%v) and M999 — check for a physical bind or power-cycle the controller", reason, firstErr)
+			}
+			return fmt.Errorf("machine remained in %s after $X and M999 — check for a physical bind or power-cycle the controller", reason)
 		}
 		if err := c.fresh(t); err != nil {
 			return err

@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -103,12 +105,7 @@ export async function fetchImageAsDataURL(url, headersFn) {
     throw new Error(`Image fetch failed (${res.status})`);
   }
   const blob = await res.blob();
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error('Failed to decode image'));
-    reader.readAsDataURL(blob);
-  });
+  return URL.createObjectURL(blob);
 }
 
 export function probeRoutineDiagramSVG(routine = 'z_surface', opts = {}) {
@@ -402,8 +399,8 @@ export function probeResultSection(record, fmt) {
   if (Array.isArray(r.applied_origin_machine_mm)) pairs.push([`Applied ${r.wcs || 'WCS'}`, formatVec3(r.applied_origin_machine_mm, fmt)]);
 
   return `<div class="result ${record.state === 'completed' ? '' : 'failed'} section-space">
-    <strong>Probe run · ${esc(record.state || 'unknown')}</strong>
-    ${record.error ? `<p class="job-error">${esc(record.error)}</p>` : ''}
+    <strong>Probe run · ${esc(record.state || '—')}</strong>
+    ${record.error ? `<p class="job-error">${esc(sentenceCase(record.error))}</p>` : ''}
     ${pairs.length ? `<dl class="kv section-space">${pairs.map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(v)}</dd>`).join('')}</dl>` : ''}
   </div>`;
 }
@@ -411,6 +408,7 @@ export function probeResultSection(record, fmt) {
 function cameraPanel(state, time) {
   if (!state.cameraStatus?.configured) return '';
   const hasImage = !!state.cameraDataURL;
+  const refreshing = !!state.cameraLoading;
   return `<section class="panel machine-camera" id="machine-camera-panel">
     <div class="panel-head">
       <h2>Shop camera</h2>
@@ -419,12 +417,12 @@ function cameraPanel(state, time) {
           <input id="camera-auto-refresh" type="checkbox" ${state.cameraAutoRefresh ? 'checked' : ''}>
           <span>Auto-refresh (3s)</span>
         </label>
-        <button type="button" class="secondary" data-action="refresh-camera">Refresh snapshot</button>
+        <button type="button" id="camera-refresh-btn" class="secondary" data-action="refresh-camera" ${refreshing ? 'disabled' : ''}>${refreshing ? 'Refreshing…' : 'Refresh snapshot'}</button>
       </div>
     </div>
     <div class="camera-frame">
       <img id="camera-snapshot-img" class="camera-snapshot-img" alt="Live shop camera snapshot" ${hasImage ? `src="${esc(state.cameraDataURL)}"` : 'hidden'}>
-      <div id="camera-placeholder" class="empty" ${hasImage ? 'hidden' : ''}>${state.cameraError ? esc(state.cameraError) : 'Loading camera snapshot…'}</div>
+      <div id="camera-placeholder" class="empty" ${hasImage ? 'hidden' : ''}>${state.cameraError ? esc(sentenceCase(state.cameraError)) : 'Loading camera snapshot…'}</div>
     </div>
     <p id="camera-captured-at" class="fine">${state.cameraCapturedAt ? 'Captured ' + esc(time(state.cameraCapturedAt)) : ''}</p>
   </section>`;
@@ -483,7 +481,7 @@ export function visionPanel(state, date) {
       <input id="vision-notes" name="notes" type="text" maxlength="200" aria-label="Checkpoint note" placeholder="Optional checkpoint note (e.g. Stock seated on fixed jaw)">
       <button type="submit" class="secondary" id="vision-capture-btn" ${configured ? '' : 'disabled'}>Capture Checkpoint</button>
     </form>
-    ${state.visionError ? `<p class="job-error" role="alert">${esc(state.visionError)}</p>` : ''}
+    ${state.visionError ? `<p class="job-error" role="alert">${esc(sentenceCase(state.visionError))}</p>` : ''}
     ${cards}
   </section>`;
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,33 +21,53 @@ import (
 	"cncdeck/workspace"
 )
 
-type JobReview struct {
-	ID                string                     `json:"id,omitempty"`
-	Job               string                     `json:"job_id"`
-	Revision          int                        `json:"revision"`
-	Expires           time.Time                  `json:"expires_at"`
-	WCS               string                     `json:"wcs,omitempty"`
-	OriginSource      string                     `json:"origin_source,omitempty"`
-	Origin            workspace.Vec3             `json:"g54"`
-	Tool              int                        `json:"tool"`
-	Tools             []int                      `json:"tools,omitempty"`
-	MultiTool         bool                       `json:"multi_tool,omitempty"`
-	TLO               float64                    `json:"tlo_mm"`
-	ToolLibraryUsed   bool                       `json:"tool_library_used,omitempty"`
-	EstimatedSeconds  float64                    `json:"estimated_seconds,omitempty"`
-	Program           gcode.Report               `json:"program"`
-	Clearance         *workspace.MoveClearance   `json:"move_clearance,omitempty"`
-	ClearanceIssues   []workspace.ClearanceIssue `json:"clearance_issues,omitempty"`
-	UncheckedMoves    int                        `json:"unchecked_moves"`
-	Problems          []string                   `json:"problems"`
-	Diagnostics       []DiagnosticItem           `json:"diagnostics,omitempty"`
-	generation, epoch uint64
-	position          workspace.Vec3
-	cover             bool
-	profile           string
+const lidOpenReviewProblem = "Enclosure lid is open; close the lid before starting this job."
+
+type JobReviewOptions struct {
+	AllowStockRapidOverride bool     `json:"allow_stock_rapid_override,omitempty"`
+	PriorJobIDs             []string `json:"prior_job_ids,omitempty"`
 }
 
-func (c *Controller) ReviewJob(ctx context.Context, jobID string) (JobReview, error) {
+type JobReview struct {
+	ID                        string                     `json:"id,omitempty"`
+	Job                       string                     `json:"job_id"`
+	Revision                  int                        `json:"revision"`
+	Expires                   time.Time                  `json:"expires_at"`
+	WCS                       string                     `json:"wcs,omitempty"`
+	OriginSource              string                     `json:"origin_source,omitempty"`
+	Origin                    workspace.Vec3             `json:"g54"`
+	Tool                      int                        `json:"tool"`
+	Tools                     []int                      `json:"tools,omitempty"`
+	MultiTool                 bool                       `json:"multi_tool,omitempty"`
+	TLO                       float64                    `json:"tlo_mm"`
+	ToolLibraryUsed           bool                       `json:"tool_library_used,omitempty"`
+	EstimatedSeconds          float64                    `json:"estimated_seconds,omitempty"`
+	Program                   gcode.Report               `json:"program"`
+	Clearance                 *workspace.MoveClearance   `json:"move_clearance,omitempty"`
+	ClearanceIssues           []workspace.ClearanceIssue `json:"clearance_issues,omitempty"`
+	UncheckedMoves            int                        `json:"unchecked_moves"`
+	StockRapidOverrideAllowed bool                       `json:"stock_rapid_override_allowed,omitempty"`
+	StockRapidOverridden      bool                       `json:"stock_rapid_overridden,omitempty"`
+	Problems                  []string                   `json:"problems"`
+	Diagnostics               []DiagnosticItem           `json:"diagnostics,omitempty"`
+	generation, epoch         uint64
+	position                  workspace.Vec3
+	cover                     bool
+	lidClosed                 *bool
+	usesSpindle               bool
+	priorJobIDs               []string
+	profile                   string
+}
+
+func onlyLidOpenProblem(p JobReview) bool {
+	return len(p.Problems) == 1 && p.Problems[0] == lidOpenReviewProblem
+}
+
+func (c *Controller) ReviewJob(ctx context.Context, jobID string, opts ...JobReviewOptions) (JobReview, error) {
+	var opt JobReviewOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
 	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return JobReview{}, ErrForbidden
 	}
@@ -59,17 +80,20 @@ func (c *Controller) ReviewJob(ctx context.Context, jobID string) (JobReview, er
 	c.mu.Unlock()
 	job, err := c.Record(jobID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return JobReview{}, ErrJobNotFound
+		}
 		return JobReview{}, err
 	}
 	if job.Kind != "job" || job.State != "ready" {
 		return JobReview{}, errors.New("upload the program first")
 	}
-	data, err := c.download(ctx, job.File)
+	data, err := c.programBytesForRecord(ctx, job)
 	if err != nil {
 		return JobReview{}, err
 	}
-	p, err := c.inspectJob(ctx, job, data)
-	if err != nil || len(p.Problems) != 0 {
+	p, err := c.inspectJob(ctx, job, data, opt)
+	if err != nil || (len(p.Problems) != 0 && !onlyLidOpenProblem(p)) {
 		return p, err
 	}
 	p.ID = newID()
@@ -80,7 +104,7 @@ func (c *Controller) ReviewJob(ctx context.Context, jobID string) (JobReview, er
 	return p, nil
 }
 
-func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (JobReview, error) {
+func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte, opt JobReviewOptions) (JobReview, error) {
 	p := JobReview{Job: job.ID, Problems: []string{}}
 	if fmt.Sprintf("%x", sha256.Sum256(data)) != job.SHA256 {
 		return p, errors.New("program changed after upload")
@@ -123,36 +147,47 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		json.Unmarshal(originRec.Result, &applied) == nil && applied.Revision == s.Revision &&
 		hasMeasuredStock && measurementRec.ID == applied.MeasurementID
 
-	snap := c.session.snapshot()
-	sessionProbes, err := c.probedOriginsForGeneration(snap.Generation)
+	t, profile, err := c.machiningState(ctx)
 	if err != nil {
 		return p, err
 	}
-	if !smwOriginValid && len(sessionProbes) == 0 {
+	probedByWCS, err := c.probedOriginsForGeneration(t.Status.Generation)
+	if err != nil {
+		return p, err
+	}
+	if !smwOriginValid && len(probedByWCS) == 0 {
 		if !smwContactValid {
 			return p, errors.New("place stock and fit the adjustable jaw before running a job")
 		}
 		return p, errors.New("locate stock and set G54 for the current setup")
 	}
-
-	t, profile, err := c.machiningState(ctx)
-	if err != nil {
-		return p, err
-	}
-	if t.Diagnostic.CoverInput == nil {
-		return p, errors.New("cover input is unavailable")
-	}
-	if cover, e := c.verifiedInput("cover", t.Identity); e == nil && *t.Diagnostic.CoverInput != cover.Samples[0].Value {
-		return p, errors.New("close the lid")
+	var lidClosed *bool
+	if t.Diagnostic.CoverInput != nil {
+		p.cover = *t.Diagnostic.CoverInput
+		if cover, e := c.verifiedInput("cover", t.Identity); e == nil {
+			closed := *t.Diagnostic.CoverInput == cover.Samples[0].Value
+			lidClosed = &closed
+		} else if c.cfg.Capability == Simulation {
+			closed := *t.Diagnostic.CoverInput
+			lidClosed = &closed
+		}
 	}
 	p.generation, p.epoch = t.Status.Generation, c.haltEpoch.Load()
 	p.position = workspace.Vec3(t.Status.Report.Machine[:3])
-	p.cover, p.profile = *t.Diagnostic.CoverInput, profile.Fingerprint
-
-	probedByWCS, err := c.probedOriginsForGeneration(t.Status.Generation)
-	if err != nil {
-		return p, err
+	p.lidClosed = lidClosed
+	p.profile = profile.Fingerprint
+	if len(opt.PriorJobIDs) > 0 {
+		seenPrior := map[string]bool{}
+		for _, pid := range opt.PriorJobIDs {
+			pid = strings.TrimSpace(pid)
+			if pid == "" || pid == job.ID || seenPrior[pid] {
+				continue
+			}
+			seenPrior[pid] = true
+			p.priorJobIDs = append(p.priorJobIDs, pid)
+		}
 	}
+
 	activeWCS := t.CoordinateSystem
 	probed, hasProbed := probedByWCS[activeWCS]
 	useSMW := smwOriginValid && (!hasProbed || (activeWCS == "G54" && originRec.UpdatedAt.After(probed.UpdatedAt)))
@@ -199,8 +234,10 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		return p, errors.New("locate stock and set G54 for the current setup")
 	}
 
+	// When the machine is already verified Idle, a leftover TargetTool from a
+	// previously halted M6 does not mean a tool change is in progress; check
+	// ActiveTool and verified TLO consistency instead.
 	if t.ActiveTool == nil || *t.ActiveTool < 1 || *t.ActiveTool > 99 ||
-		t.TargetTool == nil || (*t.TargetTool != -1 && *t.TargetTool != *t.ActiveTool) ||
 		t.CurrentMeasurement == nil || t.ReferenceMeasurement == nil ||
 		*t.CurrentMeasurement >= 0 || *t.ReferenceMeasurement >= 0 ||
 		!nearFloat(*t.CurrentMeasurement-*t.ReferenceMeasurement, *t.CoordinateTLO, .003) {
@@ -239,17 +276,17 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		if l.Minimum == nil {
 			return p, fmt.Errorf("missing configured %s travel minimum", axis)
 		}
-		// The homed Air's positive travel ends at machine zero.
-		upper := 0.0
-		if l.Maximum != nil {
-			upper = *l.Maximum
-		}
 		if wcsRotation != 0 && (axis == "X" || axis == "Y") {
 			// Travel limits for rotated XY are checked below after applying wcsRotation.
 			wideMin, wideMax := -1e6, 1e6
 			opts.Limits[axis] = gcode.Limit{Minimum: &wideMin, Maximum: &wideMax, MaxFeed: l.MaxFeed}
 		} else {
-			opts.Limits[axis] = gcode.Limit{Minimum: l.Minimum, Maximum: &upper, MaxFeed: l.MaxFeed}
+			lim := axisLimitsForInspection(l)
+			if lim.Maximum == nil {
+				upper := 0.0
+				lim.Maximum = &upper
+			}
+			opts.Limits[axis] = lim
 		}
 	}
 	p.Program, err = gcode.Inspect(data, opts)
@@ -266,11 +303,11 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 	}
 	p.EstimatedSeconds = p.Program.EstimatedSeconds
 	if !p.Program.GeometryComplete || p.Program.MotionBlocks == 0 || p.Program.DetailsTruncated || p.Program.MovesTruncated {
-		p.Problems = append(p.Problems, "the program needs a complete supported XYZ path")
-		p.Diagnostics = append(p.Diagnostics, NewBlocker("program_incomplete", "the program needs a complete supported XYZ path", "Check the G-code issues list and verify all moves use supported XYZ syntax."))
+		p.Problems = append(p.Problems, "The program needs a complete supported XYZ path.")
+		p.Diagnostics = append(p.Diagnostics, NewBlocker("program_incomplete", "The program needs a complete supported XYZ path.", "Check the G-code issues list and verify all moves use supported XYZ syntax."))
 	}
 	if !slices.Equal(p.Program.CoordinateSystems, []string{activeWCS}) || !slices.Equal(p.Program.Units, []string{"mm"}) {
-		msg := fmt.Sprintf("the job must use millimeters and %s", activeWCS)
+		msg := fmt.Sprintf("The job must use millimeters and %s.", activeWCS)
 		p.Problems = append(p.Problems, msg)
 		p.Diagnostics = append(p.Diagnostics, NewBlocker("unsupported_units_or_wcs", msg, fmt.Sprintf("Post-process the program in millimeters (G21) using %s.", activeWCS)))
 	}
@@ -280,7 +317,7 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			initialTool = p.Program.Tools[0]
 		}
 		if initialTool != p.Tool {
-			msg := fmt.Sprintf("the program starts with T%d, but T%d is loaded", initialTool, p.Tool)
+			msg := fmt.Sprintf("The program starts with T%d, but T%d is loaded.", initialTool, p.Tool)
 			p.Problems = append(p.Problems, msg)
 			p.Diagnostics = append(p.Diagnostics, NewBlocker(DiagToolMismatch, msg, ""))
 		}
@@ -289,10 +326,20 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		if p.MultiTool && i.Code == "tool_change" {
 			continue
 		}
+		msg := fmt.Sprintf("Line %d: %s", i.Line, i.Message)
+		if i.Code == "feed_limit" {
+			p.Diagnostics = append(p.Diagnostics, DiagnosticItem{
+				Code:            i.Code,
+				Severity:        SeverityWarning,
+				Message:         msg,
+				Line:            i.Line,
+				SuggestedAction: "Firmware will clamp axis speed to its configured maximum.",
+			})
+			continue
+		}
 		if len(p.Problems) == 12 {
 			break
 		}
-		msg := fmt.Sprintf("Line %d: %s", i.Line, i.Message)
 		p.Problems = append(p.Problems, msg)
 		p.Diagnostics = append(p.Diagnostics, DiagnosticItem{Code: i.Code, Severity: SeverityBlocker, Message: msg, Line: i.Line})
 	}
@@ -366,7 +413,7 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			}
 		}
 		if rpm.Max > maxRPM {
-			msg := fmt.Sprintf("program spindle speed (%.0f RPM) exceeds %.0f RPM", rpm.Max, maxRPM)
+			msg := fmt.Sprintf("Program spindle speed (%.0f RPM) exceeds %.0f RPM.", rpm.Max, maxRPM)
 			p.Problems = append(p.Problems, msg)
 			p.Diagnostics = append(p.Diagnostics, NewBlocker("spindle_rpm_limit", msg, "Lower the spindle RPM in CAM to stay within the machine limit."))
 		} else if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(profile.Model)), "CA1") && rpm.Max > defaultCarveraAirSpindleRPM {
@@ -378,35 +425,57 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		}
 	}
 	spindleOn := false
+	usesSpindle := false
 	for _, action := range p.Program.Actions {
 		switch action.Code {
 		case "M3", "M4":
 			spindleOn = true
+			usesSpindle = true
 		case "M5":
 			spindleOn = false
 		}
 	}
+	p.usesSpindle = usesSpindle
 	if spindleOn {
-		p.Problems = append(p.Problems, "end the program with M5 to stop the spindle")
+		p.Problems = append(p.Problems, "End the program with M5 to stop the spindle.")
 	}
 
 	if len(p.Program.Moves) > 0 {
 		first := p.Program.Moves[0]
-		// Begin by establishing Z clearance before the initial lateral move.
+		minClearZ := 3.0
+		if first.MachineCoordinates {
+			minClearZ = p.Origin[2] + p.TLO + 3.0
+		}
+		movesXY := false
 		for _, axis := range []int{0, 1} {
 			if first.Start[axis] == nil || first.End[axis] == nil || !nearFloat(*first.Start[axis], *first.End[axis], .001) {
-				p.Problems = append(p.Problems, "start the program with a Z-only move before moving XY")
+				movesXY = true
 				break
 			}
 		}
-		z := first.End[2]
-		if z == nil || (first.MachineCoordinates && *z < p.Origin[2]+p.TLO+3) || (!first.MachineCoordinates && *z < 3) {
-			p.Problems = append(p.Problems, "first Z move must end at least 3 mm above the measured stock")
+		zStart := first.Start[2]
+		zEnd := first.End[2]
+		startAtClearance := zStart != nil && *zStart >= minClearZ-0.001
+		endAtClearance := zEnd != nil && *zEnd >= minClearZ-0.001
+		if movesXY {
+			// Enforce safe start (no XY travel below stock clearance), while allowing
+			// a first XY move when Z is already at or above clearance throughout.
+			if !startAtClearance {
+				p.Problems = append(p.Problems, "Start the program with a Z-only move before moving XY.")
+			}
+			if !endAtClearance {
+				p.Problems = append(p.Problems, "First Z move must end at least 3 mm above the measured stock.")
+			}
+		} else if !endAtClearance {
+			p.Problems = append(p.Problems, "First Z move must end at least 3 mm above the measured stock.")
 		}
 	}
 	clearanceOpts := workspace.ClearanceOptions{
-		Tool:          c.ToolEnvelopeFor(p.Tool),
-		ToolEnvelopes: c.AllToolEnvelopes(),
+		Tool:                 c.ToolEnvelopeFor(p.Tool),
+		ToolEnvelopes:        c.AllToolEnvelopes(),
+		CutTools:             c.AllCutTools(),
+		SimulateStockRemoval: true,
+		ProbedStockTop:       useSMW || (hasProbed && probed.ProbedAxes[2]),
 	}
 	p.ToolLibraryUsed = clearanceOpts.Tool != nil || len(clearanceOpts.ToolEnvelopes) > 0
 
@@ -428,54 +497,208 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 		zero[2] += probed.ProbeTLO
 		s.WorkOrigin = workspace.Pose{Position: s.MachineFromPlate.Inverse(zero), Yaw: -s.MachineFromPlate.Yaw + wcsRotation}
 		hasPlatePose = true
+	} else if pt, ok := c.ResolvedPlateTransform(); ok && pt.HasJawCal && !s.Stock.Removed {
+		zero := p.Origin
+		refTLO := pt.ReferenceTLOMM
+		if refTLO == 0 {
+			refTLO = probed.ProbeTLO
+		}
+		zero[2] += refTLO
+		s.WorkOrigin = workspace.Pose{Position: pt.Pose.Inverse(zero), Yaw: -pt.Pose.Yaw + wcsRotation}
+		hasPlatePose = true
 	}
 
 	if hasPlatePose {
-		path := p.Program
-		path.Moves = slices.Clone(path.Moves)
 		rad := wcsRotation * math.Pi / 180
 		cosR, sinR := math.Cos(rad), math.Sin(rad)
-		for i, move := range path.Moves {
-			if move.MachineCoordinates {
-				move.MachineCoordinates = false
-				move.CoordinateSystem = "G54"
-				convertPt := func(pt [3]*float64) [3]*float64 {
-					var out [3]*float64
-					if pt[0] != nil && pt[1] != nil {
-						dx := *pt[0] - p.Origin[0]
-						dy := *pt[1] - p.Origin[1]
-						wx := dx*cosR + dy*sinR
-						wy := -dx*sinR + dy*cosR
-						out[0], out[1] = &wx, &wy
-					} else {
-						if pt[0] != nil {
-							v := *pt[0] - p.Origin[0]
-							out[0] = &v
+		normalizeMoves := func(moves []gcode.Move) []gcode.Move {
+			out := slices.Clone(moves)
+			for i, move := range out {
+				if move.MachineCoordinates {
+					move.MachineCoordinates = false
+					move.CoordinateSystem = "G54"
+					convertPt := func(pt [3]*float64) [3]*float64 {
+						var res [3]*float64
+						if pt[0] != nil && pt[1] != nil {
+							dx := *pt[0] - p.Origin[0]
+							dy := *pt[1] - p.Origin[1]
+							wx := dx*cosR + dy*sinR
+							wy := -dx*sinR + dy*cosR
+							res[0], res[1] = &wx, &wy
+						} else {
+							if pt[0] != nil {
+								v := *pt[0] - p.Origin[0]
+								res[0] = &v
+							}
+							if pt[1] != nil {
+								v := *pt[1] - p.Origin[1]
+								res[1] = &v
+							}
 						}
-						if pt[1] != nil {
-							v := *pt[1] - p.Origin[1]
-							out[1] = &v
+						if pt[2] != nil {
+							v := *pt[2] - (p.Origin[2] + p.TLO)
+							res[2] = &v
 						}
+						return res
 					}
-					if pt[2] != nil {
-						v := *pt[2] - (p.Origin[2] + p.TLO)
-						out[2] = &v
-					}
-					return out
+					move.Start = convertPt(move.Start)
+					move.End = convertPt(move.End)
+					out[i] = move
+				} else if move.CoordinateSystem == activeWCS {
+					move.CoordinateSystem = "G54"
+					out[i] = move
 				}
-				move.Start = convertPt(move.Start)
-				move.End = convertPt(move.End)
-				path.Moves[i] = move
-			} else if move.CoordinateSystem == activeWCS {
-				move.CoordinateSystem = "G54"
-				path.Moves[i] = move
+			}
+			return out
+		}
+
+		path := p.Program
+		path.Moves = normalizeMoves(path.Moves)
+
+		var precarveMoves []gcode.Move
+		for _, priorID := range p.priorJobIDs {
+			priorJob, priorErr := c.Record(priorID)
+			if priorErr != nil || priorJob.Kind != "job" {
+				p.Diagnostics = append(p.Diagnostics, NewWarning(
+					"prior_job_unavailable",
+					fmt.Sprintf("Could not find prior job %s to pre-carve into remaining stock.", priorID),
+					"Check that prior_job_ids references prepared or completed jobs.",
+				))
+				continue
+			}
+			priorData, blobErr := c.programBytesForRecord(ctx, priorJob)
+			if blobErr != nil || len(priorData) == 0 {
+				p.Diagnostics = append(p.Diagnostics, NewWarning(
+					"prior_job_unavailable",
+					fmt.Sprintf("Could not load program bytes for prior job %s; checking against uncut stock.", priorID),
+					"Verify stock clearance visually or use allow_stock_rapid_override if only rapid_into_stock is flagged.",
+				))
+				continue
+			}
+			srcOpts := opts
+			srcOpts.AllowMultiTool = true
+			srcReport, inspErr := gcode.Inspect(priorData, srcOpts)
+			if inspErr != nil {
+				continue
+			}
+			added := 0
+			for _, m := range normalizeMoves(srcReport.Moves) {
+				if m.Motion != "G1" && m.Motion != "G2" && m.Motion != "G3" {
+					continue
+				}
+				if m.Line > 0 {
+					m.Line = -m.Line
+				} else {
+					m.Line = -1
+				}
+				precarveMoves = append(precarveMoves, m)
+				added++
+			}
+			if added > 0 {
+				p.Diagnostics = append(p.Diagnostics, NewInfo(
+					"prior_job_stock_precarved",
+					fmt.Sprintf("Pre-carved %d cutting moves from prior job %s into the remaining-stock clearance grid.", added, priorID),
+					"",
+				))
 			}
 		}
-		clearance := workspace.CheckProgramMoves(s, path, clearanceOpts)
+		if job.RestartSourceJobID != "" && job.RestartTargetLine > 1 {
+			if srcJob, srcErr := c.Record(job.RestartSourceJobID); srcErr == nil && srcJob.Kind == "job" {
+				if srcData, blobErr := c.programBytesForRecord(ctx, srcJob); blobErr == nil && len(srcData) > 0 {
+					srcOpts := opts
+					srcOpts.AllowMultiTool = true
+					if srcReport, inspErr := gcode.Inspect(srcData, srcOpts); inspErr == nil {
+						for _, m := range normalizeMoves(srcReport.Moves) {
+							if m.Line >= job.RestartTargetLine {
+								continue
+							}
+							if m.Motion != "G1" && m.Motion != "G2" && m.Motion != "G3" {
+								continue
+							}
+							if m.Line > 0 {
+								m.Line = -m.Line
+							} else {
+								m.Line = -1
+							}
+							precarveMoves = append(precarveMoves, m)
+						}
+						if len(precarveMoves) > 0 {
+							p.Diagnostics = append(p.Diagnostics, NewInfo(
+								"restart_stock_precarved",
+								fmt.Sprintf("Pre-carved %d cutting moves from lines 1–%d of source job %s into the remaining-stock clearance grid.", len(precarveMoves), job.RestartTargetLine-1, job.RestartSourceJobID),
+								"",
+							))
+						}
+					}
+				} else {
+					p.Diagnostics = append(p.Diagnostics, NewWarning(
+						"restart_source_unavailable",
+						fmt.Sprintf("Could not load source program %s to pre-carve lines 1–%d; checking against uncut stock.", job.RestartSourceJobID, job.RestartTargetLine-1),
+						"Verify stock clearance visually or use allow_stock_rapid_override if only rapid_into_stock is flagged.",
+					))
+				}
+			}
+		}
+
+		checkPath := path
+		if len(precarveMoves) > 0 {
+			checkPath.Moves = append(precarveMoves, path.Moves...)
+			checkPath.MotionBlocks = path.MotionBlocks + len(precarveMoves)
+		}
+		clearance := workspace.CheckProgramMoves(s, checkPath, clearanceOpts)
+		if len(precarveMoves) > 0 {
+			filteredChecked := make([]workspace.MoveCheck, 0, len(path.Moves))
+			for _, mc := range clearance.CheckedMoves {
+				if mc.Line > 0 {
+					filteredChecked = append(filteredChecked, mc)
+				}
+			}
+			clearance.CheckedMoves = filteredChecked
+			filteredIssues := make([]workspace.ClearanceIssue, 0, len(clearance.Issues))
+			for _, iss := range clearance.Issues {
+				if iss.Line > 0 {
+					filteredIssues = append(filteredIssues, iss)
+				}
+			}
+			clearance.Issues = filteredIssues
+			filteredSkipped := make([]gcode.Issue, 0, len(clearance.Skipped))
+			for _, sk := range clearance.Skipped {
+				if sk.Line > 0 {
+					filteredSkipped = append(filteredSkipped, sk)
+				}
+			}
+			clearance.Skipped = filteredSkipped
+		}
 		p.Clearance = &clearance
 		p.ClearanceIssues = clearance.Issues
 		p.UncheckedMoves = len(clearance.Skipped) + clearance.UnrecordedBlocks
+
+		hasOtherBlockers := len(p.Problems) > 0
+		stockRapidCount := 0
 		for _, issue := range clearance.Issues {
+			if issue.Code == "rapid_into_stock" {
+				stockRapidCount++
+			} else {
+				hasOtherBlockers = true
+			}
+		}
+		overridePermitted := stockRapidCount > 0 && !hasOtherBlockers
+		p.StockRapidOverrideAllowed = overridePermitted
+		overrideActive := overridePermitted && opt.AllowStockRapidOverride
+		p.StockRapidOverridden = overrideActive
+
+		for _, issue := range clearance.Issues {
+			if overrideActive && issue.Code == "rapid_into_stock" {
+				p.Diagnostics = append(p.Diagnostics, DiagnosticItem{
+					Code:            issue.Code,
+					Severity:        SeverityWarning,
+					Message:         issue.Message + " (acknowledged via stock rapid override)",
+					Line:            issue.Line,
+					Coordinates:     []float64{issue.StartPlate[0], issue.StartPlate[1], issue.StartPlate[2]},
+					SuggestedAction: SuggestedActionFor(issue.Code),
+				})
+				continue
+			}
 			if len(p.Problems) < 12 {
 				p.Problems = append(p.Problems, fmt.Sprintf("Line %d: possible overlap with %s (%s)", issue.Line, issue.Obstacle, issue.Part))
 			}
@@ -494,6 +717,10 @@ func (c *Controller) inspectJob(ctx context.Context, job Record, data []byte) (J
 			fmt.Sprintf("Fixture clearance was not checked against SMW jaws because %s was set by 3D probing without an indicated plate registration.", activeWCS),
 			"Verify clamp, vise, and spoilboard clearance visually before starting the job.",
 		))
+	}
+	if p.usesSpindle && p.lidClosed != nil && !*p.lidClosed {
+		p.Problems = append(p.Problems, lidOpenReviewProblem)
+		p.Diagnostics = append(p.Diagnostics, BlockerLidOpen(lidOpenReviewProblem))
 	}
 	return p, nil
 }
@@ -629,7 +856,48 @@ func sampleMoveXYPoints(mv gcode.Move) [][2]float64 {
 
 func nearFloat(a, b, tol float64) bool { return a-b <= tol && b-a <= tol }
 
+func stripLidOpenReviewFindings(r JobReview) JobReview {
+	if len(r.Problems) > 0 {
+		filtered := make([]string, 0, len(r.Problems))
+		for _, prob := range r.Problems {
+			if prob != lidOpenReviewProblem {
+				filtered = append(filtered, prob)
+			}
+		}
+		r.Problems = filtered
+	}
+	if len(r.Diagnostics) > 0 {
+		filtered := make([]DiagnosticItem, 0, len(r.Diagnostics))
+		for _, diag := range r.Diagnostics {
+			if diag.Code == DiagLidOpen && diag.Message == lidOpenReviewProblem {
+				continue
+			}
+			filtered = append(filtered, diag)
+		}
+		if len(filtered) == 0 {
+			r.Diagnostics = nil
+		} else {
+			r.Diagnostics = filtered
+		}
+	}
+	return r
+}
+
 func sameJobReview(prior, current JobReview) bool {
+	if !nearVec3(prior.position, current.position, 0.005) {
+		return false
+	}
+	// Never allow a spindle program to start while the enclosure lid is open.
+	if current.usesSpindle && current.lidClosed != nil && !*current.lidClosed {
+		return false
+	}
+	// Allow reviewing with the lid open, then closing the lid before StartReviewedJob.
+	if prior.lidClosed != nil && !*prior.lidClosed && current.lidClosed != nil && *current.lidClosed {
+		prior = stripLidOpenReviewFindings(prior)
+	}
 	current.ID, current.Expires = prior.ID, prior.Expires
+	current.position = prior.position
+	current.cover = prior.cover
+	current.lidClosed = prior.lidClosed
 	return reflect.DeepEqual(prior, current)
 }

@@ -28,7 +28,19 @@ func moveJawAssembly(s *Setup, v *Vise, fixed JawMount) {
 	v.Jaws.Adjustable.MountRevision++
 	v.Jaws.Adjustable.NeedsReposition = true
 	if s.Stock.Holding.ViseID == v.ID || s.Stock.Holding.ViseID == "" {
-		s.Stock.Pose = move(s.Stock.Pose)
+		NormalizeStockOrientation(s)
+		s.Stock.Pose.Position = to.Apply(from.Inverse(s.Stock.Pose.Position))
+		deltaYaw := normalizedAngle(to.Yaw - from.Yaw)
+		nearest := math.Round(deltaYaw / 90.0)
+		if math.Abs(deltaYaw-nearest*90.0) <= 0.5 {
+			q := (int(nearest)%4 + 4) % 4
+			if q == 1 || q == 3 {
+				s.Stock.Size[0], s.Stock.Size[1] = s.Stock.Size[1], s.Stock.Size[0]
+			}
+			s.Stock.Pose.Yaw = 0
+		} else {
+			s.Stock.Pose.Yaw = normalizedAngle(s.Stock.Pose.Yaw + to.Yaw - from.Yaw)
+		}
 		s.Stock.SupportZ += to.Position[2] - from.Position[2]
 		s.Stock.Holding.SeatState = "needs-review"
 		s.Stock.Holding.ClampState = "needs-review"
@@ -54,7 +66,9 @@ func (b *xyBounds) include(box Box) {
 // RotateSetup preserves the jaw spacing and stock placement while bringing the
 // center of the two jaw bodies and bases as close as possible to the plate center.
 func RotateSetup(s Setup, id string, yaw float64) (Setup, error) {
-	rotated := copySetup(s)
+	base := copySetup(s)
+	NormalizeStockOrientation(&base)
+	rotated := copySetup(base)
 	v, err := findVise(&rotated, id)
 	if err != nil {
 		return s, err
@@ -73,15 +87,15 @@ func RotateSetup(s Setup, id string, yaw float64) (Setup, error) {
 		jaws.include(component)
 	}
 	assembly := jaws
-	if !s.Stock.Removed && (s.Stock.Holding.ViseID == id || s.Stock.Holding.ViseID == "") {
+	if !base.Stock.Removed && (base.Stock.Holding.ViseID == id || base.Stock.Holding.ViseID == "") {
 		assembly.include(StockBox(rotated.Stock))
 	}
 
 	var target, shiftMin, shiftMax Vec3
 	const epsilon = 1e-8 // millimeters, for roundoff at plate edges
 	for i := range 2 {
-		target[i] = (s.Plate.Size[i] - jaws.min[i] - jaws.max[i]) / 2
-		shiftMin[i], shiftMax[i] = -assembly.min[i], s.Plate.Size[i]-assembly.max[i]
+		target[i] = (base.Plate.Size[i] - jaws.min[i] - jaws.max[i]) / 2
+		shiftMin[i], shiftMax[i] = -assembly.min[i], base.Plate.Size[i]-assembly.max[i]
 		if shiftMin[i] > shiftMax[i]+epsilon {
 			return s, errors.New("the rotated jaws and stock do not fit within the fixture plate")
 		}
@@ -90,7 +104,7 @@ func RotateSetup(s Setup, id string, yaw float64) (Setup, error) {
 	// Derive each draft from the saved input so the rotation and translation
 	// count as a single placement change.
 	place := func(shift Vec3) Setup {
-		next := copySetup(s)
+		next := copySetup(base)
 		pair, _ := findVise(&next, id)
 		mount := fixed
 		mount.Pose.Position = add(mount.Pose.Position, shift)
@@ -148,7 +162,7 @@ func RotateSetup(s Setup, id string, yaw float64) (Setup, error) {
 			return s, errors.New("no mounting arrangement fits this rotation; change the stock dimensions or use Plan both jaws")
 		}
 	}
-	if err = CheckPhysicalLock(s, result, false); err != nil {
+	if err = CheckPhysicalLock(base, result, false); err != nil {
 		return s, err
 	}
 	return result, nil

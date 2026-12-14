@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -5,6 +7,23 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 const DEFAULT_MAX_HZ = 4000;
 const DEFAULT_CHATTER_THRESHOLD = 62;
 const DEFAULT_IDLE_STATUS = 'Click Start Capture to monitor live daemon acoustic FFT (0–4000 Hz).';
+const AUTO_START_STORAGE_KEY = 'cncdeck.chatter.autoStart';
+
+function readAutoStartPref() {
+  try {
+    return window.localStorage?.getItem(AUTO_START_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeAutoStartPref(enabled) {
+  try {
+    window.localStorage?.setItem(AUTO_START_STORAGE_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
 
 function buildDeviceOptions(s) {
   const devices = Array.isArray(s?.devices) ? s.devices : [];
@@ -70,15 +89,21 @@ export function chatterPanelMarkup(state, monitorState) {
   const indexVal = monitorState?.chatterIndex ?? 0;
   const peakHz = monitorState?.peakChatterHz ?? 0;
   const threshold = monitorState?.chatterThreshold || DEFAULT_CHATTER_THRESHOLD;
+  const isOverload = !!monitorState?.acousticOverload;
+  const isClipping = !!monitorState?.micClipping;
   const isChatter = !!monitorState?.chatterActive || indexVal >= threshold;
-  const badgeClass = !running ? 'neutral' : isChatter ? 'bad' : indexVal >= 35 ? 'warn' : '';
+  const badgeClass = !running ? 'neutral' : (isOverload || isChatter) ? 'bad' : (isClipping || indexVal >= 35) ? 'warn' : '';
   const badgeText = !running
     ? 'Standby'
-    : isChatter
-      ? (peakHz > 0 ? `Chatter ${Math.round(indexVal)} (${Math.round(peakHz)} Hz)` : `Chatter ${Math.round(indexVal)}`)
-      : indexVal >= 35
-        ? `Elevated ${Math.round(indexVal)}`
-        : `Stable ${Math.round(indexVal)}`;
+    : isOverload
+      ? 'Acoustic overload'
+      : isChatter
+        ? (peakHz > 0 ? `Chatter ${Math.round(indexVal)} (${Math.round(peakHz)} Hz)` : `Chatter ${Math.round(indexVal)}`)
+        : isClipping
+          ? `Mic clipping · ${Math.round(indexVal)}`
+          : indexVal >= 35
+            ? `Elevated ${Math.round(indexVal)}`
+            : `Stable ${Math.round(indexVal)}`;
 
   return `<details id="machine-chatter-panel" class="panel machine-chatter">
     <summary class="machine-probing-summary">
@@ -109,10 +134,16 @@ export function chatterPanelMarkup(state, monitorState) {
       </div>
 
       <div class="chatter-footer">
-        <label class="inline-check">
-          <input id="chatter-auto-nudge" type="checkbox" ${monitorState?.autoNudge ? 'checked' : ''}>
-          <span>Auto-nudge Feed (−10% via M220 when chatter persists)</span>
-        </label>
+        <div class="chatter-footer-checks">
+          <label class="inline-check">
+            <input id="chatter-auto-nudge" type="checkbox" ${monitorState?.autoNudge ? 'checked' : ''}>
+            <span>Auto-nudge Feed (−10% via M220 when chatter persists)</span>
+          </label>
+          <label class="inline-check">
+            <input id="chatter-auto-start" type="checkbox" ${monitorState?.autoStart ? 'checked' : ''}>
+            <span>Auto-start FFT monitor when job runs</span>
+          </label>
+        </div>
         <span id="chatter-status-text" class="fine mono">${esc(monitorState?.statusText || DEFAULT_IDLE_STATUS)}</span>
       </div>
     </div>
@@ -162,10 +193,13 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     flutes: 2,
     toothFreqHz: 400,
     autoNudge: false,
+    autoStart: readAutoStartPref(),
     chatterThreshold: DEFAULT_CHATTER_THRESHOLD,
     chatterIndex: 0,
     peakChatterHz: 0,
     chatterActive: false,
+    micClipping: false,
+    acousticOverload: false,
     nudgeCount: 0,
     lastNudgeAt: '',
     lastError: '',
@@ -184,6 +218,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
   let lastFrame = null;
   let waterfallCanvas = null;
   let waterfallCtx = null;
+  let autoStartTriggeredForJobId = '';
+  let currentRunningJobId = '';
 
   function effectiveRPM() {
     const live = getStatus?.()?.report?.spindle?.[0];
@@ -228,11 +264,17 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       return;
     }
     const isChatter = state.chatterActive || state.chatterIndex >= state.chatterThreshold;
-    if (isChatter) {
+    if (state.acousticOverload) {
+      badgeEl.className = 'badge bad chatter-summary-badge';
+      badgeEl.textContent = 'Acoustic overload';
+    } else if (isChatter) {
       badgeEl.className = 'badge bad chatter-summary-badge';
       badgeEl.textContent = state.peakChatterHz > 0
         ? `Chatter ${Math.round(state.chatterIndex)} (${Math.round(state.peakChatterHz)} Hz)`
         : `Chatter ${Math.round(state.chatterIndex)}`;
+    } else if (state.micClipping) {
+      badgeEl.className = 'badge warn chatter-summary-badge';
+      badgeEl.textContent = `Mic clipping · ${Math.round(state.chatterIndex)}`;
     } else if (state.chatterIndex >= 35) {
       badgeEl.className = 'badge warn chatter-summary-badge';
       badgeEl.textContent = `Elevated ${Math.round(state.chatterIndex)}`;
@@ -280,6 +322,10 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     if (nudgeEl && nudgeEl.checked !== state.autoNudge) {
       nudgeEl.checked = state.autoNudge;
     }
+    const autoStartEl = document.getElementById('chatter-auto-start');
+    if (autoStartEl && autoStartEl.checked !== state.autoStart) {
+      autoStartEl.checked = state.autoStart;
+    }
     const ftEl = document.getElementById('chatter-ft-readout');
     if (ftEl) ftEl.textContent = `f_t = ${toothFreqHz().toFixed(0)} Hz`;
     const statusEl = document.getElementById('chatter-status-text');
@@ -293,30 +339,65 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     ctx.fillStyle = '#8d8983';
     ctx.font = '10px monospace';
     ctx.textAlign = 'left';
+    let lastGridRight = -Infinity;
     for (let hz = 500; hz <= maxHz; hz += 500) {
       const x = (hz / maxHz) * W;
       ctx.beginPath();
       ctx.moveTo(x, 0);
       ctx.lineTo(x, H);
       ctx.stroke();
-      ctx.fillText(`${hz}Hz`, x + 3, 12);
+      const label = `${hz}Hz`;
+      const textW = ctx.measureText(label).width;
+      const lx = Math.min(x + 3, W - textW - 4);
+      if (lx > lastGridRight + 6) {
+        ctx.fillText(label, lx, 11);
+        lastGridRight = lx + textW;
+      }
     }
 
     const ft = toothFreqHz();
-    ctx.save();
-    ctx.setLineDash([5, 4]);
-    ctx.strokeStyle = '#34d399';
-    ctx.fillStyle = '#5eead4';
-    ctx.lineWidth = 1.3;
+    const harmonics = [];
     for (let k = 1; k <= 3; k++) {
       const f = ft * k;
       if (f > maxHz) break;
-      const x = (f / maxHz) * W;
+      harmonics.push({ k, f, x: (f / maxHz) * W });
+    }
+
+    // Pass 1: draw all vertical dashed harmonic lines first so they never paint over label pills.
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = '#34d399';
+    ctx.lineWidth = 1.3;
+    for (const h of harmonics) {
       ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x, specH);
+      ctx.moveTo(h.x, 0);
+      ctx.lineTo(h.x, specH);
       ctx.stroke();
-      ctx.fillText(`${k}×f_t (${Math.round(f)})`, Math.min(x + 4, W - 78), 26);
+    }
+    ctx.restore();
+
+    // Pass 2: draw dark-backed harmonic label pills on staggered vertical lanes strictly on top.
+    ctx.save();
+    ctx.font = '10px monospace';
+    ctx.textAlign = 'left';
+    const laneY = [27, 42, 57];
+    const laneRight = [-Infinity, -Infinity, -Infinity];
+    for (const h of harmonics) {
+      const label = `${h.k}×f_t (${Math.round(h.f)})`;
+      const textW = ctx.measureText(label).width;
+      const padX = 4;
+      const boxW = textW + padX * 2;
+      const lx = Math.max(4, Math.min(h.x + 4, W - boxW - 4));
+      let laneIdx = laneRight.findIndex(right => lx > right + 6);
+      if (laneIdx === -1) {
+        laneIdx = laneRight.indexOf(Math.min(...laneRight));
+      }
+      const baselineY = laneY[laneIdx];
+      ctx.fillStyle = 'rgba(12, 13, 16, 0.94)';
+      ctx.fillRect(lx - 1, baselineY - 10, boxW + 2, 13);
+      ctx.fillStyle = '#5eead4';
+      ctx.fillText(label, lx + padX, baselineY);
+      laneRight[laneIdx] = lx + boxW;
     }
     ctx.restore();
 
@@ -340,7 +421,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     ctx.fillStyle = '#8b8780';
     ctx.font = '13px monospace';
     ctx.textAlign = 'center';
-    ctx.fillText('Click "Start Capture" to stream live daemon acoustic FFT (0–4000 Hz)', W / 2, H * 0.34);
+    ctx.fillText(`Click "Start Capture" to stream live daemon acoustic FFT (0–${Math.round(maxHz)} Hz)`, W / 2, H * 0.38);
   }
 
   function drawFrame(frame, advanceWaterfall = true) {
@@ -419,10 +500,15 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       ctx.moveTo(cx, 16);
       ctx.lineTo(cx, specH);
       ctx.stroke();
-      ctx.fillStyle = '#ff9a96';
       ctx.font = 'bold 10px monospace';
       ctx.textAlign = 'left';
-      ctx.fillText(`CHATTER ${Math.round(peakHz)}Hz`, Math.min(cx + 4, W - 110), 42);
+      const chLabel = `CHATTER ${Math.round(peakHz)}Hz`;
+      const chW = ctx.measureText(chLabel).width + 8;
+      const chX = Math.max(4, Math.min(cx + 4, W - chW - 4));
+      ctx.fillStyle = 'rgba(28, 12, 14, 0.9)';
+      ctx.fillRect(chX - 1, 58, chW + 2, 13);
+      ctx.fillStyle = '#ff9a96';
+      ctx.fillText(chLabel, chX + 4, 68);
     }
 
     ctx.drawImage(waterfallCanvas, 0, specH);
@@ -448,6 +534,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     if (Number.isFinite(s.chatter_index)) state.chatterIndex = s.chatter_index;
     if (Number.isFinite(s.peak_chatter_hz)) state.peakChatterHz = s.peak_chatter_hz;
     if (typeof s.chatter_active === 'boolean') state.chatterActive = s.chatter_active;
+    if (typeof s.mic_clipping === 'boolean') state.micClipping = s.mic_clipping;
+    if (typeof s.acoustic_overload === 'boolean') state.acousticOverload = s.acoustic_overload;
     if (Number.isFinite(s.nudge_count)) state.nudgeCount = s.nudge_count;
     if (typeof s.last_nudge_at === 'string') state.lastNudgeAt = s.last_nudge_at;
     if (typeof s.last_error === 'string') state.lastError = s.last_error;
@@ -475,12 +563,10 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       if (attached) connectStream();
     } else {
       abortStream();
-      if (wasRunning || !lastFrame) {
-        lastFrame = null;
-        waterfallCanvas = null;
-        waterfallCtx = null;
-        drawIdleCanvas();
-      }
+      lastFrame = null;
+      waterfallCanvas = null;
+      waterfallCtx = null;
+      drawIdleCanvas();
     }
   }
 
@@ -495,6 +581,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     if (Number.isFinite(frame.chatter_index)) state.chatterIndex = frame.chatter_index;
     if (Number.isFinite(frame.peak_chatter_hz)) state.peakChatterHz = frame.peak_chatter_hz;
     if (typeof frame.chatter_active === 'boolean') state.chatterActive = frame.chatter_active;
+    if (typeof frame.mic_clipping === 'boolean') state.micClipping = frame.mic_clipping;
+    if (typeof frame.acoustic_overload === 'boolean') state.acousticOverload = frame.acoustic_overload;
     if (Number.isFinite(frame.nudge_count)) state.nudgeCount = frame.nudge_count;
     if (typeof frame.status_text === 'string' && frame.status_text) state.statusText = frame.status_text;
 
@@ -586,6 +674,9 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
         }
         if (signal.aborted || !attached || !state.running) return;
         await new Promise(resolve => setTimeout(resolve, 1500));
+        if (signal.aborted || !attached) return;
+        await refreshStatus();
+        if (!state.running) return;
       }
     } finally {
       if (streamAbort === ctrl) streamAbort = null;
@@ -627,7 +718,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     } catch (e) {
       pendingAction = false;
       state.running = false;
-      state.lastError = e.message || String(e);
+      state.lastError = sentenceCase(e.message || String(e));
       state.statusText = `Audio capture unavailable: ${state.lastError}`;
       syncControls();
       drawIdleCanvas();
@@ -636,6 +727,10 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
 
   async function stopCapture() {
     if (pendingAction) return;
+    if (currentRunningJobId) {
+      // Respect operator manual stop for the rest of this active job.
+      autoStartTriggeredForJobId = currentRunningJobId;
+    }
     pendingAction = true;
     abortStream();
     syncControls();
@@ -648,7 +743,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       applyStatus(res);
     } catch (e) {
       pendingAction = false;
-      state.lastError = e.message || String(e);
+      state.lastError = sentenceCase(e.message || String(e));
       state.statusText = `Stop capture failed: ${state.lastError}`;
       syncControls();
     }
@@ -674,7 +769,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
         applyStatus(res);
       } catch (e) {
         lastConfigKey = '';
-        state.statusText = `Audio config update failed: ${e.message || e}`;
+        state.statusText = `Audio config update failed: ${sentenceCase(e.message || e)}`;
         syncControls();
       }
     };
@@ -748,7 +843,46 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       }
       return true;
     }
+    if (target.id === 'chatter-auto-start') {
+      const checked = !!target.checked;
+      state.autoStart = checked;
+      writeAutoStartPref(checked);
+      return true;
+    }
     return false;
+  }
+
+  function maybeAutoStartForJob(activeJob) {
+    if (!activeJob || activeJob.state !== 'running') {
+      if (!activeJob) {
+        autoStartTriggeredForJobId = '';
+        currentRunningJobId = '';
+      }
+      return;
+    }
+    const key = activeJob.id || 'active';
+    currentRunningJobId = key;
+    if (state.running) {
+      autoStartTriggeredForJobId = key;
+      return;
+    }
+    if (!state.autoStart || pendingAction) return;
+    if (autoStartTriggeredForJobId === key) return;
+    autoStartTriggeredForJobId = key;
+    startCapture();
+  }
+
+  function syncToolFlutes(flutes) {
+    const n = Math.round(Number(flutes));
+    if (!Number.isFinite(n) || n < 1 || state.running) return;
+    const fluteInp = document.getElementById('chatter-flutes');
+    if (fluteInp?.dataset.userEdited) return;
+    if (state.flutes !== n) {
+      state.flutes = n;
+      state.toothFreqHz = (effectiveRPM() / 60) * n;
+      syncControls();
+      if (attached && !lastFrame) drawIdleCanvas();
+    }
   }
 
   return {
@@ -759,6 +893,8 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     refreshStatus,
     handleClick,
     handleInputOrChange,
+    maybeAutoStartForJob,
+    syncToolFlutes,
     syncFromStatus() {
       const ftEl = document.getElementById('chatter-ft-readout');
       if (ftEl) ftEl.textContent = `f_t = ${toothFreqHz().toFixed(0)} Hz`;

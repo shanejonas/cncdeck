@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"errors"
 	"net/http"
 
@@ -22,7 +23,19 @@ func (s Server) setupRoutes(mux *http.ServeMux) {
 		v, e := s.Machine.Configuration(r.PathValue("id"))
 		respond(w, v, e)
 	})
-	mux.HandleFunc("GET /profile", func(w http.ResponseWriter, r *http.Request) { v, e := s.Machine.Profile(); respond(w, v, e) })
+	mux.HandleFunc("GET /profile", func(w http.ResponseWriter, r *http.Request) {
+		v, e := s.Machine.Profile()
+		if errors.Is(e, sql.ErrNoRows) {
+			opt := r.URL.Query().Get("optional")
+			if opt == "1" || opt == "true" {
+				respond(w, nil, nil)
+				return
+			}
+			respond(w, nil, carvera.ErrProfileNotFound)
+			return
+		}
+		respond(w, v, e)
+	})
 	mux.HandleFunc("POST /profile", func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			ConfigurationID string `json:"configuration_id"`

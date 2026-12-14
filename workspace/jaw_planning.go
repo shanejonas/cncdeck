@@ -82,6 +82,7 @@ func candidateBefore(a, b JawCandidate) bool {
 }
 func SearchJaws(q JawSearch) (JawAlternatives, error) {
 	s := copySetup(Migrate(q.Setup))
+	NormalizeStockOrientation(&s)
 	out := JawAlternatives{SourceKey: fingerprint(s), Candidates: []JawCandidate{}, Rejected: map[string]int{}, Problems: []string{}, Warnings: []string{
 		"Candidates are separate intended configurations; searching changes neither installed jaw positions nor fixed-jaw registration.",
 		"Ranking favors aligned jaws, then the smallest lateral offset. Among equally aligned mounts it favors keeping the fixed jaw, then less repositioning. Contact and support use nominal geometry; physical seating and clamping remain unverified.",
@@ -100,13 +101,14 @@ func SearchJaws(q JawSearch) (JawAlternatives, error) {
 	if !validVec(q.StockSize, true) {
 		return out, errors.New("positive finite stock XYZ required")
 	}
-	if q.StockSize[0] > s.Plate.Size[0] && q.StockSize[0] > s.Plate.Size[1] {
-		out.Problems = append(out.Problems, "Stock length exceeds both plate dimensions; this planner requires stock inside the plate outline.")
+	if q.StockSize[0] > s.Plate.Size[0] || q.StockSize[1] > s.Plate.Size[1] {
+		out.Problems = append(out.Problems, "Stock dimensions exceed the fixture plate outline; this planner requires stock inside the plate outline.")
 		return out, nil
 	}
 	c := Fixtures()
 	original := *v.Jaws
 	s.Stock.Size = q.StockSize
+	s.Stock.Pose.Yaw = 0
 	s.Stock.Removed = false
 	s.Stock.Holding.ViseID = v.ID
 	if s.Stock.Holding.SupportHeight == 0 {
@@ -157,7 +159,8 @@ func SearchJaws(q JawSearch) (JawAlternatives, error) {
 		}
 		// Desired adjustable contact is the opposite stock edge. Choose real bolt
 		// pairs whose centers can reach it through the actual 20 mm slots.
-		face := s.Stock.Pose.Apply(Vec3{0, -s.Stock.Size[1] / 2, 0})
+		_, between := stockSpansInJaw(s.Stock.Size, f.Pose.Yaw)
+		face := (Pose{Position: s.Stock.Pose.Position, Yaw: f.Pose.Yaw}).Apply(Vec3{0, -between / 2, 0})
 		face[2] = s.Plate.Size[2]
 		desired := Pose{Position: face, Yaw: f.Pose.Yaw}
 		d := (Pose{Yaw: f.Pose.Yaw}).Apply(Vec3{0, inset(v.Jaws.AdjustableInset), 0})
@@ -252,6 +255,7 @@ func SearchJaws(q JawSearch) (JawAlternatives, error) {
 // updates installed jaws, registration or physical clamping assertions.
 func CommitCandidate(s Setup, candidate JawCandidate) (Setup, error) {
 	s = copySetup(Migrate(s))
+	NormalizeStockOrientation(&s)
 	if candidate.SourceKey != fingerprint(s) {
 		return s, errors.New("candidate is stale; search again from the current setup")
 	}

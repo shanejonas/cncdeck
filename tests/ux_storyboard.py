@@ -122,10 +122,16 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 page.locator('button[data-ws-panel="probe"]').click()
                 page.wait_for_selector("#sp-surface-form")
                 page.locator('[data-sp-action="toggle-jog"]').click()
-                page.locator('[data-sp-action="home"]').click()
+                page.locator('.sp-jog-drawer [data-action="manual-home"]').click()
                 page.wait_for_function("() => document.querySelector('#state-badge')?.textContent?.trim() === 'Idle'", timeout=8000)
                 page.wait_for_timeout(350)
                 page.request.post(f"{base}/commands", data={"command": "G10 L2 P1 X-180 Y-120 Z-55"})
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    st = page.request.get(f"{base}/status").json()
+                    if st.get("connected") and not st.get("stale") and (st.get("report") or {}).get("state") == "Idle":
+                        break
+                    page.wait_for_timeout(50)
                 page.locator('[data-sp-action="load-probe"]').click()
                 page.locator('[data-sp-action="confirm-probe"]').wait_for(timeout=8000)
                 page.locator('[data-sp-action="confirm-probe"]').click()
@@ -161,18 +167,104 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
 
                 # 5. Prepare & simulate
                 page.goto(f"{base}/#prepare", wait_until="domcontentloaded")
-                page.wait_for_selector("#ws-cutsim-showcase")
-                page.locator("#ws-cutsim-showcase").click()
+                page.wait_for_selector("#ws-cutsim-run")
+                nc_fixture = ROOT / "testdata" / "e2e_parts" / "smw_workstop" / "op1_g54.nc"
+                stl_fixture = ROOT / "testdata" / "e2e_parts" / "smw_workstop" / "smw_workstop.stl"
+                page.locator("#ws-cutsim-file").set_input_files([str(nc_fixture), str(stl_fixture)])
+                page.locator("#ws-cutsim-cad-status").wait_for(timeout=10000)
                 page.locator("#ws-cutsim-run").click()
                 page.locator("#ws-cockpit-hud").wait_for(timeout=12000)
                 page.wait_for_timeout(450)
                 snap("05-prepare-sim-1440.png", "Prepare & simulate · Active Program Bar + 3D Cut Sim")
 
-                # 6. Run & monitor
+                # 6. Run & monitor — load T1 (swapping out 3D probe), run multi-tool M6 T1->T11 job -> tool_change_wait for T11
+                c_op = page.request.post(f"{base}/machining/cutter", data={"tool": 1, "confirmed": True}).json()
+                c_op_id = c_op.get("id")
+                deadline_t1 = time.time() + 10.0
+                while time.time() < deadline_t1:
+                    st_t1 = page.request.get(f"{base}/status").json()
+                    if (st_t1.get("report") or {}).get("state") == "Tool":
+                        page.request.post(f"{base}/machining/cutter/continue", data={"confirmed": True})
+                        break
+                    time.sleep(0.15)
+                deadline_idle = time.time() + 12.0
+                while time.time() < deadline_idle:
+                    st_idle = page.request.get(f"{base}/status").json()
+                    rep_idle = st_idle.get("report") or {}
+                    op_done = True
+                    if c_op_id:
+                        op_rec = page.request.get(f"{base}/operations/{c_op_id}").json()
+                        op_done = op_rec.get("state") in ("completed", "failed")
+                    if op_done and rep_idle.get("state") == "Idle" and (rep_idle.get("tool") or [None])[0] == 1:
+                        break
+                    time.sleep(0.15)
+
+                mt_prog = (
+                    "G21 G90 G54 G17\n"
+                    "M6 T1\nM3 S12000\nG0 Z10\nG0 X10 Y10\nG1 Z-1 F120\nG1 X25 Y10 F400\nG0 Z10\nM5\n"
+                    "M6 T11\nM3 S12000\nG0 Z10\nG1 Z-1 F120\nG1 X25 Y20 F400\nG0 Z10\nM5\nM30\n"
+                ).encode("utf-8")
+                simple_prog = b"G21 G90 G54\nM3 S10000\nG0 Z10\nG1 Z-1 F120\nG1 X15 Y15 F300\nG0 Z10\nM5\nM30\n"
+                def _wait_ready(jid: str | None) -> None:
+                    if not jid:
+                        return
+                    deadline_j = time.time() + 12.0
+                    while time.time() < deadline_j:
+                        if page.request.get(f"{base}/jobs/{jid}").json().get("state") == "ready":
+                            return
+                        time.sleep(0.15)
+
+                p_mt = page.request.post(
+                    f"{base}/jobs?name=option1_op1_multitool.nc",
+                    headers={"Idempotency-Key": "sb-mt-1", "Content-Type": "application/octet-stream"},
+                    data=mt_prog,
+                ).json()
+                job_mt = p_mt.get("job_id") or p_mt.get("id")
+                _wait_ready(job_mt)
+
+                p_q1 = page.request.post(
+                    f"{base}/jobs?name=option1_op2_finish.nc",
+                    headers={"Idempotency-Key": "sb-q-1", "Content-Type": "application/octet-stream"},
+                    data=simple_prog,
+                ).json()
+                _wait_ready(p_q1.get("job_id"))
+
+                p_q2 = page.request.post(
+                    f"{base}/jobs?name=facing_pass_fixture.nc",
+                    headers={"Idempotency-Key": "sb-q-2", "Content-Type": "application/octet-stream"},
+                    data=simple_prog,
+                ).json()
+                _wait_ready(p_q2.get("job_id"))
+
+                page.request.post(f"{base}/jobs/{job_mt}/start", headers={"Idempotency-Key": "sb-mt-start"})
+                deadline_tw = time.time() + 15.0
+                while time.time() < deadline_tw:
+                    if page.request.get(f"{base}/jobs/{job_mt}").json().get("state") == "tool_change_wait":
+                        break
+                    time.sleep(0.15)
+
                 page.goto(f"{base}/#run", wait_until="domcontentloaded")
-                page.wait_for_selector("#machine-telemetry-panel")
+                page.wait_for_selector('.job-active[data-current-job="tool_change_wait"]', timeout=10000)
+                page.wait_for_function(
+                    "() => document.querySelector('.job-active [data-action=\"finish-cutter\"]')?.textContent?.includes('T11')",
+                    timeout=8000,
+                )
+                # Force 1-flute (f_t = 200 Hz) in FFT monitor to visually verify staggered harmonic labels
+                page.locator("#chatter-flutes").fill("1")
+                page.locator("#chatter-flutes").dispatch_event("change")
                 page.wait_for_timeout(450)
-                snap("06-run-monitor-1440.png", "Run & monitor · Setup Readiness + Live Controls")
+                snap("06-run-toolwait-1440.png", "Run & monitor · Active M6 Tool Change Wait + Live Telemetry & FFT")
+
+                # 6b. Confirm T11 installed via UI button -> complete multi-tool job -> compact queue dropdown + merged Job history & Flight Replay
+                page.locator('.job-active [data-action="finish-cutter"]').click()
+                page.wait_for_selector('#job-history-panel [data-action="inspect-flight-recording"]', timeout=18000)
+                page.wait_for_timeout(350)
+                snap("06b-run-queue-1440.png", "Run & monitor · Compact Queue Picker + Live Telemetry")
+                page.locator('#job-history-panel [data-action="inspect-flight-recording"]').first.click()
+                page.wait_for_selector("#tele-replay-panel", timeout=8000)
+                page.locator("#job-history-panel").scroll_into_view_if_needed()
+                page.wait_for_timeout(350)
+                snap("06c-run-history-replay-1440.png", "Run & monitor · Merged Job History & Flight Recordings Replay")
 
                 # 7. Tool library with T999990 Probe Calibration open
                 page.goto(f"{base}/#tools", wait_until="domcontentloaded")
@@ -209,6 +301,14 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 page.wait_for_selector("#sp-probe-form")
                 page.wait_for_timeout(350)
                 snap("11-setup-probe-tablet-1024.png", "Setup & stock · Locate & 3D Probe (Shop Tablet 1024×768)", "1024x768")
+
+                page.goto(f"{base}/#run", wait_until="domcontentloaded")
+                page.wait_for_selector("#job-history-panel", timeout=10000)
+                page.wait_for_timeout(350)
+                snap("12-run-live-tablet-1024.png", "Run & monitor · Populated Queue & Telemetry (Shop Tablet 1024×768)", "1024x768")
+                page.locator("#job-history-panel").scroll_into_view_if_needed()
+                page.wait_for_timeout(300)
+                snap("13-run-history-tablet-1024.png", "Run & monitor · Merged Job History (Shop Tablet 1024×768)", "1024x768")
 
                 browser.close()
         finally:

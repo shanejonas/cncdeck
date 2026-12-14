@@ -9,32 +9,37 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"cncdeck/protocol"
 	"cncdeck/workspace"
 )
 
-var generalProbeSyntax = regexp.MustCompile(`^(?:G38\.2 [XYZ]-?[0-9]{1,2}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G38\.3 Z-[0-9]{1,3}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G53 G1 (?:[XYZ]-?[0-9]{1,3}\.[0-9]{3}|X-?[0-9]{1,3}\.[0-9]{3} Y-?[0-9]{1,3}\.[0-9]{3}) F(?:120|300|600|900|1200)|G10 L2 P[1-6] X-?[0-9]{1,3}\.[0-9]{4} Y-?[0-9]{1,3}\.[0-9]{4} Z-?[0-9]{1,3}\.[0-9]{4} R-?[0-9]{1,3}(?:\.[0-9]{1,4})?|G5[4-9])$`)
+var generalProbeSyntax = regexp.MustCompile(`^(?:G38\.2 [XYZ]-?[0-9]{1,2}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G38\.3 Z-[0-9]{1,3}\.[0-9]{3} F[0-9]{1,3}(?:\.[0-9]{1,2})?|G53 G0 Z-[0-9]{1,3}(?:\.[0-9]{1,3})?|G53 G1 (?:[XYZ]-?[0-9]{1,3}\.[0-9]{3}|X-?[0-9]{1,3}\.[0-9]{3} Y-?[0-9]{1,3}\.[0-9]{3}) F(?:120|300|600|900|1200)|G10 L2 P[1-6] X-?[0-9]{1,3}\.[0-9]{4} Y-?[0-9]{1,3}\.[0-9]{4} Z-?[0-9]{1,3}\.[0-9]{4} R-?[0-9]{1,3}(?:\.[0-9]{1,4})?|G5[4-9])$`)
 
 // GeneralProbeSpec configures a composable general probing routine.
 type GeneralProbeSpec struct {
-	Routine            string  `json:"routine"`
-	WCS                string  `json:"wcs,omitempty"`
-	SetOrigin          bool    `json:"set_origin"`
-	AutoStage          bool    `json:"auto_stage,omitempty"`
-	Corner             string  `json:"corner,omitempty"`
-	Axis               string  `json:"axis,omitempty"`
-	Feature            string  `json:"feature,omitempty"`
-	ExpectedDiameterMM float64 `json:"expected_diameter_mm,omitempty"`
-	ExpectedWidthMM    float64 `json:"expected_width_mm,omitempty"`
-	ExpectedLengthMM   float64 `json:"expected_length_mm,omitempty"`
-	ProbeDepthMM       float64 `json:"probe_depth_mm,omitempty"`
-	ClearanceMM        float64 `json:"clearance_mm,omitempty"`
-	SearchDistanceMM   float64 `json:"search_distance_mm,omitempty"`
-	FeedMMMin          float64 `json:"feed_mm_min,omitempty"`
-	BallDiameterMM     float64 `json:"ball_diameter_mm,omitempty"`
-	PlateThicknessMM   float64 `json:"plate_thickness_mm,omitempty"`
+	Routine            string          `json:"routine"`
+	WCS                string          `json:"wcs,omitempty"`
+	SetOrigin          bool            `json:"set_origin"`
+	AutoStage          bool            `json:"auto_stage,omitempty"`
+	StageTarget        string          `json:"stage_target,omitempty"`
+	TargetWCSXYZMM     *workspace.Vec3 `json:"target_wcs_xyz_mm,omitempty"`
+	ParkAfter          bool            `json:"park_after,omitempty"`
+	Corner             string          `json:"corner,omitempty"`
+	Axis               string          `json:"axis,omitempty"`
+	Feature            string          `json:"feature,omitempty"`
+	ExpectedDiameterMM float64         `json:"expected_diameter_mm,omitempty"`
+	ExpectedWidthMM    float64         `json:"expected_width_mm,omitempty"`
+	ExpectedLengthMM   float64         `json:"expected_length_mm,omitempty"`
+	ProbeDepthMM       float64         `json:"probe_depth_mm,omitempty"`
+	ClearanceMM        float64         `json:"clearance_mm,omitempty"`
+	SearchDistanceMM   float64         `json:"search_distance_mm,omitempty"`
+	FeedMMMin          float64         `json:"feed_mm_min,omitempty"`
+	BallDiameterMM     float64         `json:"ball_diameter_mm,omitempty"`
+	PlateThicknessMM   float64         `json:"plate_thickness_mm,omitempty"`
 }
 
 // ProbeWaypoint describes a planned positioning or probing target in machine coordinates.
@@ -150,25 +155,40 @@ func normalizeGeneralProbeSpec(spec GeneralProbeSpec) (GeneralProbeSpec, error) 
 		spec.BallDiameterMM = 2.0
 	}
 	if !finite(spec.ProbeDepthMM) || spec.ProbeDepthMM < 1 || spec.ProbeDepthMM > 30 {
-		return spec, errors.New("probe_depth_mm must be 1–30 mm")
+		return spec, errors.New("probe depth must be 1–30 mm")
 	}
 	if !finite(spec.ClearanceMM) || spec.ClearanceMM < 1 || spec.ClearanceMM > 50 {
-		return spec, errors.New("clearance_mm must be 1–50 mm")
+		return spec, errors.New("clearance must be 1–50 mm")
 	}
 	if !finite(spec.SearchDistanceMM) || spec.SearchDistanceMM < 1 || spec.SearchDistanceMM > 50 {
-		return spec, errors.New("search_distance_mm must be 1–50 mm")
+		return spec, errors.New("search distance must be 1–50 mm")
 	}
 	if !finite(spec.FeedMMMin) || spec.FeedMMMin < 10 || spec.FeedMMMin > 300 {
-		return spec, errors.New("feed_mm_min must be 10–300 mm/min")
+		return spec, errors.New("probe feed must be 10–300 mm/min")
 	}
 	if !finite(spec.BallDiameterMM) || spec.BallDiameterMM < 0.5 || spec.BallDiameterMM > 10 {
-		return spec, errors.New("ball_diameter_mm must be 0.5–10 mm")
+		return spec, errors.New("probe ball diameter must be 0.5–10 mm")
 	}
 	if !finite(spec.PlateThicknessMM) || spec.PlateThicknessMM < 0 || spec.PlateThicknessMM > 50 {
-		return spec, errors.New("plate_thickness_mm must be 0–50 mm")
+		return spec, errors.New("touchplate thickness must be 0–50 mm")
 	}
 	if spec.Routine != "z_surface" && spec.PlateThicknessMM != 0 {
-		return spec, errors.New("plate_thickness_mm is only valid for z_surface")
+		return spec, errors.New("touchplate thickness is only valid for Z surface probing")
+	}
+	switch spec.StageTarget {
+	case "", "stock_top", "fixed_jaw_top", "vise_deck", "wcs_xyz":
+	default:
+		return spec, errors.New("stage target must be stock_top, fixed_jaw_top, vise_deck, or wcs_xyz")
+	}
+	if spec.TargetWCSXYZMM != nil {
+		for _, v := range *spec.TargetWCSXYZMM {
+			if !finite(v) || math.Abs(v) > 1000 {
+				return spec, errors.New("target WCS coordinates must be finite numbers within ±1000 mm")
+			}
+		}
+	}
+	if spec.StageTarget == "wcs_xyz" && spec.TargetWCSXYZMM == nil {
+		return spec, errors.New("target WCS coordinates are required when stage target is wcs_xyz")
 	}
 	switch spec.Routine {
 	case "z_surface":
@@ -178,10 +198,10 @@ func normalizeGeneralProbeSpec(spec GeneralProbeSpec) (GeneralProbeSpec, error) 
 		}
 	case "bore_center":
 		if !finite(spec.ExpectedDiameterMM) || spec.ExpectedDiameterMM <= spec.BallDiameterMM || spec.ExpectedDiameterMM > 200 {
-			return spec, errors.New("bore_center requires expected_diameter_mm greater than ball_diameter_mm and at most 200 mm")
+			return spec, errors.New("bore center requires an expected diameter greater than the probe ball diameter and at most 200 mm")
 		}
 		if spec.SearchDistanceMM < (spec.ExpectedDiameterMM-spec.BallDiameterMM)/2 {
-			return spec, errors.New("search_distance_mm is too small to reach the expected bore wall from center")
+			return spec, errors.New("search distance is too small to reach the expected bore wall from center")
 		}
 	case "boss_center":
 		if spec.ExpectedWidthMM == 0 && spec.ExpectedLengthMM == 0 && spec.ExpectedDiameterMM > 0 {
@@ -192,31 +212,31 @@ func normalizeGeneralProbeSpec(spec GeneralProbeSpec) (GeneralProbeSpec, error) 
 			if !finite(spec.ExpectedWidthMM) || !finite(spec.ExpectedLengthMM) ||
 				spec.ExpectedWidthMM < 1 || spec.ExpectedWidthMM > 200 ||
 				spec.ExpectedLengthMM < 1 || spec.ExpectedLengthMM > 200 {
-				return spec, errors.New("boss_center requires expected width and length (or expected_diameter_mm) of 1–200 mm")
+				return spec, errors.New("boss center requires an expected width and length (or diameter) of 1–200 mm")
 			}
 		}
 		if spec.SearchDistanceMM <= spec.ClearanceMM {
-			return spec, errors.New("search_distance_mm must exceed clearance_mm to reach outside boss faces")
+			return spec, errors.New("search distance must exceed clearance to reach outside boss faces")
 		}
 	case "web_pocket":
 		if spec.Axis != "X" && spec.Axis != "Y" {
-			return spec, errors.New("web_pocket requires axis X or Y")
+			return spec, errors.New("web/pocket probing requires axis X or Y")
 		}
 		if spec.Feature != "web" && spec.Feature != "pocket" {
-			return spec, errors.New("web_pocket requires feature web or pocket")
+			return spec, errors.New("web/pocket probing requires feature web or pocket")
 		}
 		if !finite(spec.ExpectedDiameterMM) || spec.ExpectedDiameterMM < 1 || spec.ExpectedDiameterMM > 200 {
-			return spec, errors.New("web_pocket requires expected_diameter_mm of 1–200 mm")
+			return spec, errors.New("web/pocket probing requires an expected span of 1–200 mm")
 		}
 		if spec.Feature == "pocket" {
 			if spec.ExpectedDiameterMM <= spec.BallDiameterMM {
-				return spec, errors.New("pocket expected_diameter_mm must exceed ball_diameter_mm")
+				return spec, errors.New("pocket expected span must exceed the probe ball diameter")
 			}
 			if spec.SearchDistanceMM < (spec.ExpectedDiameterMM-spec.BallDiameterMM)/2 {
-				return spec, errors.New("search_distance_mm is too small to reach pocket walls from center")
+				return spec, errors.New("search distance is too small to reach pocket walls from center")
 			}
 		} else if spec.SearchDistanceMM <= spec.ClearanceMM {
-			return spec, errors.New("search_distance_mm must exceed clearance_mm to reach outside web faces")
+			return spec, errors.New("search distance must exceed clearance to reach outside web faces")
 		}
 	default:
 		return spec, errors.New("routine must be z_surface, xy_corner, bore_center, boss_center, or web_pocket")
@@ -327,6 +347,10 @@ func planGeneralProbeWaypoints(spec GeneralProbeSpec, start workspace.Vec3) []Pr
 			)
 		}
 	}
+	if spec.ParkAfter && len(wps) > 0 {
+		last := wps[len(wps)-1].Position
+		wps = append(wps, ProbeWaypoint{Label: "park clearance Z", Kind: "move", Position: at(last[0], last[1], -2.0)})
+	}
 	return wps
 }
 
@@ -409,7 +433,7 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 	}
 	if wcsOff := t.Offsets[spec.WCS]; len(wcsOff) >= 3 {
 		review.existingOrigin = workspace.Vec3{wcsOff[0], wcsOff[1], wcsOff[2]}
-	} else if spec.SetOrigin {
+	} else if spec.SetOrigin || (spec.AutoStage && (spec.StageTarget == "wcs_xyz" || spec.TargetWCSXYZMM != nil)) {
 		return review, fmt.Errorf("%s offset is unavailable in $# report", spec.WCS)
 	}
 	review.existingRotation = t.Rotations[spec.WCS]
@@ -429,7 +453,7 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 	probeOrigin := review.Start
 	var stageWaypoints []ProbeWaypoint
 	if spec.AutoStage {
-		stagePos, transitZ, note, err := c.planGeneralProbeAutoStage(&spec, review.Start, review.TLO, profilePtr)
+		stagePos, transitZ, note, err := c.planGeneralProbeAutoStage(&spec, review.Start, review.TLO, profilePtr, review.existingOrigin, review.existingRotation)
 		if err != nil {
 			return review, err
 		}
@@ -442,25 +466,15 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 		review.StageNote = note
 		stageWaypoints = append(stageWaypoints,
 			ProbeWaypoint{Label: "retract clearance Z", Kind: "move", Position: workspace.Vec3{review.Start[0], review.Start[1], transitZ}},
-			ProbeWaypoint{Label: "transit XY over stock", Kind: "move", Position: workspace.Vec3{stagePos[0], stagePos[1], transitZ}},
+			ProbeWaypoint{Label: "transit XY to stage", Kind: "move", Position: workspace.Vec3{stagePos[0], stagePos[1], transitZ}},
 			ProbeWaypoint{Label: "protected Z descent to stage", Kind: "probe", Position: stagePos},
 		)
 		probeOrigin = stagePos
 	}
 	review.Waypoints = append(stageWaypoints, planGeneralProbeWaypoints(spec, probeOrigin)...)
 
-	if profilePtr != nil {
-		for _, wp := range review.Waypoints {
-			for axis, name := range []string{"X", "Y", "Z"} {
-				lim := profilePtr.Axes[name]
-				if lim.Minimum != nil && wp.Position[axis] < *lim.Minimum {
-					return review, fmt.Errorf("probe waypoint %q exceeds %s minimum travel limit (%.3f < %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Minimum)
-				}
-				if lim.Maximum != nil && wp.Position[axis] > *lim.Maximum {
-					return review, fmt.Errorf("probe waypoint %q exceeds %s maximum travel limit (%.3f > %.3f mm)", wp.Label, name, wp.Position[axis], *lim.Maximum)
-				}
-			}
-		}
+	if err := checkTravelPoints(profilePtr, review.Waypoints); err != nil {
+		return review, err
 	}
 
 	end, err := c.Refresh(ctx)
@@ -514,6 +528,26 @@ func (c *Controller) RunGeneralProbe(ctx context.Context, reviewID string, confi
 	if err != nil {
 		return Record{}, err
 	}
+	c.SupersedePendingProposals(func(prop Proposal) bool {
+		if prop.Kind != "general_probe" && prop.Kind != "run_general_probe" {
+			return false
+		}
+		if len(prop.Payload) == 0 {
+			return false
+		}
+		var req struct {
+			ReviewID string `json:"review_id"`
+			ID       string `json:"id"`
+		}
+		if json.Unmarshal(prop.Payload, &req) != nil {
+			return false
+		}
+		pid := strings.TrimSpace(req.ReviewID)
+		if pid == "" {
+			pid = strings.TrimSpace(req.ID)
+		}
+		return pid == reviewID
+	}, "Superseded by direct probe execution.", rec.ID)
 
 	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -577,6 +611,14 @@ func (c *Controller) RunGeneralProbe(ctx context.Context, reviewID string, confi
 			}
 			plannedOrigin = origin
 		}
+		if p.Spec.ParkAfter {
+			if err := c.ack(t, generalProbe, "G53 G0 Z-2"); err != nil {
+				return fmt.Errorf("park clearance Z: %w", err)
+			}
+			if err := c.ack(t, jawWait, ""); err != nil {
+				return fmt.Errorf("park clearance wait: %w", err)
+			}
+		}
 		return nil
 	})
 
@@ -627,11 +669,11 @@ func verifyWCS(t ToolInspection, wcs string, want workspace.Vec3, wantRotation f
 
 func generalProbeAxes(spec GeneralProbeSpec) [3]bool {
 	switch spec.Routine {
-	case "z_surface":
+	case "z_surface", "surface_map_max_z":
 		return [3]bool{false, false, true}
-	case "xy_corner":
+	case "xy_corner", "boss_center":
 		return [3]bool{true, true, true}
-	case "bore_center", "boss_center":
+	case "bore_center":
 		return [3]bool{true, true, false}
 	case "web_pocket":
 		if spec.Axis == "Y" {
@@ -724,25 +766,52 @@ func mergeProbedOrigin(dst *ProbedWCSOrigin, item parsedGeneralProbe, currentSes
 	dst.CurrentSession = currentSession
 }
 
+// liveOriginFromReport recovers the active WCS origin in machine coordinates
+// from a live status report, accounting for the report's active WCS rotation
+// angle R (rotZ(R) * WPos + Origin = MPos) and optionally subtracting tool
+// length offset from Z when includeTLO is true.
+func liveOriginFromReport(r *protocol.Report, includeTLO bool) (workspace.Vec3, bool) {
+	if r == nil || len(r.Machine) < 3 || len(r.Work) < 3 {
+		return workspace.Vec3{}, false
+	}
+	rotDeg := 0.0
+	if rawR := strings.TrimSpace(r.Fields["R"]); rawR != "" {
+		if parsed, err := strconv.ParseFloat(rawR, 64); err == nil && finite(parsed) {
+			rotDeg = parsed
+		}
+	}
+	rad := rotDeg * math.Pi / 180.0
+	cosR, sinR := math.Cos(rad), math.Sin(rad)
+	wx, wy := r.Work[0], r.Work[1]
+	origin := workspace.Vec3{
+		r.Machine[0] - (cosR*wx - sinR*wy),
+		r.Machine[1] - (sinR*wx + cosR*wy),
+		r.Machine[2] - r.Work[2],
+	}
+	if includeTLO {
+		if len(r.Tool) < 2 || !finite(r.Tool[1]) {
+			return workspace.Vec3{}, false
+		}
+		origin[2] -= r.Tool[1]
+	}
+	return origin, true
+}
+
 func (c *Controller) probedOriginMatchesLiveStatus(po ProbedWCSOrigin) bool {
 	if po.LastRecordID == "" || (!po.ProbedAxes[0] && !po.ProbedAxes[1] && !po.ProbedAxes[2]) {
 		return false
 	}
 	activeWCS := c.ActiveWCS()
-	if activeWCS == "" {
-		activeWCS = "G54"
-	}
-	if po.WCS != activeWCS {
+	if activeWCS != "" && po.WCS != activeWCS {
 		return false
 	}
 	status := c.session.snapshot()
-	if !status.Connected || status.Stale || status.Report == nil || len(status.Report.Machine) < 3 || len(status.Report.Work) < 3 {
+	if !status.Connected || status.Report == nil || len(status.Report.Machine) < 3 || len(status.Report.Work) < 3 {
 		return false
 	}
-	live := workspace.Vec3{
-		status.Report.Machine[0] - status.Report.Work[0],
-		status.Report.Machine[1] - status.Report.Work[1],
-		status.Report.Machine[2] - status.Report.Work[2],
+	live, ok := liveOriginFromReport(status.Report, false)
+	if !ok {
+		return false
 	}
 	if len(status.Report.Tool) >= 2 && finite(status.Report.Tool[1]) {
 		live[2] -= status.Report.Tool[1]
@@ -759,7 +828,8 @@ func (c *Controller) probedOriginMatchesLiveStatus(po ProbedWCSOrigin) bool {
 
 // probedOriginsForGeneration returns completed general-probe WCS origins from
 // the current controller session and specified connection generation (or a
-// persisted probe verified against the live machine's active WCS offset).
+// recent persisted probe verified against the live machine's active WCS offset
+// after a daemon restart).
 func (c *Controller) probedOriginsForGeneration(generation uint64) (map[string]ProbedWCSOrigin, error) {
 	items, err := c.loadCompletedGeneralProbes()
 	if err != nil {
@@ -800,7 +870,7 @@ func (c *Controller) ProbedOrigins() (map[string]ProbedWCSOrigin, error) {
 	}
 	status := c.session.snapshot()
 	liveGen := uint64(0)
-	if status.Connected && !status.Stale {
+	if status.Connected {
 		liveGen = status.Generation
 	}
 	out := map[string]ProbedWCSOrigin{}
@@ -1163,8 +1233,7 @@ func (c *Controller) execBossCenter(t *transaction, p GeneralProbeReview, res *G
 	res.CenterXY = &center
 	res.WidthMM = &width
 	res.LengthMM = &length
-	origin := p.existingOrigin
-	origin[0], origin[1] = centerX, centerY
+	origin := workspace.Vec3{centerX, centerY, topZ - p.TLO}
 	return &origin, nil
 }
 

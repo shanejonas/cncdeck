@@ -69,6 +69,19 @@ type Faults struct {
 	RetryUploadPacket          uint32
 	CorruptDownload            bool
 	SilentStatus               bool
+	BlockDiagnoseDuringJob     bool // Match real Carvera 2.2.0c ignoring console "diagnose" while Run/Tool.
+	HaltRequiresM999           bool // Match Smoothieware HALT states where $X replies ok but stays in Alarm until M999.
+
+	// Digital-twin fidelity and physics configuration (zero values preserve fast unit-test mode).
+	Profile               FidelityProfile
+	TimeScale             float64
+	SingleClientTCP       bool
+	IdleTimeout           time.Duration
+	ReconnectHoldoff      time.Duration
+	SDTransferBytesPerSec int
+	VirtualWorkpiece      *VirtualWorkpiece
+	EnableSpindlePhysics  bool
+	AccuratePlayback      bool
 }
 type Server struct {
 	protocol        string
@@ -99,6 +112,34 @@ type Server struct {
 	commands        []string
 	wg              sync.WaitGroup
 	closed          chan struct{}
+
+	// Digital-twin runtime state.
+	spindle               spindleModel
+	haltReason            int
+	toolTLOMap            map[int]float64
+	tloMeasureSeq         uint64
+	tloShiftMM            float64
+	currentLine           int
+	totalLines            int
+	currentFeed           float64
+	commandedFeed         float64
+	currentPowerW         float64
+	currentFlutes         int
+	elapsedSimSec         float64
+	cutPhysicsProvider    CutPhysicsProvider
+	virtualWorkpiece      *VirtualWorkpiece
+	wifiDownUntil         time.Time
+	reconnectHoldoffUntil time.Time
+	boggingUntil          time.Time
+	chatterHz             float64
+	chatterUntil          time.Time
+	audioCfg              SynthAudioConfig
+	audioState            synthAudioState
+	replayActive          bool
+	replayStop            chan struct{}
+	replayDone            chan struct{}
+	replayAudioPCM        []int16
+	replayAudioPos        int
 }
 
 func Start(f Faults) (*Server, error) { return StartProtocol("framed", f) }
@@ -106,15 +147,45 @@ func StartProtocol(wireProtocol string, f Faults) (*Server, error) {
 	if wireProtocol != "framed" && wireProtocol != "legacy" {
 		return nil, fmt.Errorf("invalid simulator protocol")
 	}
+	if f.Profile == ProfileCarveraAir220c {
+		f.SingleClientTCP = true
+		if f.Version == "" {
+			f.Version = "2.2.0c"
+		}
+	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{protocol: wireProtocol, homed: !f.Unhomed, position: [3]float64{0, 0, 10}, feedOverride: 100, spindleOverride: 100, spindleRPM: f.SpindleRPM, listener: l, clients: map[net.Conn]bool{}, files: map[string][]byte{}, firmwareImages: map[string][2]string{}, dirs: map[string]bool{"/sd": true}, state: "Idle", faults: f, closed: make(chan struct{})}
+	s := &Server{
+		protocol:         wireProtocol,
+		homed:            !f.Unhomed,
+		position:         [3]float64{0, 0, 10},
+		feedOverride:     100,
+		spindleOverride:  100,
+		spindleRPM:       f.SpindleRPM,
+		listener:         l,
+		clients:          map[net.Conn]bool{},
+		files:            map[string][]byte{},
+		firmwareImages:   map[string][2]string{},
+		dirs:             map[string]bool{"/sd": true},
+		state:            "Idle",
+		faults:           f,
+		closed:           make(chan struct{}),
+		spindle:          newSpindleModel(f.SpindleRPM),
+		toolTLOMap:       DefaultToolTLOMap(),
+		currentFlutes:    2,
+		virtualWorkpiece: cloneVirtualWorkpiece(f.VirtualWorkpiece),
+		audioCfg:         DefaultSynthAudioConfig(),
+	}
 	if f.JawStart != nil {
 		s.position = *f.JawStart
 	}
-	s.files["/sd/config.txt"] = []byte("# simulator configuration\nwifi.password test-secret\nsoft_endstop.x_min -300\nsoft_endstop.x_max 0\nsoft_endstop.y_min -200\nsoft_endstop.y_max 0\nsoft_endstop.z_min -120\nsoft_endstop.z_max 20\nalpha_max_rate 3000\nstop_on_cover_open false\ncoordinate.clearance_z -3.0\ncoordinate.anchor1_x -287.765\ncoordinate.anchor1_y -202.14\ncoordinate.anchor_width 15.0\n")
+	if f.Profile == ProfileCarveraAir220c {
+		s.files["/sd/config.txt"] = []byte(CarveraAir220cConfigText)
+	} else {
+		s.files["/sd/config.txt"] = []byte("# simulator configuration\nwifi.password test-secret\nsoft_endstop.x_min -300\nsoft_endstop.x_max 0\nsoft_endstop.y_min -200\nsoft_endstop.y_max 0\nsoft_endstop.z_min -120\nsoft_endstop.z_max 20\nalpha_max_rate 3000\nstop_on_cover_open false\ncoordinate.clearance_z -3.0\ncoordinate.anchor1_x -287.765\ncoordinate.anchor1_y -202.14\ncoordinate.anchor_width 15.0\n")
+	}
 	if f.ConfigText != "" {
 		s.files["/sd/config.txt"] = []byte(f.ConfigText)
 	}
@@ -140,9 +211,19 @@ func StartProtocol(wireProtocol string, f Faults) (*Server, error) {
 			if e != nil {
 				return
 			}
+			now := time.Now()
 			s.mu.Lock()
-			s.clients[c] = true
+			reject := (!s.wifiDownUntil.IsZero() && now.Before(s.wifiDownUntil)) ||
+				(!s.reconnectHoldoffUntil.IsZero() && now.Before(s.reconnectHoldoffUntil)) ||
+				(s.faults.SingleClientTCP && len(s.clients) >= 1)
+			if !reject {
+				s.clients[c] = true
+			}
 			s.mu.Unlock()
+			if reject {
+				_ = c.Close()
+				continue
+			}
 			s.wg.Add(1)
 			go s.serve(c)
 		}
@@ -161,9 +242,15 @@ func (s *Server) Address() string { return s.listener.Addr().String() }
 func (s *Server) SetFaults(f Faults) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if f.Profile == ProfileCarveraAir220c {
+		f.SingleClientTCP = true
+	}
 	s.faults = f
 	if f.ConfigText != "" {
 		s.files["/sd/config.txt"] = []byte(f.ConfigText)
+	}
+	if f.VirtualWorkpiece != nil {
+		s.virtualWorkpiece = cloneVirtualWorkpiece(f.VirtualWorkpiece)
 	}
 }
 
@@ -186,7 +273,13 @@ func (s *Server) Disconnect() {
 		c.Close()
 	}
 }
-func (s *Server) Close()        { close(s.closed); s.listener.Close(); s.Disconnect(); s.wg.Wait() }
+func (s *Server) Close() {
+	s.StopReplay()
+	close(s.closed)
+	s.listener.Close()
+	s.Disconnect()
+	s.wg.Wait()
+}
 func (s *Server) fault() Faults { s.mu.Lock(); defer s.mu.Unlock(); return s.faults }
 
 type peer struct {
@@ -258,24 +351,88 @@ func (p *peer) status() {
 	if p.s.fault().SilentStatus {
 		return
 	}
+	now := time.Now()
 	p.s.mu.Lock()
-	state, pc, pos, rpm := p.s.state, p.s.progress, p.s.position, p.s.spindleRPM
+	p.s.advanceSpindleIdleLocked(now)
+	state, pc, pos, rpm, playing := p.s.state, p.s.progress, p.s.position, p.s.spindleRPM, p.s.playing
 	offset := p.s.wcsOffsets[p.s.activeWCS]
+	rot := p.s.wcsRotations[p.s.activeWCS]
 	feedOv, spindleOv := p.s.feedOverride, p.s.spindleOverride
-	p.s.mu.Unlock()
-	f := p.s.fault()
+	isAir220c := p.s.isCarveraAir220cLocked()
+	usePhysics := p.s.useSpindlePhysicsLocked() || p.s.replayActive
+	haltCode := p.s.haltReason
+	curFeed, cmdFeed := p.s.currentFeed, p.s.commandedFeed
+	curLine, totalLines := p.s.currentLine, p.s.totalLines
+	elapsedSec := int(math.Round(p.s.elapsedSimSec))
+	spFiltered := p.s.spindle.filteredRPM
+	spTarget := p.s.spindle.targetRPM
+	spPWM := p.s.spindle.pwm
+	spTemp := p.s.spindle.tempC
 	tool, tlo := 1, 0.0
-	if f.ToolNumber != nil {
-		tool = *f.ToolNumber
+	if p.s.faults.ToolNumber != nil {
+		tool = *p.s.faults.ToolNumber
 	}
 	target := tool
-	if f.TargetTool != nil {
-		target = *f.TargetTool
+	if p.s.faults.TargetTool != nil {
+		target = *p.s.faults.TargetTool
 	}
-	if f.ToolOffset != nil {
-		tlo = *f.ToolOffset
+	if p.s.faults.ToolOffset != nil {
+		tlo = *p.s.faults.ToolOffset
 	}
-	_ = p.send(protocol.Status, []byte(fmt.Sprintf("<%s|MPos:%.4f,%.4f,%.4f,0,0|WPos:%.4f,%.4f,%.4f,0,0|F:0,100,%d|S:%.1f,10000,%d|T:%d,%.4f,%d|P:%d,%d,1,1,%d|R:0.0000|C:2,1,0,1>\n", state, pos[0], pos[1], pos[2], pos[0]-offset[0], pos[1]-offset[1], pos[2]-offset[2]-tlo, feedOv, rpm, spindleOv, tool, tlo, target, pc*20, pc, pc*20)))
+	p.s.mu.Unlock()
+
+	wx, wy := machineToWorkXY(pos[0], pos[1], offset, rot)
+	wz := pos[2] - offset[2] - tlo
+	haltSuffix := ""
+	if state == "Alarm" && haltCode > 0 {
+		haltSuffix = fmt.Sprintf("|H:%d", haltCode)
+	}
+
+	if isAir220c {
+		if spTemp < spindleAmbientTempC {
+			spTemp = spindleAmbientTempC
+		}
+		if cmdFeed <= 0 {
+			cmdFeed = plannerAlphaMaxRateMMMin
+		}
+		if totalLines == 0 && playing {
+			totalLines = max(curLine, 1)
+		}
+		frame := fmt.Sprintf(
+			"<%s|MPos:%.4f,%.4f,%.4f,0.0000,0.0000|WPos:%.4f,%.4f,%.4f,0.0000,0.0000|R:%.4f|G:0|F:%.1f,%.1f,%.1f|S:%.1f,%.1f,%.1f,0,%.1f,23.0,0,0,0|T:%d,%.4f,%d,0|P:%d,%d,%d,%d,%d|W:0.00|L:0, 0, 0, 0.0,100.0|C:2,1,0,1|PWM:%.3f%s>\n",
+			state,
+			pos[0], pos[1], pos[2],
+			wx, wy, wz,
+			rot,
+			curFeed, cmdFeed, float64(feedOv),
+			spFiltered, spTarget, float64(spindleOv), spTemp,
+			tool, tlo, target,
+			curLine, pc, elapsedSec, boolInt(playing), totalLines,
+			spPWM,
+			haltSuffix,
+		)
+		_ = p.send(protocol.Status, []byte(frame))
+		return
+	}
+
+	reportRPM := rpm
+	reportTarget := 10000.0
+	if usePhysics {
+		reportRPM = spFiltered
+		reportTarget = spTarget
+	}
+	_ = p.send(protocol.Status, []byte(fmt.Sprintf(
+		"<%s|MPos:%.4f,%.4f,%.4f,0,0|WPos:%.4f,%.4f,%.4f,0,0|F:0,100,%d|S:%.1f,%.0f,%d|T:%d,%.4f,%d|P:%d,%d,1,%d,%d|R:%.4f|C:2,1,0,1%s>\n",
+		state,
+		pos[0], pos[1], pos[2],
+		wx, wy, wz,
+		feedOv,
+		reportRPM, reportTarget, spindleOv,
+		tool, tlo, target,
+		pc*20, pc, boolInt(playing), pc*20,
+		rot,
+		haltSuffix,
+	)))
 }
 func (s *Server) serve(c net.Conn) {
 	defer s.wg.Done()
@@ -290,6 +447,9 @@ func (s *Server) serve(c net.Conn) {
 		p.tasks.Wait()
 		s.mu.Lock()
 		delete(s.clients, c)
+		if s.faults.ReconnectHoldoff > 0 {
+			s.reconnectHoldoffUntil = time.Now().Add(s.faults.ReconnectHoldoff)
+		}
 		s.mu.Unlock()
 	}()
 	if p.protocol == "legacy" {
@@ -299,6 +459,11 @@ func (s *Server) serve(c net.Conn) {
 	var dec protocol.Decoder
 	buf := make([]byte, 16384)
 	for {
+		if idleTimeout := s.fault().IdleTimeout; idleTimeout > 0 {
+			_ = c.SetReadDeadline(time.Now().Add(idleTimeout))
+		} else {
+			_ = c.SetReadDeadline(time.Time{})
+		}
 		n, err := c.Read(buf)
 		for _, f := range dec.Feed(buf[:n]) {
 			p.handle(f)
@@ -336,10 +501,18 @@ func (p *peer) handle(f protocol.Frame) {
 		case 0x18:
 			p.s.mu.Lock()
 			p.s.state = "Alarm"
+			p.s.haltReason = HaltSoft
 			p.s.homed = false
 			p.s.spindleRPM = 0
 			p.s.playing = false
 			p.s.measuringTool = false
+			p.s.currentFeed = 0
+			p.s.currentPowerW = 0
+			if p.s.useSpindlePhysicsLocked() {
+				p.s.spindle.CommandStop(time.Now())
+				p.s.spindle.trueRPM = 0
+				p.s.spindle.filteredRPM = 0
+			}
 			p.s.jobEpoch++
 			p.s.mu.Unlock()
 			p.upload = ""
@@ -368,9 +541,13 @@ func (p *peer) handle(f protocol.Frame) {
 	cmd := strings.TrimSpace(string(f.Data))
 	p.s.mu.Lock()
 	p.s.commands = append(p.s.commands, cmd)
+	busyBlocked := p.s.isBusyConsoleBlockedLocked(cmd)
 	p.s.mu.Unlock()
 	if p.s.fault().DropCommand == cmd {
 		p.c.Close()
+		return
+	}
+	if busyBlocked {
 		return
 	}
 	switch {
@@ -425,6 +602,12 @@ func (p *peer) handle(f protocol.Frame) {
 	case cmd == "model":
 		p.text("model = CA1, 2, 0, 0\n")
 	case cmd == "diagnose":
+		p.s.mu.Lock()
+		blockDiag := p.s.faults.BlockDiagnoseDuringJob && (p.s.state == "Run" || p.s.state == "Tool")
+		p.s.mu.Unlock()
+		if blockDiag {
+			return
+		}
 		p.diagnostic()
 	case cmd == "$G":
 		p.s.mu.Lock()
@@ -455,14 +638,26 @@ func (p *peer) handle(f protocol.Frame) {
 		}
 		p.s.mu.Lock()
 		offsets := p.s.wcsOffsets
+		rotations := p.s.wcsRotations
 		p.s.mu.Unlock()
 		var b strings.Builder
 		for i := 0; i < 6; i++ {
-			fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,0]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2])
+			if rotations[i] == 0 {
+				fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,0]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2])
+			} else {
+				fmt.Fprintf(&b, "[%s:%.4f,%.4f,%.4f,0,0,%.4f]\n", wcsName(i), offsets[i][0], offsets[i][1], offsets[i][2], rotations[i])
+			}
 		}
 		fmt.Fprintf(&b, "[G92:0,0,0,0,0]\n[TL0:%.4f]\n[PRB:0,0,0:0]\nok\n", tlo)
 		p.text(b.String())
 	case cmd == "M493.4":
+		p.s.mu.Lock()
+		alarmLocked := p.s.isCarveraAir220cLocked() && p.s.state == "Alarm"
+		p.s.mu.Unlock()
+		if alarmLocked {
+			p.text("error:Alarm lock\n")
+			break
+		}
 		current, reference := -20.0, -10.0
 		f := p.s.fault()
 		if f.StockFixture != nil && f.ToolOffset != nil {
@@ -503,15 +698,25 @@ func (p *peer) handle(f protocol.Frame) {
 		p.text(fmt.Sprintf("X:%d Y:%d Z:%d \nok\n", boolInt(h), boolInt(h), boolInt(h)))
 	case cmd == "$H" || strings.HasPrefix(cmd, "G53 G1 ") || strings.HasPrefix(cmd, "G53 G0 ") || strings.HasPrefix(cmd, "G1 ") || strings.HasPrefix(cmd, "G0 "):
 		p.move(cmd)
-	case cmd == "$X":
+	case cmd == "$X" || cmd == "M999":
 		p.s.mu.Lock()
 		alarm := p.s.state == "Alarm" && !p.s.faults.EmergencyStop
-		if alarm {
+		latchedH41 := alarm && p.s.haltReason == HaltSpindleAlarm
+		needsM999 := cmd == "$X" && p.s.faults.HaltRequiresM999
+		if alarm && !needsM999 && !latchedH41 {
 			p.s.state = "Idle"
+			p.s.haltReason = HaltNone
 		}
 		p.s.mu.Unlock()
-		if alarm {
-			p.text("[Caution: Unlocked]\nok\n")
+		if latchedH41 || (alarm && needsM999) {
+			p.text("ok\n")
+			p.status()
+		} else if alarm {
+			if cmd == "M999" {
+				p.text("WARNING: After HALT you should home as position is currently unknown\nok\n")
+			} else {
+				p.text("[Caution: Unlocked]\nok\n")
+			}
 			p.status()
 		} else {
 			p.text("error: alarm could not be cleared\n")
@@ -607,9 +812,14 @@ func (p *peer) handle(f protocol.Frame) {
 		playing := p.s.playing
 		if playing {
 			p.s.state = "Pause"
-			p.s.resumeRPM = p.s.spindleRPM
 			p.s.resumePosition = p.s.position
-			p.s.spindleRPM = 0
+			if p.s.useSpindlePhysicsLocked() {
+				p.s.resumeRPM = p.s.spindle.targetRPM
+				p.s.spindle.CommandStop(time.Now())
+			} else {
+				p.s.resumeRPM = p.s.spindleRPM
+				p.s.spindleRPM = 0
+			}
 		}
 		p.s.mu.Unlock()
 		if playing {
@@ -623,8 +833,14 @@ func (p *peer) handle(f protocol.Frame) {
 		playing := p.s.playing
 		if playing {
 			p.s.state = "Run"
-			p.s.spindleRPM = p.s.resumeRPM
 			p.s.position = p.s.resumePosition
+			if p.s.useSpindlePhysicsLocked() {
+				if p.s.resumeRPM > 0 {
+					p.s.spindle.CommandStart(p.s.resumeRPM, time.Now())
+				}
+			} else {
+				p.s.spindleRPM = p.s.resumeRPM
+			}
 		}
 		p.s.mu.Unlock()
 		if playing {
@@ -638,6 +854,11 @@ func (p *peer) handle(f protocol.Frame) {
 		p.s.playing = false
 		p.s.measuringTool = false
 		p.s.state = "Idle"
+		p.s.currentFeed = 0
+		p.s.currentPowerW = 0
+		if p.s.useSpindlePhysicsLocked() {
+			p.s.spindle.CommandStop(time.Now())
+		}
 		p.s.jobEpoch++
 		p.s.mu.Unlock()
 		p.text("Aborted playing or paused file.\r\n")
@@ -688,6 +909,7 @@ func (p *peer) receiveFile(f protocol.Frame) {
 			return
 		}
 		p.data = append(p.data, f.Data[4:]...)
+		p.paceSDTransfer(len(f.Data) - 4)
 		if seq == p.packets {
 			p.s.mu.Lock()
 			p.s.files[p.upload] = append([]byte(nil), p.data...)
@@ -726,6 +948,7 @@ func (p *peer) sendFile(f protocol.Frame) {
 			return
 		}
 		b := append(append([]byte(nil), f.Data...), p.data[start:min(start+8192, len(p.data))]...)
+		p.paceSDTransfer(len(b) - 4)
 		if p.s.fault().CorruptDownload && len(b) > 4 {
 			b[4] ^= 1
 		}
@@ -735,6 +958,29 @@ func (p *peer) sendFile(f protocol.Frame) {
 		p.data = nil
 		_ = p.send(protocol.FileEnd, []byte("ok\r\n"))
 		p.text("Info: download success\r\n")
+	}
+}
+
+func (p *peer) paceSDTransfer(nBytes int) {
+	if nBytes <= 0 {
+		return
+	}
+	p.s.mu.Lock()
+	bps := p.s.faults.SDTransferBytesPerSec
+	scale := p.s.effectiveTimeScaleLocked()
+	p.s.mu.Unlock()
+	if bps <= 0 {
+		return
+	}
+	delay := time.Duration(float64(nBytes) / float64(bps) * float64(time.Second) / scale)
+	if delay <= 0 {
+		return
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-timer.C:
+	case <-p.ctx.Done():
+		timer.Stop()
 	}
 }
 func (p *peer) handleG10(cmd string) {
@@ -853,7 +1099,14 @@ func (p *peer) handleSpindle(cmd string) {
 	switch fields[0] {
 	case "M5":
 		p.s.mu.Lock()
-		p.s.spindleRPM = 0
+		now := time.Now()
+		if p.s.useSpindlePhysicsLocked() {
+			p.s.advanceSpindleIdleLocked(now)
+			p.s.spindle.CommandStop(now)
+			p.s.spindleRPM = p.s.spindle.filteredRPM
+		} else {
+			p.s.spindleRPM = 0
+		}
 		if p.s.faults.SpindleRunState && !p.s.playing && p.s.state == "Run" {
 			p.s.state = "Idle"
 		}
@@ -872,7 +1125,14 @@ func (p *peer) handleSpindle(cmd string) {
 			}
 		}
 		p.s.mu.Lock()
-		p.s.spindleRPM = rpm
+		now := time.Now()
+		if p.s.useSpindlePhysicsLocked() {
+			p.s.advanceSpindleIdleLocked(now)
+			p.s.spindle.CommandStart(rpm, now)
+			p.s.spindleRPM = p.s.spindle.filteredRPM
+		} else {
+			p.s.spindleRPM = rpm
+		}
 		if p.s.faults.SpindleRunState && rpm > 0 && p.s.state == "Idle" {
 			p.s.state = "Run"
 		}
@@ -1076,6 +1336,13 @@ func (p *peer) play(name string) {
 		p.text("error: start refused\n")
 		return
 	}
+	p.s.mu.Lock()
+	accurate := p.s.useAccuratePlaybackLocked()
+	p.s.mu.Unlock()
+	if accurate {
+		p.playAccurate(name, data)
+		return
+	}
 	plan := parsePlaybackPlan(data, startPos, offsets, activeWCS, tlo)
 	p.text("Playing " + name + "\r\n")
 	p.s.mu.Lock()
@@ -1199,6 +1466,7 @@ func (p *peer) probe(cmd string) {
 		p.s.mu.Lock()
 		alarm := p.s.state == "Alarm"
 		dynBox := p.s.dynamicProbeBox
+		wp := cloneVirtualWorkpiece(p.s.virtualWorkpiece)
 		p.s.mu.Unlock()
 		if alarm {
 			return
@@ -1217,6 +1485,10 @@ func (p *peer) probe(cmd string) {
 					targets.SurfaceZ = nil
 				}
 				p.targetProbe(cmd, targets)
+				break
+			}
+			if wp != nil {
+				p.workpieceProbe(cmd, *wp)
 				break
 			}
 			if f.StockFixture != nil {

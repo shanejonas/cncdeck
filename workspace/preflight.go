@@ -35,7 +35,7 @@ func InspectProgramWithClearance(s Setup, program []byte, options ClearanceOptio
 	if e := s.Validate(); e != nil {
 		return p, e
 	}
-	if s.Stock.Holding.SeatState != "planned" || s.Stock.Holding.ClampState != "simulated" {
+	if s.Stock.Holding.SeatState != "planned" || (s.Stock.Holding.ClampState != "simulated" && s.Stock.Holding.ClampState != "operator-reported") {
 		p.Warnings = append(p.Warnings, "Stock seating/clamping is not verified; review the explicit holding state and its dependencies.")
 	}
 	if len(program) == 0 {

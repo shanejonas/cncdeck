@@ -36,9 +36,11 @@ const (
 )
 
 var (
-	continuousJogTick     = 50 * time.Millisecond
-	continuousJogWatchdog = 450 * time.Millisecond
-	continuousJogSyntax   = regexp.MustCompile(`^G53 G1(?: X-?[0-9]{1,3}\.[0-9]{4})?(?: Y-?[0-9]{1,3}\.[0-9]{4})?(?: Z-?[0-9]{1,3}\.[0-9]{4})? F[0-9]{1,4}\.[0-9]{4}$`)
+	continuousJogTick       = 50 * time.Millisecond
+	continuousJogWatchdog   = 450 * time.Millisecond
+	continuousJogCmdTimeout = 5 * time.Second
+	continuousJogStopGrace  = 500 * time.Millisecond
+	continuousJogSyntax     = regexp.MustCompile(`^G53 G1(?: X-?[0-9]{1,3}\.[0-9]{4})?(?: Y-?[0-9]{1,3}\.[0-9]{4})?(?: Z-?[0-9]{1,3}\.[0-9]{4})? F[0-9]{1,4}\.[0-9]{4}$`)
 )
 
 func validContinuousJogCommand(cmd string) bool {
@@ -369,8 +371,8 @@ func (c *Controller) ContinuousJog(ctx context.Context, q ContinuousJogRequest) 
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
-		defer c.release()
 		defer close(session.done)
+		defer c.release()
 		defer func() {
 			c.mu.Lock()
 			if c.contJog == session {
@@ -412,6 +414,34 @@ func (c *Controller) ContinuousJogState() ContinuousJogStatus {
 	return s.snapshot()
 }
 
+func withContinuousJogStepTimeout(t *transaction, stopCh <-chan struct{}, limit time.Duration, fn func(stepTx *transaction) error) error {
+	if limit <= 0 {
+		limit = 5 * time.Second
+	}
+	stepCtx, cancel := context.WithTimeout(t.ctx, limit)
+	defer cancel()
+	if stopCh != nil {
+		grace := continuousJogStopGrace
+		if grace <= 0 || grace > limit {
+			grace = limit
+		}
+		go func() {
+			select {
+			case <-stopCh:
+				timer := time.NewTimer(grace)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					cancel()
+				case <-stepCtx.Done():
+				}
+			case <-stepCtx.Done():
+			}
+		}()
+	}
+	return fn(t.withContext(stepCtx))
+}
+
 func (c *Controller) runContinuousJog(s *continuousJogSession, before Readiness, epoch uint64) {
 	generation := before.Status.Generation
 	tickPeriod := continuousJogTick
@@ -421,6 +451,10 @@ func (c *Controller) runContinuousJog(s *continuousJogSession, before Readiness,
 	watchdog := continuousJogWatchdog
 	if watchdog <= 0 {
 		watchdog = 300 * time.Millisecond
+	}
+	cmdTimeout := continuousJogCmdTimeout
+	if cmdTimeout <= 0 {
+		cmdTimeout = 5 * time.Second
 	}
 
 	defer func() {
@@ -439,7 +473,9 @@ func (c *Controller) runContinuousJog(s *continuousJogSession, before Readiness,
 		if t.generation != generation || t.haltEpoch != epoch {
 			return ErrDisconnected
 		}
-		if err := c.fresh(t); err != nil {
+		if err := withContinuousJogStepTimeout(t, s.stopCh, cmdTimeout, func(stepTx *transaction) error {
+			return c.fresh(stepTx)
+		}); err != nil {
 			return err
 		}
 		nowReport := c.session.snapshot().Report
@@ -551,7 +587,9 @@ func (c *Controller) runContinuousJog(s *continuousJogSession, before Readiness,
 					}
 					fmt.Fprintf(&b, " F%.4f", feed)
 					cmd := b.String()
-					if err := c.ack(t, continuousJogCommand, cmd); err != nil {
+					if err := withContinuousJogStepTimeout(t, s.stopCh, cmdTimeout, func(stepTx *transaction) error {
+						return c.ack(stepTx, continuousJogCommand, cmd)
+					}); err != nil {
 						loopErr = err
 						break loop
 					}
@@ -579,7 +617,9 @@ func (c *Controller) runContinuousJog(s *continuousJogSession, before Readiness,
 				// Poll status every 3rd tick (~150 ms) so live DRO coordinates stream smoothly
 				// and any firmware alarm or spindle anomaly aborts continuous jog immediately.
 				if tickCount%3 == 0 {
-					if err := c.pollContinuousJogStatus(t); err != nil {
+					if err := withContinuousJogStepTimeout(t, s.stopCh, cmdTimeout, func(stepTx *transaction) error {
+						return c.pollContinuousJogStatus(stepTx)
+					}); err != nil {
 						loopErr = err
 						break loop
 					}
@@ -595,11 +635,16 @@ func (c *Controller) runContinuousJog(s *continuousJogSession, before Readiness,
 		sent := s.segments
 		s.mu.Unlock()
 		if sent > 0 && c.haltEpoch.Load() == epoch && c.ctx.Err() == nil {
-			t.pollWhileWaiting = func() error { return c.dispatch(t.ctx, t, queryStatus, "") }
-			if err := c.ack(t, jawWait, ""); err != nil {
+			drainTimeout := max(15*time.Second, cmdTimeout)
+			if err := withContinuousJogStepTimeout(t, nil, drainTimeout, func(stepTx *transaction) error {
+				stepTx.pollWhileWaiting = func() error { return c.dispatch(stepTx.ctx, stepTx, queryStatus, "") }
+				return c.ack(stepTx, jawWait, "")
+			}); err != nil {
 				return err
 			}
-			if err := c.fresh(t); err != nil {
+			if err := withContinuousJogStepTimeout(t, nil, cmdTimeout, func(stepTx *transaction) error {
+				return c.fresh(stepTx)
+			}); err != nil {
 				return err
 			}
 		}

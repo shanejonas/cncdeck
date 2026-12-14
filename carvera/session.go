@@ -15,7 +15,7 @@ import (
 
 var ErrDisconnected = errors.New("connection lost; transmitted operations may have an unknown outcome")
 var ErrForbidden = errors.New("operation is disabled by the stationary hardware capability")
-var ErrBusy = errors.New("machine is not freshly idle or an operation owns the machine")
+var ErrBusy = errors.New("Machine is busy with another operation; wait for it to return to Idle.")
 var ErrHalted = errors.New("halt interrupted sequence; outcome requires observation")
 
 type Snapshot struct {
@@ -51,6 +51,7 @@ type session struct {
 	writeGate           chan struct{}
 	connectedNotify     chan struct{}
 	wg                  sync.WaitGroup
+	sessionCtx          context.Context
 	cancel              context.CancelFunc
 }
 
@@ -70,6 +71,7 @@ func (s *session) start(ctx context.Context) error {
 }
 func (s *session) startWithOptions(ctx context.Context, allowOffline bool) error {
 	ctx, s.cancel = context.WithCancel(ctx)
+	s.sessionCtx = ctx
 	dialTimeout := s.timeout
 	if allowOffline && dialTimeout > 1500*time.Millisecond {
 		dialTimeout = 1500 * time.Millisecond
@@ -224,10 +226,15 @@ func (s *session) read(c net.Conn) {
 			s.mu.Lock()
 			overflow := false
 			if s.conn == c && s.active != nil {
-				select {
-				case s.active <- reply{frame: f}:
-				default:
-					overflow = true
+				if f.Type == protocol.Status && len(s.active) >= 768 {
+					// s.report was already updated above; avoid overflowing the reply
+					// queue and dropping TCP with unsolicited status frames.
+				} else {
+					select {
+					case s.active <- reply{frame: f}:
+					default:
+						overflow = true
+					}
 				}
 			}
 			s.mu.Unlock()
@@ -280,6 +287,10 @@ func (s *session) close() {
 // write is private: only the central dispatcher and its transfer state machine
 // may reach the wire. The mutex covers a COMPLETE frame, including partial writes.
 func (s *session) write(ctx context.Context, g uint64, f protocol.Frame) error {
+	return s.writeTracked(ctx, g, f, nil, nil)
+}
+
+func (s *session) writeTracked(ctx context.Context, g uint64, f protocol.Frame, wroteBytes, nonStatusWrite *atomic.Bool) error {
 	p, err := protocol.Encode(f)
 	if s.isLegacy() {
 		if s.allowTextCommands {
@@ -291,7 +302,12 @@ func (s *session) write(ctx context.Context, g uint64, f protocol.Frame) error {
 	if err != nil {
 		return err
 	}
-	err = s.writeBytes(ctx, g, p)
+	isStatusQuery := f.Type == protocol.Realtime && len(f.Data) == 1 && f.Data[0] == '?'
+	var nonStatus *atomic.Bool
+	if !isStatusQuery {
+		nonStatus = nonStatusWrite
+	}
+	err = s.writeBytesTracked(ctx, g, p, wroteBytes, nonStatus)
 	if err == nil {
 		s.wireEvent("wire_tx", f.Type, f.Data, g)
 	}
@@ -299,6 +315,10 @@ func (s *session) write(ctx context.Context, g uint64, f protocol.Frame) error {
 }
 
 func (s *session) writeBytes(ctx context.Context, g uint64, p []byte) error {
+	return s.writeBytesTracked(ctx, g, p, nil, nil)
+}
+
+func (s *session) writeBytesTracked(ctx context.Context, g uint64, p []byte, wroteBytes, nonStatusWrite *atomic.Bool) error {
 	original := append([]byte(nil), p...)
 	select {
 	case s.writeGate <- struct{}{}:
@@ -325,6 +345,12 @@ func (s *session) writeBytes(ctx context.Context, g uint64, p []byte) error {
 		return err
 	}
 	for len(p) > 0 {
+		if wroteBytes != nil {
+			wroteBytes.Store(true)
+		}
+		if nonStatusWrite != nil {
+			nonStatusWrite.Store(true)
+		}
 		n, e := c.Write(p)
 		if e != nil {
 			s.drop(c, e)
@@ -345,40 +371,130 @@ type transaction struct {
 	generation       uint64
 	replies          chan reply
 	ctx              context.Context
+	callerCtx        context.Context
 	stop             <-chan struct{}
 	checkHalt        bool
 	haltEpoch        uint64
 	pollWhileWaiting func() error
+	wroteBytes       *atomic.Bool
+	nonStatusWrite   *atomic.Bool
+}
+
+func (t *transaction) withContext(ctx context.Context) *transaction {
+	return &transaction{
+		s:                t.s,
+		generation:       t.generation,
+		replies:          t.replies,
+		ctx:              ctx,
+		callerCtx:        t.callerCtx,
+		stop:             t.stop,
+		checkHalt:        t.checkHalt,
+		haltEpoch:        t.haltEpoch,
+		pollWhileWaiting: t.pollWhileWaiting,
+		wroteBytes:       t.wroteBytes,
+		nonStatusWrite:   t.nonStatusWrite,
+	}
 }
 
 func (s *session) transaction(ctx context.Context, fn func(*transaction) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	select {
 	case s.gate <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	defer func() { <-s.gate }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	if s.conn == nil {
 		s.mu.Unlock()
 		return ErrDisconnected
 	}
-	q := make(chan reply, 256)
+	q := make(chan reply, 1024)
 	s.active = q
 	g := s.generation
 	c := s.conn
 	s.mu.Unlock()
-	err := fn(&transaction{s: s, generation: g, replies: q, ctx: ctx})
+
+	// Decouple HTTP request cancellation from active wire I/O so refreshing a
+	// browser tab cannot sever the live machine TCP connection mid-transaction.
+	// Preserve any explicit deadline from ctx and always cancel on session close.
+	wireBase := context.WithoutCancel(ctx)
+	var wireCtx context.Context
+	var wireCancel context.CancelFunc
+	if d, ok := ctx.Deadline(); ok {
+		wireCtx, wireCancel = context.WithDeadline(wireBase, d)
+	} else {
+		wireCtx, wireCancel = context.WithCancel(wireBase)
+	}
+	defer wireCancel()
+	if s.sessionCtx != nil {
+		stopSessionWatch := context.AfterFunc(s.sessionCtx, wireCancel)
+		defer stopSessionWatch()
+	}
+
+	wroteBytes := &atomic.Bool{}
+	nonStatusWrite := &atomic.Bool{}
+	tx := &transaction{
+		s:              s,
+		generation:     g,
+		replies:        q,
+		ctx:            wireCtx,
+		callerCtx:      ctx,
+		wroteBytes:     wroteBytes,
+		nonStatusWrite: nonStatusWrite,
+	}
+	err := fn(tx)
 	s.mu.Lock()
 	s.active = nil
 	s.mu.Unlock()
-	// Uncorrelated late replies cannot be assigned to the next transaction.
-	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || errors.Is(err, ErrDisconnected)) {
-		s.drop(c, err)
+	if err != nil {
+		wrote := wroteBytes.Load()
+		nonStatus := nonStatusWrite.Load()
+		switch {
+		case errors.Is(err, ErrDisconnected):
+			s.drop(c, err)
+		case errors.Is(err, context.Canceled):
+			// Pre-write cancellations and status-only '?' queries leave no
+			// uncorrelated command reply on the wire; never tear down TCP for them.
+			if wrote && nonStatus {
+				s.drop(c, err)
+			}
+		case errors.Is(err, context.DeadlineExceeded):
+			if wrote && nonStatus {
+				// Uncorrelated late command replies cannot be assigned to the next transaction.
+				s.drop(c, err)
+			} else if wrote && !nonStatus {
+				snap := s.snapshot()
+				busyState := snap.Report != nil && (snap.Report.State == "Run" || snap.Report.State == "Tool")
+				if !busyState {
+					s.drop(c, err)
+				}
+			}
+		}
 	}
 	return err
 }
-func (t *transaction) send(f protocol.Frame) error { return t.s.write(t.ctx, t.generation, f) }
+func (t *transaction) send(f protocol.Frame) error {
+	if t.callerCtx != nil && (t.wroteBytes == nil || !t.wroteBytes.Load()) {
+		if err := t.callerCtx.Err(); err != nil {
+			return err
+		}
+	}
+	return t.s.writeTracked(t.ctx, t.generation, f, t.wroteBytes, t.nonStatusWrite)
+}
+func (t *transaction) writeRawBytes(p []byte) error {
+	if t.callerCtx != nil && (t.wroteBytes == nil || !t.wroteBytes.Load()) {
+		if err := t.callerCtx.Err(); err != nil {
+			return err
+		}
+	}
+	return t.s.writeBytesTracked(t.ctx, t.generation, p, t.wroteBytes, t.nonStatusWrite)
+}
 func (t *transaction) next() (protocol.Frame, error) {
 	select {
 	case <-t.stop:

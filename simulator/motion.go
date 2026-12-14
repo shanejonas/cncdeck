@@ -19,17 +19,27 @@ func boolInt(v bool) int {
 func (p *peer) diagnostic() {
 	f := p.s.fault()
 	p.s.mu.Lock()
+	p.s.advanceSpindleIdleLocked(time.Now())
 	rpm, ext := p.s.spindleRPM, p.s.extOn
+	spindleOn := rpm > 0
+	if p.s.useSpindlePhysicsLocked() {
+		spindleOn = p.s.spindle.driven || p.s.spindle.trueRPM > 0
+	}
 	p.s.mu.Unlock()
-	_ = p.send(protocol.Diagnostic, []byte(fmt.Sprintf("{S:%d,10000|L:0,0|G:1,0,0,%d,0|E:0,0,0,0,0,%d|P:%d,%d|I:%d}\n", boolInt(rpm > 0), boolInt(ext), boolInt(!f.OpenCover), boolInt(f.ProbeInput), boolInt(f.CalibrationInput), boolInt(f.EmergencyStop))))
+	_ = p.send(protocol.Diagnostic, []byte(fmt.Sprintf("{S:%d,10000|L:0,0|G:1,0,0,%d,0|E:0,0,0,0,0,%d|P:%d,%d|I:%d}\n", boolInt(spindleOn), boolInt(ext), boolInt(!f.OpenCover), boolInt(f.ProbeInput), boolInt(f.CalibrationInput), boolInt(f.EmergencyStop))))
 }
 
 // This models acceptance, pipelined G53 G1 lookahead, deferred completion and interruption, not physics.
 func (p *peer) move(command string) {
 	p.s.mu.Lock()
+	p.s.advanceSpindleIdleLocked(time.Now())
 	home := command == "$H"
 	chained := !home && !p.s.playing && p.s.state == "Run" && strings.HasPrefix(command, "G53 G1 ")
-	if (p.s.state != "Idle" && !chained) || p.s.spindleRPM != 0 {
+	spindleRunning := p.s.spindleRPM != 0
+	if p.s.useSpindlePhysicsLocked() {
+		spindleRunning = p.s.spindle.driven || p.s.spindle.trueRPM > 0
+	}
+	if (p.s.state != "Idle" && !chained) || spindleRunning {
 		p.s.mu.Unlock()
 		p.text("ERROR: motion refused\n")
 		return

@@ -8,7 +8,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -140,6 +142,152 @@ func transferTimeout(sizeBytes int) time.Duration {
 	return scaled
 }
 
+func (c *Controller) stagedSDPath(sumHex, name string) (string, error) {
+	if !isHexSHA256(sumHex) {
+		return "", errors.New("invalid program sha256")
+	}
+	if path.Base(name) != name {
+		return "", errors.New("supply a filename, not a path")
+	}
+	if err := c.validatePath(c.cfg.Directory+"/"+name, false); err != nil {
+		return "", err
+	}
+	extension := path.Ext(name)
+	if len(extension) > 8 {
+		return "", errors.New("filename extension exceeds 8 characters")
+	}
+	remote := c.cfg.Directory + "/" + sumHex[:24] + extension
+	if c.wireProtocol() == "legacy" && len(remote) > 63 {
+		return "", errors.New("legacy file paths must fit in 63 characters; choose a shorter dedicated directory")
+	}
+	if err := c.validatePath(remote, false); err != nil {
+		return "", err
+	}
+	return remote, nil
+}
+
+// stageProgramToSD uploads data to the deterministic SD execution cache path if
+// not already present and verified on SD, returning the verified readback bytes.
+func (c *Controller) stageProgramToSD(ctx context.Context, remote string, data []byte, onStage func(stage string, bytesDone, totalBytes int, pct float64)) ([]byte, error) {
+	if len(data) == 0 || len(data) > MaxFileBytes {
+		return nil, fmt.Errorf("file must contain 1–%d bytes", MaxFileBytes)
+	}
+	if err := c.validatePath(remote, false); err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	sumHex := fmt.Sprintf("%x", sum)
+	file := File{Path: remote, SHA256: sumHex, Bytes: len(data)}
+
+	// Always record file ownership in SQLite before any rm/download/upload so
+	// recovery deletes and readback verification are authorized even after DB resets.
+	c.mu.Lock()
+	saveErr := c.store.saveFile(file)
+	c.mu.Unlock()
+	if saveErr != nil {
+		return nil, saveErr
+	}
+
+	reuploaded := false
+	for attempt := 0; attempt < 2; attempt++ {
+		alreadyOnSD := false
+		uploadCtx, cancelUpload := context.WithTimeout(ctx, transferTimeout(len(data)))
+		err := c.session.transaction(uploadCtx, func(t *transaction) error {
+			if err := c.fresh(t); err != nil {
+				return err
+			}
+			entries, err := c.listing(t)
+			if errors.Is(err, errDirectory) {
+				if err = c.simpleFile(t, makeDirectory, c.cfg.Directory); err != nil {
+					return err
+				}
+				entries, err = c.listing(t)
+			}
+			if err != nil {
+				return err
+			}
+			foundOnSD := false
+			sizeMatches := false
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name, path.Base(remote)) {
+					foundOnSD = true
+					sizeMatches = entry.Size == int64(len(data))
+					break
+				}
+			}
+			if foundOnSD && sizeMatches && attempt == 0 {
+				alreadyOnSD = true
+				return nil
+			}
+			if foundOnSD {
+				// Delete stale, truncated, or mismatched SD cache file before re-uploading.
+				if err = c.simpleFile(t, deleteFile, remote); err != nil {
+					return err
+				}
+				reuploaded = true
+			}
+			if onStage != nil {
+				onStage("uploading_sd", 0, len(data), 10)
+			}
+			if err = c.fresh(t); err != nil {
+				return err
+			}
+			return c.uploadWire(t, remote, data)
+		})
+		cancelUpload()
+		if err != nil {
+			return nil, err
+		}
+
+		// Read back from SD and verify byte-for-byte against the DB system of record.
+		var lastReportedPct float64 = -10
+		var lastReportedAt time.Time
+		basePct := 0.0
+		spanPct := 90.0
+		if !alreadyOnSD {
+			basePct = 50.0
+			spanPct = 40.0
+			if onStage != nil {
+				onStage("verifying_sd", 0, len(data), basePct)
+			}
+		} else if onStage != nil {
+			onStage("verifying_sd", 0, len(data), 0)
+		}
+		readback, err := c.downloadWithProgress(ctx, remote, func(received, total int) {
+			if total <= 0 || onStage == nil {
+				return
+			}
+			pct := basePct + (float64(received)/float64(total))*spanPct
+			if pct > 90 {
+				pct = 90
+			}
+			now := time.Now()
+			if pct-lastReportedPct >= 4 || now.Sub(lastReportedAt) >= 400*time.Millisecond || received >= total {
+				lastReportedPct = pct
+				lastReportedAt = now
+				onStage("verifying_sd", received, total, pct)
+			}
+		})
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Equal(data, readback) {
+			file.Verified = true
+			c.mu.Lock()
+			_ = c.store.saveFile(file)
+			c.mu.Unlock()
+			c.cacheFileContent(sumHex, data)
+			return readback, nil
+		}
+		if attempt == 0 && !reuploaded {
+			// Cached SD file had the right size but mismatched bytes; delete and re-upload once.
+			continue
+		}
+		return nil, errors.New("job content changed since preparation")
+	}
+	return nil, errors.New("job content changed since preparation")
+}
+
 func (c *Controller) upload(ctx context.Context, name string, data []byte) (File, error) {
 	if len(data) == 0 || len(data) > MaxFileBytes {
 		return File{}, fmt.Errorf("file must contain 1–%d bytes", MaxFileBytes)
@@ -208,8 +356,64 @@ func (c *Controller) upload(ctx context.Context, name string, data []byte) (File
 	if err = c.store.saveFile(file); err != nil {
 		return file, err
 	}
+	c.cacheFileContent(file.SHA256, data)
 	c.Events.Publish("file_verified", file)
 	return file, nil
+}
+
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Controller) fileCacheDir() string {
+	db := strings.TrimSpace(c.cfg.Database)
+	if db == "" || db == ":memory:" || strings.HasPrefix(db, "file:") {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(db), "file-cache")
+}
+
+func (c *Controller) cacheFileContent(sum string, data []byte) {
+	dir := c.fileCacheDir()
+	if dir == "" || !isHexSHA256(sum) || len(data) == 0 || len(data) > MaxFileBytes {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	dst := filepath.Join(dir, sum)
+	tmp := dst + ".tmp." + newID()
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
+}
+
+func (c *Controller) cachedFileContent(sum string) ([]byte, bool) {
+	dir := c.fileCacheDir()
+	if dir == "" || !isHexSHA256(sum) {
+		return nil, false
+	}
+	data, err := os.ReadFile(filepath.Join(dir, sum))
+	if err != nil || len(data) == 0 || len(data) > MaxFileBytes {
+		return nil, false
+	}
+	got := fmt.Sprintf("%x", sha256.Sum256(data))
+	if got != sum {
+		return nil, false
+	}
+	return data, true
 }
 func (c *Controller) transferBegin() { c.transferMu.Lock(); c.transfer = true; c.transferMu.Unlock() }
 func (c *Controller) transferEnd(t *transaction, err *error) {
@@ -357,16 +561,37 @@ func (c *Controller) Download(ctx context.Context, name string) ([]byte, error) 
 	if err := c.authorize(downloadFile); err != nil {
 		return nil, err
 	}
+	if err := c.validatePath(name, false); err != nil {
+		return nil, err
+	}
+	owned, ownedErr := c.store.file(name)
+	if ownedErr == nil && owned.Verified && owned.SHA256 != "" {
+		if cached, ok := c.cachedFileContent(owned.SHA256); ok {
+			return cached, nil
+		}
+	}
 	if err := c.acquire(); err != nil {
 		return nil, err
 	}
 	defer c.release()
-	return c.download(ctx, name)
+	data, err := c.download(ctx, name)
+	if err == nil && ownedErr == nil && owned.SHA256 != "" {
+		if fmt.Sprintf("%x", sha256.Sum256(data)) == owned.SHA256 {
+			c.cacheFileContent(owned.SHA256, data)
+		}
+	}
+	return data, err
 }
 func (c *Controller) download(ctx context.Context, name string) ([]byte, error) {
-	return c.downloadAs(ctx, name, downloadFile)
+	return c.downloadAsWithProgress(ctx, name, downloadFile, nil)
+}
+func (c *Controller) downloadWithProgress(ctx context.Context, name string, onProgress func(received, total int)) ([]byte, error) {
+	return c.downloadAsWithProgress(ctx, name, downloadFile, onProgress)
 }
 func (c *Controller) downloadAs(ctx context.Context, name string, op intent) (data []byte, err error) {
+	return c.downloadAsWithProgress(ctx, name, op, nil)
+}
+func (c *Controller) downloadAsWithProgress(ctx context.Context, name string, op intent, onProgress func(received, total int)) (data []byte, err error) {
 	if err := c.authorize(op); err != nil {
 		return nil, err
 	}
@@ -490,6 +715,13 @@ func (c *Controller) downloadAs(ctx context.Context, name string, op intent) (da
 					return errors.New("short intermediate download packet")
 				}
 				data = append(data, f.Data[4:]...)
+				if onProgress != nil {
+					total := expectedBytes
+					if total <= 0 {
+						total = int(packets) * int(size)
+					}
+					onProgress(len(data), total)
+				}
 				next++
 				retries = 0
 				if seq == packets {

@@ -145,13 +145,31 @@ func TestTokenAuthAcrossAllWaveRoutes(t *testing.T) {
 		{"telemetry-watchdog-put", http.MethodPut, "/telemetry/watchdog", carvera.DefaultWatchdogPolicy(), false},
 		{"telemetry-recordings-get", http.MethodGet, "/telemetry/recordings", nil, false},
 
-		// Metrology & workholding (probe-calibration returns 404 until calibrated, proving auth passed)
-		{"metrology-probe-cal", http.MethodGet, "/metrology/probe-calibration", nil, true},
+		// Metrology & workholding (probe-calibration returns 200 {"calibrated":false} when uncalibrated)
+		{"metrology-probe-cal", http.MethodGet, "/metrology/probe-calibration", nil, false},
 		{"metrology-fai", http.MethodGet, "/metrology/fai", nil, false},
 		{"metrology-surface-maps", http.MethodGet, "/metrology/surface-maps", nil, false},
 		{"workholding-presets", http.MethodGet, "/workspace/workholding/presets", nil, false},
 		{"machining-setup", http.MethodGet, "/machining/setup", nil, false},
 		{"status", http.MethodGet, "/status", nil, false},
+
+		// Digital Twin & Simulator Chaos routes
+		{"simulator-state", http.MethodGet, "/simulator/state", nil, false},
+		{"simulator-faults", http.MethodPost, "/simulator/faults", map[string]any{"time_scale": 20.0}, false},
+		{"twin-fingerprint", http.MethodGet, "/twin/fingerprint", nil, false},
+		{"twin-fingerprint-calibrate", http.MethodPost, "/twin/fingerprint/calibrate", nil, false},
+		{"twin-stability-lobes", http.MethodPost, "/twin/stability-lobes", map[string]any{"material": "aluminum_6061"}, false},
+		{"twin-virtual-fai", http.MethodPost, "/twin/virtual-fai", map[string]any{
+			"program": sampleProg, "material": "aluminum_6061", "resolution_mm": 2.0, "trials": 50,
+			"features": []map[string]any{{"name": "Slot Width", "kind": "slot", "nominal_mm": 10.0, "tolerance_plus_mm": 0.1, "tolerance_minus_mm": 0.1, "position_mm": []float64{30, 20, -1}}},
+		}, false},
+		{"twin-gauntlet", http.MethodPost, "/twin/gauntlet", map[string]any{
+			"program": sampleProg, "material": "aluminum_6061", "resolution_mm": 2.0, "restart_samples": 1,
+		}, false},
+		{"twin-pareto", http.MethodPost, "/twin/pareto-optimize", map[string]any{
+			"program": sampleProg, "material": "aluminum_6061", "resolution_mm": 2.0,
+		}, false},
+		{"twin-shadow", http.MethodGet, "/twin/shadow", nil, false},
 	}
 
 	for _, tc := range routes {
@@ -808,6 +826,8 @@ func TestAPIRouteEdgeAndErrorBranches(t *testing.T) {
 		{http.MethodPost, "/metrology/surface-maps/run", "{bad", http.StatusBadRequest},
 		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/warp", map[string]any{"program": "G1 X1 F100\n"}, http.StatusNotFound},
 		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/warp", "{bad", http.StatusBadRequest},
+		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/apply-max-z", map[string]any{"wcs": "G54"}, http.StatusNotFound},
+		{http.MethodPost, "/metrology/surface-maps/nonexistent-map/apply-max-z", "{bad", http.StatusBadRequest},
 		{http.MethodPost, "/workspace/workholding/mesh-clearance", map[string]any{
 			"program": "G1 X1 F100\n",
 			"tool":    workspace.ToolEnvelope{Diameter: -1, Stickout: 20, HolderDiameter: 16, HolderLength: 25},

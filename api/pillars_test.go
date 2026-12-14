@@ -208,15 +208,16 @@ func TestPillarsVacuumAndTelemetryEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 for limit=0, got %d", w.Code)
 	}
 
-	// GET /telemetry/recordings and GET /telemetry/recordings/{jobId}
+	// GET /telemetry/recordings returns lightweight summaries without sample arrays,
+	// while GET /telemetry/recordings/{jobId} returns the full recording with samples.
 	w = doJSON(t, h, http.MethodGet, "/telemetry/recordings", nil)
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /telemetry/recordings: %d %s", w.Code, w.Body.String())
 	}
 	var recs []carvera.FlightRecording
 	_ = json.Unmarshal(w.Body.Bytes(), &recs)
-	if len(recs) != 1 || recs[0].JobID != "job-flight-1" {
-		t.Fatalf("unexpected recordings list: %+v", recs)
+	if len(recs) != 1 || recs[0].JobID != "job-flight-1" || recs[0].SampleCount != 4 || len(recs[0].Samples) != 0 || len(recs[0].AcousticSamples) != 0 {
+		t.Fatalf("unexpected recordings summary list: %+v", recs)
 	}
 
 	w = doJSON(t, h, http.MethodGet, "/telemetry/recordings/job-flight-1", nil)
@@ -225,7 +226,7 @@ func TestPillarsVacuumAndTelemetryEndpoints(t *testing.T) {
 	}
 	var rec carvera.FlightRecording
 	_ = json.Unmarshal(w.Body.Bytes(), &rec)
-	if rec.JobID != "job-flight-1" || rec.SampleCount != 4 || len(rec.Alerts) < 1 {
+	if rec.JobID != "job-flight-1" || rec.SampleCount != 4 || len(rec.Samples) != 4 || len(rec.Alerts) < 1 {
 		t.Fatalf("unexpected flight recording: %+v", rec)
 	}
 
@@ -355,10 +356,17 @@ func TestPillarsMetrologyEndpoints(t *testing.T) {
 	})
 	h := (Server{Machine: c}).Handler()
 
-	// GET /metrology/probe-calibration before calibrating -> 404.
+	// GET /metrology/probe-calibration before calibrating -> 200 with {"calibrated": false}.
 	w := doJSON(t, h, http.MethodGet, "/metrology/probe-calibration", nil)
-	if w.Code != http.StatusNotFound {
-		t.Fatalf("expected 404 before probe calibration, got %d %s", w.Code, w.Body.String())
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 before probe calibration, got %d %s", w.Code, w.Body.String())
+	}
+	var uncal map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &uncal); err != nil {
+		t.Fatalf("unmarshal uncalibrated response: %v", err)
+	}
+	if calFlag, ok := uncal["calibrated"].(bool); !ok || calFlag {
+		t.Fatalf("expected {\"calibrated\": false}, got %s", w.Body.String())
 	}
 
 	// Unconfirmed run -> 400.
@@ -601,6 +609,30 @@ func TestPillarsMetrologyEndpoints(t *testing.T) {
 	}
 	if warpResp.Program == "" || warpResp.Report.WarpedPoints == 0 || warpResp.Report.SubdividedMoves == 0 {
 		t.Fatalf("expected warped points and subdivided moves, got %+v", warpResp.Report)
+	}
+
+	// Apply Max Z from surface map to WCS Z=0 and verify idempotency on repeat call.
+	w = doJSON(t, h3, http.MethodPost, "/metrology/surface-maps/"+smRev.ID+"/apply-max-z", map[string]any{"wcs": "G54"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /metrology/surface-maps/{id}/apply-max-z: %d %s", w.Code, w.Body.String())
+	}
+	var apply1 carvera.SurfaceMapApplyZResult
+	if err := json.Unmarshal(w.Body.Bytes(), &apply1); err != nil {
+		t.Fatal(err)
+	}
+	if apply1.WCS != "G54" || apply1.MapID != smRev.ID {
+		t.Fatalf("unexpected apply-max-z result: %+v", apply1)
+	}
+	w = doJSON(t, h3, http.MethodPost, "/metrology/surface-maps/"+smRev.ID+"/apply-max-z", map[string]any{"wcs": "G54"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("second POST /metrology/surface-maps/{id}/apply-max-z: %d %s", w.Code, w.Body.String())
+	}
+	var apply2 carvera.SurfaceMapApplyZResult
+	if err := json.Unmarshal(w.Body.Bytes(), &apply2); err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(apply2.NewOriginZMM-apply1.NewOriginZMM) > 0.001 || math.Abs(apply2.DeltaZMM) > 0.001 {
+		t.Fatalf("expected idempotent repeat apply-max-z, got first=%+v second=%+v", apply1, apply2)
 	}
 }
 

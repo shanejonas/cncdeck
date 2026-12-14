@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -37,7 +39,7 @@ export const AUTONOMY_TIERS = [
 ];
 
 export function autonomyLevelLabel(level) {
-  return AUTONOMY_TIERS.find(t => t.id === level)?.label || level || 'Unknown';
+  return AUTONOMY_TIERS.find(t => t.id === level)?.label || level || '—';
 }
 
 function stateBadgeClass(proposalState) {
@@ -84,12 +86,12 @@ export function updateApprovalBadge(approvals) {
   if (topBtn) topBtn.hidden = count === 0;
 }
 
-export function approvalDrawerBody(approvals, date) {
+export function approvalDrawerBody(approvals, date, pendingAction = null) {
   const pending = (approvals || []).filter(p => p.state === 'pending');
   if (!pending.length) {
     return '<div class="empty"><strong>No pending approvals</strong>Agent proposals requiring operator sign-off appear here.</div>';
   }
-  return `<div class="approval-list">${pending.map(p => pendingCard(p, date)).join('')}</div>`;
+  return `<div class="approval-list">${pending.map(p => pendingCard(p, date, pendingAction)).join('')}</div>`;
 }
 
 export function updateAutonomyPill(policy) {
@@ -156,10 +158,13 @@ function autonomyCard(policy, status, date) {
   </section>`;
 }
 
-function pendingCard(proposal, date) {
+function pendingCard(proposal, date, pendingAction = null) {
   const id = esc(proposal.id);
   const remaining = formatRemaining(proposal.expires_at);
   const expired = remaining === 'Expired';
+  const approving = pendingAction?.action === 'approve-proposal' && String(pendingAction.id || '') === String(proposal.id);
+  const rejecting = pendingAction?.action === 'reject-proposal' && String(pendingAction.id || '') === String(proposal.id);
+  const actionBusy = approving || rejecting;
   const reviewText = prettyJson(proposal.review_summary);
   const payloadText = prettyJson(proposal.payload);
   const hasDetails = !!(reviewText || payloadText);
@@ -182,17 +187,17 @@ function pendingCard(proposal, date) {
     <div class="approval-decision-row">
       <input type="text" class="approval-note-input" data-approval-note="${id}" placeholder="Optional operator note…" aria-label="Operator note for ${esc(proposal.title || proposal.id)}">
       <div class="actions">
-        <button type="button" data-action="approve-proposal" data-id="${id}" ${expired ? 'disabled' : ''}>Approve &amp; execute</button>
-        <button type="button" class="secondary" data-action="reject-proposal" data-id="${id}">Reject</button>
+        <button type="button" data-action="approve-proposal" data-id="${id}" ${expired || actionBusy ? 'disabled' : ''}>${approving ? esc(pendingAction.label || 'Approving…') : 'Approve &amp; execute'}</button>
+        <button type="button" class="secondary" data-action="reject-proposal" data-id="${id}" ${actionBusy ? 'disabled' : ''}>${rejecting ? esc(pendingAction.label || 'Rejecting…') : 'Reject'}</button>
       </div>
     </div>
   </article>`;
 }
 
-function pendingInbox(approvals, date) {
+function pendingInbox(approvals, date, pendingAction = null) {
   const pending = (approvals || []).filter(p => p.state === 'pending');
   const body = pending.length
-    ? `<div class="approval-list">${pending.map(p => pendingCard(p, date)).join('')}</div>`
+    ? `<div class="approval-list">${pending.map(p => pendingCard(p, date, pendingAction)).join('')}</div>`
     : `<div class="empty"><strong>No pending approvals</strong>Agent proposals requiring operator sign-off appear here in real time.</div>`;
   return `<section class="panel agent-pending">
     <div class="panel-head">
@@ -226,7 +231,7 @@ function historyPanel(approvals, date) {
         <strong>${esc(p.title || p.action)}</strong>
         <span class="job-subline">${esc(p.action)}${p.kind ? ' · ' + esc(p.kind) : ''} · ${esc(p.actor || 'agent')}</span>
         ${extra ? `<span class="job-subline">${esc(extra)}</span>` : ''}
-        ${p.error ? `<span class="job-error">${esc(p.error)}</span>` : ''}
+        ${p.error ? `<span class="job-error">${esc(sentenceCase(p.error))}</span>` : ''}
       </td>
       <td class="mono fine">${esc(decided)}</td>
     </tr>`;
@@ -289,7 +294,7 @@ function mcpConnectionCard() {
 
 export function agenticView(state, {date}) {
   return `<div class="agentic-console">
-    ${pendingInbox(state.approvals, date)}
+    ${pendingInbox(state.approvals, date, state.pendingAction)}
     ${autonomyCard(state.autonomy, state.status, date)}
     ${mcpConnectionCard()}
     ${historyPanel(state.approvals, date)}

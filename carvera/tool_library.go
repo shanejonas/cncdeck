@@ -385,3 +385,47 @@ func (c *Controller) AllToolEnvelopes() map[int]workspace.ToolEnvelope {
 	}
 	return out
 }
+
+// CutToolFromDefinition converts a tool library entry into a dexel simulation cutter.
+// Non-cutting probe entries return ok=false.
+func CutToolFromDefinition(td ToolDefinition) (workspace.CutTool, bool) {
+	kind := strings.ToLower(strings.TrimSpace(td.Kind))
+	switch kind {
+	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill", "threadmill":
+	case "engraver":
+		kind = "vbit"
+	default:
+		return workspace.CutTool{}, false
+	}
+	toolMat := "carbide"
+	switch strings.ToLower(strings.TrimSpace(td.Material)) {
+	case "hss", "steel":
+		toolMat = "hss"
+	}
+	return workspace.CutTool{
+		Number:         td.Number,
+		Kind:           kind,
+		DiameterMM:     td.DiameterMM,
+		FluteLengthMM:  td.FluteLengthMM,
+		StickoutMM:     td.StickoutMM,
+		Flutes:         td.Flutes,
+		CornerRadiusMM: td.CornerRadiusMM,
+		TipAngleDeg:    td.TipAngleDeg,
+		ToolMaterial:   toolMat,
+	}, true
+}
+
+// AllCutTools returns dexel cutting tool geometry for every cutting tool in the library.
+func (c *Controller) AllCutTools() map[int]workspace.CutTool {
+	tools, err := c.ListTools()
+	if err != nil {
+		return map[int]workspace.CutTool{}
+	}
+	out := make(map[int]workspace.CutTool, len(tools))
+	for _, t := range tools {
+		if ct, ok := CutToolFromDefinition(t); ok {
+			out[t.Number] = ct
+		}
+	}
+	return out
+}

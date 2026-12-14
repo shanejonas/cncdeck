@@ -54,6 +54,7 @@ type vacuumRuntime struct {
 	cooldownStop   chan struct{}
 	cooldownSeq    uint64
 	lastEXT        *bool
+	lastEXTGen     uint64
 }
 
 var vacuumRuntimes sync.Map // map[*Controller]*vacuumRuntime
@@ -112,15 +113,23 @@ func (rt *vacuumRuntime) snapshotCooldown() (bool, *time.Time) {
 	return true, &t
 }
 
-func (rt *vacuumRuntime) setLastEXT(ext *bool) {
+func (rt *vacuumRuntime) setLastEXT(ext *bool, generation uint64) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if ext == nil {
 		rt.lastEXT = nil
+		rt.lastEXTGen = 0
 		return
 	}
 	v := *ext
 	rt.lastEXT = &v
+	rt.lastEXTGen = generation
+}
+
+func (rt *vacuumRuntime) getLastEXTWithGen() (*bool, uint64) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return cloneBoolPtr(rt.lastEXT), rt.lastEXTGen
 }
 
 func (rt *vacuumRuntime) getLastEXT() *bool {
@@ -264,6 +273,32 @@ func (c *Controller) VacuumStatus(ctx context.Context) (VacuumStatus, error) {
 		Note:            vacuumNote(policy, fwAuto, fwEnabled),
 	}
 
+	cachedEXT, cachedGen := rt.getLastEXTWithGen()
+	snap := c.session.snapshot()
+	// Never poll console "diagnose" while a job/operation owns the controller,
+	// immediately post-reconnect before fresh status arrives, or in any state
+	// other than Idle/Alarm; reuse the cached EXT state.
+	if !snap.Connected || len(c.owner) > 0 || (cachedEXT != nil && cachedGen == snap.Generation) {
+		status.EXTOn = cachedEXT
+		return status, nil
+	}
+	if snap.Report == nil {
+		if snap.Generation > 1 || cachedEXT != nil {
+			status.EXTOn = cachedEXT
+			return status, nil
+		}
+		refreshed, rerr := c.Refresh(ctx)
+		if rerr != nil || !refreshed.Connected || refreshed.Stale || refreshed.Report == nil {
+			status.EXTOn = cachedEXT
+			return status, nil
+		}
+		snap = refreshed.Snapshot
+	}
+	if snap.Stale || snap.Report == nil || (snap.Report.State != "Idle" && snap.Report.State != "Alarm") {
+		status.EXTOn = cachedEXT
+		return status, nil
+	}
+
 	raw, err := c.Diagnostic(ctx)
 	if err != nil {
 		return status, err
@@ -273,7 +308,7 @@ func (c *Controller) VacuumStatus(ctx context.Context) (VacuumStatus, error) {
 		return status, err
 	}
 	status.EXTOn = cloneBoolPtr(diag.EXT)
-	rt.setLastEXT(diag.EXT)
+	rt.setLastEXT(diag.EXT, snap.Generation)
 	return status, nil
 }
 
@@ -300,8 +335,9 @@ func (c *Controller) queryDiagnosticInTx(t *transaction) (protocol.DiagnosticRep
 }
 
 // SetEXTLive toggles the Carvera EXT output (M851 S100 or M852) during Idle,
-// Run, Pause, or Hold under Machining or Simulation without requiring the
-// exclusive controller owner token, then verifies the diagnostic EXT state.
+// Run, Pause, Hold, or Tool (M6 tool-change wait) under Machining or Simulation
+// without requiring the exclusive controller owner token, then verifies the
+// diagnostic EXT state.
 func (c *Controller) SetEXTLive(ctx context.Context, enabled bool) (VacuumStatus, error) {
 	if err := c.authorize(manualCommand); err != nil {
 		return VacuumStatus{}, err
@@ -333,28 +369,36 @@ func (c *Controller) SetEXTLive(ctx context.Context, enabled bool) (VacuumStatus
 			return err
 		}
 		switch before.State {
-		case "Idle", "Run", "Pause", "Hold":
+		case "Idle", "Run", "Pause", "Hold", "Tool":
 		default:
-			return fmt.Errorf("EXT toggle requires Idle, Run, Pause, or Hold state (got %s)", before.State)
+			return fmt.Errorf("EXT toggle requires Idle, Run, Pause, Hold, or Tool state (got %s)", before.State)
 		}
 		if err := c.ack(t, manualCommand, cmd); err != nil {
 			return err
 		}
-		diag, err := c.queryDiagnosticInTx(t)
-		if err != nil {
-			return err
+		if before.State == "Idle" {
+			diag, err := c.queryDiagnosticInTx(t)
+			if err != nil {
+				return err
+			}
+			if diag.EXT == nil || *diag.EXT != enabled {
+				return errors.New("EXT did not report the requested state")
+			}
+			verifiedEXT = cloneBoolPtr(diag.EXT)
+		} else {
+			// Carvera firmware blocks console "diagnose" while an SD job is in
+			// Run/Tool/Pause/Hold, causing a 5s deadline timeout that drops the
+			// live TCP session. Trust the firmware's "ok" reply for M851/M852.
+			v := enabled
+			verifiedEXT = &v
 		}
-		if diag.EXT == nil || *diag.EXT != enabled {
-			return errors.New("EXT did not report the requested state")
-		}
-		verifiedEXT = cloneBoolPtr(diag.EXT)
 		return nil
 	})
 	if err != nil {
 		return VacuumStatus{}, err
 	}
 
-	rt.setLastEXT(verifiedEXT)
+	rt.setLastEXT(verifiedEXT, c.session.snapshot().Generation)
 	fwAuto, fwEnabled, fwPin := c.firmwareEXTSettings()
 	active, endsAt := rt.snapshotCooldown()
 	status := VacuumStatus{
@@ -486,6 +530,12 @@ func (c *Controller) startVacuumCooldown(d time.Duration) {
 				return
 			}
 			if c.ctx.Err() != nil {
+				return
+			}
+			// Never turn off dust extraction while another operation owns the
+			// controller, while disconnected, or in any state other than Idle.
+			snap := c.session.snapshot()
+			if len(c.owner) > 0 || !snap.Connected || snap.Report == nil || snap.Report.State != "Idle" {
 				return
 			}
 			_, _ = c.SetEXTLive(c.ctx, false)

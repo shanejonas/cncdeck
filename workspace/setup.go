@@ -65,6 +65,8 @@ type Vise struct {
 	Opening       float64   `json:"opening_mm"`
 	Width         float64   `json:"width_mm"`
 	SupportHeight float64   `json:"support_height_mm"`
+	// JawHeight is the clamping-face step height above the built-in parallels
+	// (4.1275 mm nominal for SMW S1822 smooth inserts).
 	JawHeight     float64   `json:"jaw_height_mm"`
 	BaseDepth     float64   `json:"base_depth_mm"`
 	Visual        Visual    `json:"visual"`
@@ -108,7 +110,7 @@ func Catalog() []CatalogItem {
 	}
 }
 func Default() Setup {
-	s := Migrate(Setup{Schema: 2, Name: "SMW · Carvera Air", Units: "mm", Plate: Plate{HoleMapID: Fixtures().ID, CatalogID: "smw-air-m6", Size: Vec3{306, 222, 17.8}, Pitch: 20}, Vises: []Vise{{ID: "vise-1", CatalogID: "smw-hobby-gen3-m6", Pose: Pose{Position: Vec3{153, 111, 17.8}}, Opening: 80, Width: 128, SupportHeight: 25.4, JawHeight: 4.57, BaseDepth: 50}}, Stock: Stock{Size: Vec3{120, 80, 20}, Pose: Pose{Position: Vec3{153, 111, 43.2}}, Material: "Aluminum · example", Uncertainty: 2, SupportZ: 43.2, Example: true}, WorkOrigin: Pose{Position: Vec3{93, 71, 63.2}}, Probe: ProbeProfile{Kind: "xyz", Label: "3D Touch Probe (T999990)", TipDiameter: 2, StemDiameter: 2, StemLength: 22, BodyDiameter: 30, BodyLength: 35}})
+	s := Migrate(Setup{Schema: 2, Name: "SMW · Carvera Air", Units: "mm", Plate: Plate{HoleMapID: Fixtures().ID, CatalogID: "smw-air-m6", Size: Vec3{306, 222, 17.78}, Pitch: 20}, Vises: []Vise{{ID: "vise-1", CatalogID: "smw-hobby-gen3-m6", Pose: Pose{Position: Vec3{153, 111, 17.78}}, Opening: 80, Width: 128, SupportHeight: 25.4, JawHeight: SmoothInsert().ContactHeight, BaseDepth: 50}}, Stock: Stock{Size: Vec3{120, 80, 20}, Pose: Pose{Position: Vec3{153, 111, 43.2}}, Material: "Aluminum · example", Uncertainty: 2, SupportZ: 43.2, Example: true}, WorkOrigin: Pose{Position: Vec3{93, 71, 63.2}}, Probe: ProbeProfile{Kind: "xyz", Label: "3D Touch Probe (T999990)", TipDiameter: 2, StemDiameter: 2, StemLength: 22, BodyDiameter: 30, BodyLength: 35}})
 	useSmoothInserts(&s.Vises[0])
 	return s
 }
@@ -128,7 +130,49 @@ func validPose(p Pose) bool {
 func validVisual(v Visual) bool {
 	return (v.ModelID == "" || validID(v.ModelID)) && validVec(v.Offset, false) && validVec(v.Rotation, false)
 }
-func (s Setup) Validate() error { return Migrate(s).validate(true) }
+// NormalizeStockOrientation converts an orthogonal stock yaw (0, 90, 180, or
+// 270 degrees within 0.5 degrees) into a strictly plate-aligned stock
+// representation (Stock.Pose.Yaw == 0) while preserving the physical 3D stock
+// footprint on the fixture plate. At 90 or 270 degrees, Stock.Size[0] (X) and
+// Stock.Size[1] (Y) are swapped. Non-orthogonal yaws are left unchanged.
+func NormalizeStockOrientation(s *Setup) {
+	if s == nil || !finite(s.Stock.Pose.Yaw) || s.Stock.Pose.Yaw == 0 {
+		return
+	}
+	nearest := math.Round(s.Stock.Pose.Yaw / 90.0)
+	if math.Abs(s.Stock.Pose.Yaw-nearest*90.0) > 0.5 {
+		return
+	}
+	h := &s.Stock.Holding
+	var vise *Vise
+	var placementMatched, checkMatched bool
+	if h.ViseID != "" {
+		if v, err := findVise(s, h.ViseID); err == nil && v.Jaws != nil {
+			vise = v
+			placementMatched = h.PlacementKey != "" && (h.PlacementKey == placementKey(*s, *v) || h.PlacementKey == legacyPlacementKey(*s, *v))
+			checkMatched = h.CheckKey != "" && h.CheckKey == StockKey(*s)
+		}
+	}
+	q := (int(nearest)%4 + 4) % 4
+	if q == 1 || q == 3 {
+		s.Stock.Size[0], s.Stock.Size[1] = s.Stock.Size[1], s.Stock.Size[0]
+	}
+	s.Stock.Pose.Yaw = 0
+	if vise != nil {
+		if placementMatched {
+			h.PlacementKey = placementKey(*s, *vise)
+		}
+		if checkMatched {
+			h.CheckKey = StockKey(*s)
+		}
+	}
+}
+
+func (s Setup) Validate() error {
+	s = Migrate(s)
+	NormalizeStockOrientation(&s)
+	return s.validate(true)
+}
 func (s Setup) validate(checkMounts bool) error {
 	if s.Schema != 3 || s.Units != "mm" || s.Revision < 0 || len(s.Name) == 0 || len(s.Name) > 120 {
 		return errors.New("workspace requires schema 3, millimeter units, a name and a nonnegative revision")

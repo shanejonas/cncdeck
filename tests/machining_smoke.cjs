@@ -93,7 +93,7 @@ const {chromium} = require(process.env.CNCDECK_PLAYWRIGHT_MODULE || 'playwright'
       return modal;
     };
     let modal=await review(job,'part.nc');
-    await modal.getByRole('alert').filter({hasText:'close the lid'}).waitFor();
+    await modal.getByRole('alert').filter({hasText:/close the lid/i}).waitFor();
     await modal.getByRole('button',{name:'Close',exact:true}).click();
     assert.equal((await page.request.post(base+'/test/close-cover')).status(),204);
     modal=await review(job,'part.nc');

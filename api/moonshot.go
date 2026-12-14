@@ -16,26 +16,28 @@ import (
 )
 
 type optimizeFeedRequest struct {
-	GCode               string                    `json:"gcode"`
-	Program             string                    `json:"program"`
-	Material            string                    `json:"material"`
-	CellMM              float64                   `json:"cell_mm"`
-	ResolutionMM        float64                   `json:"resolution_mm"`
-	MaxCuttingForceN    float64                   `json:"max_cutting_force_n"`
-	MaxForceN           float64                   `json:"max_force_n"`
-	MaxDeflectionMM     float64                   `json:"max_deflection_mm"`
-	MaxSpindlePowerW    float64                   `json:"max_spindle_power_w"`
-	MaxPowerW           float64                   `json:"max_power_w"`
-	TargetEngagementDeg float64                   `json:"target_engagement_deg"`
-	CornerEngagementDeg float64                   `json:"corner_engagement_deg"`
-	MinFeedScale        float64                   `json:"min_feed_scale"`
-	MaxFeedScale        float64                   `json:"max_feed_scale"`
-	MinFeedMMMin        float64                   `json:"min_feed_mm_min"`
-	MaxFeedMMMin        float64                   `json:"max_feed_mm_min"`
-	UseToolLibrary      *bool                     `json:"use_tool_library"`
-	Cutter              *workspace.CutTool        `json:"cutter"`
-	DefaultTool         *workspace.CutTool        `json:"default_tool"`
-	Tools               map[int]workspace.CutTool `json:"tools"`
+	GCode                 string                    `json:"gcode"`
+	Program               string                    `json:"program"`
+	ProgramID             string                    `json:"program_id"`
+	Material              string                    `json:"material"`
+	CellMM                float64                   `json:"cell_mm"`
+	ResolutionMM          float64                   `json:"resolution_mm"`
+	MaxCuttingForceN      float64                   `json:"max_cutting_force_n"`
+	MaxForceN             float64                   `json:"max_force_n"`
+	MaxDeflectionMM       float64                   `json:"max_deflection_mm"`
+	MaxSpindlePowerW      float64                   `json:"max_spindle_power_w"`
+	MaxPowerW             float64                   `json:"max_power_w"`
+	TargetEngagementDeg   float64                   `json:"target_engagement_deg"`
+	CornerEngagementDeg   float64                   `json:"corner_engagement_deg"`
+	MinFeedScale          float64                   `json:"min_feed_scale"`
+	MaxFeedScale          float64                   `json:"max_feed_scale"`
+	MinFeedMMMin          float64                   `json:"min_feed_mm_min"`
+	MaxFeedMMMin          float64                   `json:"max_feed_mm_min"`
+	UseToolLibrary        *bool                     `json:"use_tool_library"`
+	UseLearnedCalibration *bool                     `json:"use_learned_calibration"`
+	Cutter                *workspace.CutTool        `json:"cutter"`
+	DefaultTool           *workspace.CutTool        `json:"default_tool"`
+	Tools                 map[int]workspace.CutTool `json:"tools"`
 }
 
 type simulateOp2Request struct {
@@ -78,8 +80,16 @@ func (s Server) moonshotRoutes(mux *http.ServeMux) {
 		if program == "" {
 			program = q.Program
 		}
+		if program == "" && strings.TrimSpace(q.ProgramID) != "" {
+			_, data, err := s.Machine.JobProgram(r.Context(), strings.TrimSpace(q.ProgramID))
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			program = string(data)
+		}
 		if program == "" {
-			respond(w, nil, errors.New("gcode is required"))
+			respond(w, nil, errors.New("gcode or program_id is required"))
 			return
 		}
 
@@ -127,6 +137,12 @@ func (s Server) moonshotRoutes(mux *http.ServeMux) {
 			MaxFeedScale:        q.MaxFeedScale,
 			MinFeedMMMin:        q.MinFeedMMMin,
 			MaxFeedMMMin:        q.MaxFeedMMMin,
+		}
+		if q.UseLearnedCalibration == nil || *q.UseLearnedCalibration {
+			if cals, err := s.Machine.CuttingCalibrations(); err == nil && len(cals) > 0 {
+				simOpts.Calibrations = cals
+				optOpts.Calibrations = cals
+			}
 		}
 
 		res, err := workspace.OptimizeGCodeFeeds(setup, []byte(program), simOpts, optOpts)
@@ -494,31 +510,7 @@ func (s Server) buildMoonshotCutSimOptions(
 }
 
 func moonshotCutToolFromDefinition(td carvera.ToolDefinition) (workspace.CutTool, bool) {
-	kind := strings.ToLower(strings.TrimSpace(td.Kind))
-	switch kind {
-	case "endmill", "ballnose", "chamfer", "vbit", "drill", "facemill", "threadmill":
-	case "engraver":
-		kind = "vbit"
-	default:
-		// Skip non-cutting probe entries (probe_3d, probe_z).
-		return workspace.CutTool{}, false
-	}
-	toolMat := "carbide"
-	switch strings.ToLower(strings.TrimSpace(td.Material)) {
-	case "hss", "steel":
-		toolMat = "hss"
-	}
-	return workspace.CutTool{
-		Number:         td.Number,
-		Kind:           kind,
-		DiameterMM:     td.DiameterMM,
-		FluteLengthMM:  td.FluteLengthMM,
-		StickoutMM:     td.StickoutMM,
-		Flutes:         td.Flutes,
-		CornerRadiusMM: td.CornerRadiusMM,
-		TipAngleDeg:    td.TipAngleDeg,
-		ToolMaterial:   toolMat,
-	}, true
+	return carvera.CutToolFromDefinition(td)
 }
 
 func writeSTLAttachment(w http.ResponseWriter, filename string, data []byte) {

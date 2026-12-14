@@ -129,9 +129,17 @@ func (c *Controller) queryStatusInTx(t *transaction) (protocol.Report, error) {
 	}
 }
 
+func isAlarmRecoveryMDI(cmd string) bool {
+	u := strings.ToUpper(strings.TrimSpace(cmd))
+	return u == "$X" || u == "M999"
+}
+
 func validateMDICommand(cmd string) error {
 	if err := singleCommand(cmd); err != nil {
 		return err
+	}
+	if isAlarmRecoveryMDI(cmd) {
+		return nil
 	}
 	report, err := gcode.Inspect([]byte(cmd), gcode.Setup{
 		Units:            "mm",
@@ -175,8 +183,15 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 	}
 	defer c.release()
 
+	if isAlarmRecoveryMDI(cmd) {
+		return c.runAlarmRecoveryMDI(ctx, strings.ToUpper(cmd))
+	}
+
 	t, err := c.inspectTools(ctx)
 	if err != nil {
+		if snap := c.session.snapshot(); snap.Report != nil && snap.Report.State == "Alarm" {
+			return Record{}, errors.New("machine is in Alarm state — send M999 or $X to clear the alarm before running G-code MDI")
+		}
 		return Record{}, err
 	}
 	r := t.Status.Report
@@ -215,11 +230,7 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 			if lim.Minimum == nil && lim.Maximum == nil && lim.MaxFeed == nil {
 				continue
 			}
-			setup.Limits[axis] = gcode.Limit{
-				Minimum: lim.Minimum,
-				Maximum: lim.Maximum,
-				MaxFeed: lim.MaxFeed,
-			}
+			setup.Limits[axis] = axisLimitsForInspection(lim)
 		}
 	}
 
@@ -254,6 +265,22 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 	}
 	if startsSpindle && !req.AllowSpindle {
 		return Record{}, errors.New("spindle start (M3/M4) requires allow_spindle confirmation")
+	}
+	if startsSpindle {
+		if t.Diagnostic.CoverInput == nil {
+			return Record{}, errors.New("Cover input is unavailable; verify enclosure lid before starting the spindle.")
+		}
+		if check, err := c.verifiedInput("cover", t.Identity); err == nil {
+			if *t.Diagnostic.CoverInput != check.Samples[0].Value {
+				return Record{}, errors.New("Close the enclosure lid before starting the spindle.")
+			}
+		} else if c.cfg.Capability == Simulation {
+			if !*t.Diagnostic.CoverInput {
+				return Record{}, errors.New("Close the enclosure lid before starting the spindle.")
+			}
+		} else {
+			return Record{}, errors.New("Verify cover input polarity in System → Physical input commissioning before starting the spindle.")
+		}
 	}
 	if report.SpindleRPM != nil && report.SpindleRPM.Max > 24000 {
 		return Record{}, errors.New("spindle speed exceeds 24,000 RPM")
@@ -322,6 +349,120 @@ func (c *Controller) RunMDI(ctx context.Context, req MDIRequest) (Record, error)
 				return err
 			}
 		}
+		_, err = c.queryStatusInTx(tx)
+		return err
+	})
+	if err == nil {
+		if targetWCS := mdiTargetWCS(cmd); targetWCS != "" {
+			c.setActiveWCS(targetWCS)
+		}
+	}
+
+	return c.finishMachiningRecord(rec, err, res)
+}
+
+func mdiTargetWCS(cmd string) string {
+	// Strip inline (...) and ; comments before scanning for G54..G59 modal words.
+	var clean strings.Builder
+	depth := 0
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if ch == ';' {
+			break
+		}
+		if ch == '(' {
+			depth++
+			continue
+		}
+		if ch == ')' {
+			if depth > 0 {
+				depth--
+			}
+			continue
+		}
+		if depth == 0 {
+			clean.WriteByte(ch)
+		}
+	}
+	upper := strings.ToUpper(clean.String())
+	found := ""
+	for i := 0; i < len(upper); i++ {
+		if upper[i] != 'G' {
+			continue
+		}
+		j := i + 1
+		for j < len(upper) && upper[j] >= '0' && upper[j] <= '9' {
+			j++
+		}
+		if j == i+1 || (j < len(upper) && upper[j] == '.') {
+			continue
+		}
+		digits := strings.TrimLeft(upper[i+1:j], "0")
+		if digits == "" {
+			digits = "0"
+		}
+		word := "G" + digits
+		if isWCS(word) {
+			found = word
+		}
+		i = j - 1
+	}
+	return found
+}
+
+func (c *Controller) runAlarmRecoveryMDI(ctx context.Context, cmd string) (Record, error) {
+	ready, err := c.readiness(ctx)
+	if err != nil {
+		return Record{}, err
+	}
+	r := ready.Status.Report
+	if r == nil || !ready.Status.Connected || ready.Status.Stale {
+		return Record{}, errors.New("wait for fresh machine status before sending alarm recovery MDI")
+	}
+	if r.State != "Alarm" {
+		return Record{}, fmt.Errorf("%s is only permitted when the machine is in Alarm state (currently %s)", cmd, r.State)
+	}
+	if ready.Diagnostic == nil || ready.Diagnostic.EmergencyStop == nil || *ready.Diagnostic.EmergencyStop {
+		return Record{}, errors.New("release E-stop before clearing alarm via MDI")
+	}
+	if ready.SpindleRPM == nil || *ready.SpindleRPM != 0 {
+		return Record{}, errors.New("wait for the spindle to stop before clearing alarm via MDI")
+	}
+
+	res := MDIResult{
+		Command: cmd,
+	}
+	rec, err := c.beginMachiningRecord(newID(), "mdi", cmd, res)
+	if err != nil {
+		return Record{}, err
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
+	defer cancel()
+
+	generation := ready.Status.Generation
+	epoch := c.haltEpoch.Load()
+	err = c.session.transaction(runCtx, func(tx *transaction) error {
+		c.trackHalt(tx)
+		if tx.generation != generation || tx.haltEpoch != epoch {
+			return ErrDisconnected
+		}
+		before, err := c.queryStatusInTx(tx)
+		if err != nil {
+			return err
+		}
+		if before.State != "Alarm" {
+			return fmt.Errorf("machine left Alarm state before %s ran (now %s)", cmd, before.State)
+		}
+		tx.pollWhileWaiting = func() error { return c.dispatch(tx.ctx, tx, queryStatus, "") }
+		if err := c.dispatch(tx.ctx, tx, mdiCommand, cmd); err != nil {
+			return err
+		}
+		reply, err := readTextWithAlarm(tx, func(line string) bool { return line == "ok" || strings.HasPrefix(line, "ok ") }, true)
+		if err != nil {
+			return err
+		}
+		res.Response = strings.TrimSpace(reply)
 		_, err = c.queryStatusInTx(tx)
 		return err
 	})

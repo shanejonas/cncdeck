@@ -39,6 +39,7 @@ func (s Server) Handler() http.Handler {
 	s.agenticRoutes(mux)
 	s.pillarRoutes(mux)
 	s.moonshotRoutes(mux)
+	s.registerTwinRoutes(mux)
 	mux.HandleFunc("GET /firmware/updates", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Machine.CheckFirmware(r.Context(), firmware.Source(r.URL.Query().Get("source")))
 		respond(w, v, e)
@@ -107,10 +108,18 @@ func (s Server) Handler() http.Handler {
 		respond(w, s.Machine.Status(), nil)
 	})
 	mux.HandleFunc("GET /identity", func(w http.ResponseWriter, r *http.Request) {
+		if s.Machine.IsBusy() {
+			respond(w, nil, carvera.ErrBusy)
+			return
+		}
 		v, e := s.Machine.Identity(r.Context())
 		respond(w, v, e)
 	})
 	mux.HandleFunc("GET /diagnostic", func(w http.ResponseWriter, r *http.Request) {
+		if s.Machine.IsBusy() {
+			respond(w, nil, carvera.ErrBusy)
+			return
+		}
 		v, e := s.Machine.Diagnostic(r.Context())
 		respond(w, map[string]string{"raw": v}, e)
 	})
@@ -148,7 +157,25 @@ func (s Server) Handler() http.Handler {
 			respond(w, nil, e)
 			return
 		}
-		v, e := s.Machine.Prepare(r.Context(), r.URL.Query().Get("name"), data, r.Header.Get("Idempotency-Key"))
+		var opts []carvera.PrepareOptions
+		srcID := strings.TrimSpace(r.URL.Query().Get("restart_source_job_id"))
+		targetLineStr := strings.TrimSpace(r.URL.Query().Get("restart_target_line"))
+		if srcID != "" || targetLineStr != "" {
+			var targetLine int
+			if targetLineStr != "" {
+				n, convErr := strconv.Atoi(targetLineStr)
+				if convErr != nil || n < 1 {
+					respond(w, nil, errors.New("restart_target_line must be a positive integer"))
+					return
+				}
+				targetLine = n
+			}
+			opts = append(opts, carvera.PrepareOptions{
+				RestartSourceJobID: srcID,
+				RestartTargetLine:  targetLine,
+			})
+		}
+		v, e := s.Machine.Prepare(r.Context(), r.URL.Query().Get("name"), data, r.Header.Get("Idempotency-Key"), opts...)
 		accepted(w, v, e)
 	})
 	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -157,6 +184,22 @@ func (s Server) Handler() http.Handler {
 			e = sql.ErrNoRows
 		}
 		respond(w, v, e)
+	})
+	mux.HandleFunc("GET /jobs/{id}/program", func(w http.ResponseWriter, r *http.Request) {
+		job, data, e := s.Machine.JobProgram(r.Context(), r.PathValue("id"))
+		if e != nil {
+			respond(w, nil, e)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if job.Name != "" {
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", job.Name))
+		}
+		w.Write(data)
+	})
+	mux.HandleFunc("DELETE /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
+		e := s.Machine.DeleteJob(r.Context(), r.PathValue("id"))
+		respond(w, map[string]bool{"deleted": e == nil}, e)
 	})
 	mux.HandleFunc("POST /jobs/{id}/{action}", func(w http.ResponseWriter, r *http.Request) {
 		if r.PathValue("action") == "start" {
@@ -202,10 +245,15 @@ func (s Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /operations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Machine.Record(r.PathValue("id"))
-		if e == nil && v.Kind != "operation" {
-			e = sql.ErrNoRows
+		if e == nil && v.Kind == "job" {
+			respond(w, nil, sql.ErrNoRows)
+			return
 		}
-		respond(w, v, e)
+		if e != nil {
+			respond(w, nil, e)
+			return
+		}
+		respond(w, v, nil)
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !s.authorizeHTTP(w, r) {
@@ -246,6 +294,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrProposalDecided):
 			code = http.StatusConflict
 		case errors.Is(err, sql.ErrNoRows),
+			errors.Is(err, carvera.ErrJobNotFound),
+			errors.Is(err, carvera.ErrProfileNotFound),
 			errors.Is(err, carvera.ErrToolNotFound),
 			errors.Is(err, carvera.ErrProposalNotFound),
 			errors.Is(err, carvera.ErrSetupSheetNotFound),
@@ -254,14 +304,20 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrProbeCalibrationNotFound),
 			errors.Is(err, carvera.ErrFAIReportNotFound),
 			errors.Is(err, carvera.ErrSurfaceMapNotFound),
-			errors.Is(err, carvera.ErrCheckpointNotFound):
+			errors.Is(err, carvera.ErrCheckpointNotFound),
+			errors.Is(err, carvera.ErrCalibrationNotFound),
+			errors.Is(err, carvera.ErrMediaNotFound):
 			code = http.StatusNotFound
 		case errors.Is(err, carvera.ErrDisconnected):
 			code = http.StatusServiceUnavailable
 		case errors.Is(err, context.DeadlineExceeded):
 			code = http.StatusGatewayTimeout
 		}
-		v = map[string]any{"error": err.Error(), "result": v}
+		msg := err.Error()
+		if errors.Is(err, sql.ErrNoRows) && msg == sql.ErrNoRows.Error() {
+			msg = "requested record not found"
+		}
+		v = map[string]any{"error": msg, "result": v}
 	}
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
@@ -276,6 +332,14 @@ func accepted(w http.ResponseWriter, v carvera.Record, err error) {
 	w.WriteHeader(http.StatusAccepted)
 	_ = json.NewEncoder(w).Encode(v)
 }
+func isWireEventKind(kind string) bool {
+	switch kind {
+	case "transport_rx", "transport_tx", "wire_rx", "wire_tx":
+		return true
+	}
+	return false
+}
+
 func (s Server) events(w http.ResponseWriter, r *http.Request) {
 	after := uint64(0)
 	if value := r.Header.Get("Last-Event-ID"); value != "" {
@@ -286,6 +350,7 @@ func (s Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		after = v
 	}
+	includeWire := r.URL.Query().Get("include_wire") == "1" || strings.EqualFold(r.URL.Query().Get("include_wire"), "true")
 	ch, cancel, gap := s.Machine.Events.Subscribe(after)
 	defer cancel()
 	if gap {
@@ -318,6 +383,9 @@ func (s Server) events(w http.ResponseWriter, r *http.Request) {
 		case e, ok := <-ch:
 			if !ok {
 				return
+			}
+			if !includeWire && isWireEventKind(e.Kind) {
+				continue
 			}
 			b, _ := json.Marshal(e)
 			if write(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", e.ID, strings.ReplaceAll(e.Kind, "\n", ""), b)) != nil {

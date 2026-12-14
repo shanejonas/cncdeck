@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -441,5 +442,258 @@ func TestAudioAbruptCloseCleanup(t *testing.T) {
 		case <-timeout:
 			t.Fatal("subscriber channel did not close on Controller.Close")
 		}
+	}
+}
+
+func TestAudioAcousticRPMClippingAndOverload(t *testing.T) {
+	// 1. Sub-bin parabolic acoustic RPM accuracy on a 175 Hz bogging tone (10,500 RPM vs 12,000 RPM target).
+	bogSig := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 175.0, amp: 1.35}, // intentionally exceeds +/-1.0 so PCM saturates/clips
+	})
+	for i := range bogSig {
+		if bogSig[i] > 1.0 {
+			bogSig[i] = 1.0
+		} else if bogSig[i] < -1.0 {
+			bogSig[i] = -1.0
+		}
+	}
+	clipPct := computeClipPct(bogSig)
+	if clipPct <= 20.0 {
+		t.Fatalf("expected high PCM clipping >20%% on saturated bogging tone, got %.2f%%", clipPct)
+	}
+	mags := computeFFT2048(bogSig)
+	estRPM, _, ok := estimateAcousticRPM(mags[:], 12000)
+	if !ok {
+		t.Fatal("expected estimateAcousticRPM to lock onto 175 Hz fundamental")
+	}
+	if math.Abs(estRPM-10500) > 120 {
+		t.Fatalf("expected AcousticRPM ~10500 RPM for 175 Hz tone, got %.0f RPM", estRPM)
+	}
+
+	// 2. End-to-end WAV stream with active flight recording triggers AcousticRPM, MicClipping,
+	//    AcousticOverload, and publishes an acoustic_overload watchdog_alert event.
+	dir := t.TempDir()
+	wavPath := filepath.Join(dir, "bogging_clip.wav")
+	writeTestWAV(t, wavPath, 16000, 1, bogSig)
+
+	c := openAudioTestController(t, Config{
+		AudioInput: "file:" + wavPath,
+	})
+	c.BeginFlightRecording("job-acoustic-overload", "bore.nc")
+	defer func() { _, _ = c.FinishFlightRecording("job-acoustic-overload") }()
+
+	evCh, evUnsub, _ := c.Events.Subscribe(0)
+	defer evUnsub()
+
+	frameCh, frameUnsub := c.SubscribeAudio()
+	defer frameUnsub()
+
+	if _, err := c.StartAudio(context.Background(), AudioConfig{
+		Input:  "file:" + wavPath,
+		RPM:    12000,
+		Flutes: 2,
+	}, false); err != nil {
+		t.Fatalf("StartAudio: %v", err)
+	}
+
+	var sawOverloadFrame bool
+	deadline := time.After(3 * time.Second)
+	for !sawOverloadFrame {
+		select {
+		case f := <-frameCh:
+			if f.MicClipping && f.AcousticOverload && f.AcousticRPMDroopPct >= 10.0 && math.Abs(f.AcousticRPM-10500) <= 200 {
+				sawOverloadFrame = true
+			}
+		case <-deadline:
+			st := c.AudioStatus(context.Background())
+			t.Fatalf("timed out waiting for AcousticOverload frame; status=%+v", st)
+		}
+	}
+
+	var sawWatchdogAlert bool
+	alertDeadline := time.After(2 * time.Second)
+	for !sawWatchdogAlert {
+		select {
+		case ev := <-evCh:
+			if ev.Kind == "watchdog_alert" {
+				var alert WatchdogAlert
+				if err := json.Unmarshal(ev.Data, &alert); err == nil && alert.Code == "acoustic_overload" {
+					sawWatchdogAlert = true
+				}
+			}
+		case <-alertDeadline:
+			t.Fatalf("timed out waiting for acoustic_overload watchdog_alert; alerts=%+v", c.RecentWatchdogAlerts())
+		}
+	}
+
+	// 3. Condition (b): rolling fundamental-band baseline + sustained >= +9 dB surge + >= 25% clipping
+	//    triggers overload after 4 frames even when fundamental stays at 200 Hz, while a single transient
+	//    frame or moderate +5 dB entry does not spam false alerts.
+	c2 := openAudioTestController(t, Config{})
+	c2.audio.mu.Lock()
+	c2.audio.backend = "file"
+	c2.audio.rpm = 12000
+	c2.audio.mu.Unlock()
+
+	var wg sync.WaitGroup
+	dsp := &dspState{am: c2.audio, nudgeWG: &wg}
+	t0 := time.Now().UTC()
+
+	normal200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 200.0, amp: 0.25},
+	})
+	for i := 0; i < 4; i++ {
+		dsp.processWindow(context.Background(), normal200, t0.Add(time.Duration(i)*64*time.Millisecond))
+	}
+	if c2.AudioStatus(context.Background()).AcousticOverload {
+		t.Fatal("expected no overload during normal 200 Hz cutting baseline")
+	}
+
+	// +12 dB clipped surge at 200 Hz (> +9 dB above baseline and > 25% clipping).
+	surge200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 200.0, amp: 1.40},
+	})
+	for i := range surge200 {
+		if surge200[i] > 1.0 {
+			surge200[i] = 1.0
+		} else if surge200[i] < -1.0 {
+			surge200[i] = -1.0
+		}
+	}
+	// Single transient frame must NOT trip acoustic overload.
+	dsp.processWindow(context.Background(), surge200, t0.Add(5*64*time.Millisecond))
+	if c2.AudioStatus(context.Background()).AcousticOverload {
+		t.Fatal("expected single clipped surge frame not to trip AcousticOverload")
+	}
+	// 3 more consecutive frames (4 total = ~256 ms) must trip AcousticOverload.
+	for i := 6; i <= 8; i++ {
+		dsp.processWindow(context.Background(), surge200, t0.Add(time.Duration(i)*64*time.Millisecond))
+	}
+	st2 := c2.AudioStatus(context.Background())
+	if !st2.MicClipping || !st2.AcousticOverload || st2.ClipPct < 25.0 {
+		t.Fatalf("expected MicClipping + AcousticOverload after 4 sustained surge frames, got %+v", st2)
+	}
+	wg.Wait()
+}
+
+func TestAudioAutoNudgeSkippedWhenMachineNotCutting(t *testing.T) {
+	c := openAudioTestController(t, Config{})
+	c.audio.mu.Lock()
+	c.audio.backend = "avfoundation"
+	c.audio.mu.Unlock()
+
+	// Simulator is in Idle state (not Run, RPM=0) -> executeAutoNudge must skip without sending M220.
+	c.audio.executeAutoNudge(context.Background(), 80, 1840, 62, 400, 12000, 2)
+	st := c.AudioStatus(context.Background())
+	if st.NudgeCount != 0 {
+		t.Fatalf("expected auto-nudge skipped while machine is Idle, got NudgeCount=%d", st.NudgeCount)
+	}
+	if !strings.Contains(st.StatusText, "skipped") {
+		t.Fatalf("expected skipped status text, got %q", st.StatusText)
+	}
+}
+
+func TestAudioOneFluteHigherHarmonicsAndAcousticRPMLock(t *testing.T) {
+	// 1. 1-flute tool at 11,000 RPM (f_tooth = 183.33 Hz):
+	//    1x (183.3 Hz) sits below 400 Hz, and higher tooth harmonics (6x=1100, 7x=1283,
+	//    9x=1650, 14x=2567 Hz) must be notched so clean 1F cuts do not score as chatter.
+	clean1F := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 183.33, amp: 0.25},
+		{hz: 366.67, amp: 0.14},
+		{hz: 1100.0, amp: 0.06},
+		{hz: 1283.33, amp: 0.05},
+		{hz: 1650.0, amp: 0.04},
+		{hz: 2566.67, amp: 0.03},
+	})
+	mags1F := computeFFT2048(clean1F)
+	idxClean, _, ft := analyzeChatterSpectrum(mags1F[:], 11000, 1)
+	if math.Abs(ft-183.33) > 0.05 {
+		t.Fatalf("expected 1F tooth frequency ~183.33 Hz, got %.2f Hz", ft)
+	}
+	if idxClean >= 35.0 {
+		t.Fatalf("expected clean 1F higher harmonics to score low chatter (<35, well below 62 threshold), got %.2f", idxClean)
+	}
+
+	// Non-harmonic chatter tone at 1740 Hz (well clear of 9x=1650 and 10x=1833 Hz) must still trip high chatter.
+	chatter1F := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 183.33, amp: 0.20},
+		{hz: 1283.33, amp: 0.12},
+		{hz: 1740.0, amp: 0.40},
+	})
+	magsChatter1F := computeFFT2048(chatter1F)
+	idxChatter, peakHz, _ := analyzeChatterSpectrum(magsChatter1F[:], 11000, 1)
+	if idxChatter <= 62.0 {
+		t.Fatalf("expected real 1740 Hz non-harmonic chatter on 1F tool > 62, got %.2f", idxChatter)
+	}
+	if math.Abs(peakHz-1740.0) > 16.0 {
+		t.Fatalf("expected peak chatter near 1740 Hz, got %.2f Hz", peakHz)
+	}
+
+	// 2. Target-frequency lock: quiet 11,000 RPM spindle (183.3 Hz) with a louder
+	//    135 Hz room/stepper tone (no 2f harmonic) must stay locked on 11,000 RPM.
+	withRoomTone := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 135.0, amp: 0.18},  // room/stepper tone
+		{hz: 183.33, amp: 0.12}, // actual 11,000 RPM spindle fundamental
+		{hz: 366.67, amp: 0.08}, // 2f spindle harmonic
+	})
+	magsRoom := computeFFT2048(withRoomTone)
+	estRPM, _, highConf, ok := estimateAcousticRPMDetailed(magsRoom[:], 11000)
+	if !ok || !highConf {
+		t.Fatalf("expected high-confidence target lock, got ok=%v highConf=%v rpm=%.0f", ok, highConf, estRPM)
+	}
+	if math.Abs(estRPM-11000) > 150 {
+		t.Fatalf("expected target lock near 11,000 RPM despite 135 Hz room tone, got %.0f RPM", estRPM)
+	}
+
+	// 3. Harmonic product scoring: when spindle genuinely bogs to 160 Hz (9,600 RPM)
+	//    with a 2f=320 Hz harmonic while a non-harmonic 135 Hz tone is slightly louder,
+	//    harmonic product mag(f)*mag(2f) picks 160 Hz (9,600 RPM), not 135 Hz.
+	bogHarmonic := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 135.0, amp: 0.14}, // non-harmonic room tone (no 270 Hz 2f)
+		{hz: 160.0, amp: 0.12}, // bogging spindle fundamental
+		{hz: 320.0, amp: 0.10}, // 2f bogging spindle harmonic
+	})
+	magsBog := computeFFT2048(bogHarmonic)
+	bogRPM, _, bogConf, bogOK := estimateAcousticRPMDetailed(magsBog[:], 12000)
+	if !bogOK || !bogConf || math.Abs(bogRPM-9600) > 150 {
+		t.Fatalf("expected harmonic product to pick ~9600 RPM bogging spindle, got rpm=%.0f ok=%v conf=%v", bogRPM, bogOK, bogConf)
+	}
+
+	// 4. Baseline resets on job start / target RPM change / prolonged idle (>10 s).
+	c := openAudioTestController(t, Config{})
+	c.audio.mu.Lock()
+	c.audio.backend = "file"
+	c.audio.rpm = 12000
+	c.audio.mu.Unlock()
+	var wg sync.WaitGroup
+	dsp := &dspState{am: c.audio, nudgeWG: &wg}
+	t0 := time.Now().UTC()
+	tone200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{{hz: 200.0, amp: 0.25}})
+	dsp.processWindow(context.Background(), tone200, t0)
+	if !dsp.hasFundBandBaseline {
+		t.Fatal("expected fundamental baseline initialized")
+	}
+	// Reset triggered by BeginFlightRecordingWithContext / resetDSPBaseline.
+	c.audio.resetDSPBaseline()
+	dsp.fundBandBaselineDB = -10.0 // sentinel value
+	dsp.processWindow(context.Background(), tone200, t0.Add(64*time.Millisecond))
+	if math.Abs(dsp.fundBandBaselineDB-(-10.0)) < 1.0 {
+		t.Fatalf("expected resetDSPBaseline to clear prior job baseline, still %.2f dB", dsp.fundBandBaselineDB)
+	}
+	wg.Wait()
+
+	// 5. Two-flute tool (e.g. T32 @ 12,500 RPM): when a 125 Hz shop-vac skirt sits
+	//    at minBin (132.8 Hz) while 2*f0 = 416.7 Hz tooth-pass is strong on target,
+	//    estimateAcousticRPMForFlutes stays locked near 12,500 RPM instead of jumping to ~7,969 RPM.
+	twoFluteVac := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 125.0, amp: 0.25}, // loud shop-vac tone whose right skirt hits minBin (132.8 Hz)
+		{hz: 208.3, amp: 0.03}, // weak 1*f0 spindle fundamental
+		{hz: 416.7, amp: 0.18}, // strong 2*f0 tooth-pass harmonic (2-flute @ 12,500 RPM)
+		{hz: 833.3, amp: 0.14}, // 4*f0 harmonic
+	})
+	mags2F := computeFFT2048(twoFluteVac)
+	rpm2F, _, conf2F, ok2F := estimateAcousticRPMForFlutes(mags2F[:], 12500, 2)
+	if !ok2F || !conf2F || math.Abs(rpm2F-12500) > 250 {
+		t.Fatalf("expected 2-flute target lock near 12,500 RPM despite 125 Hz vacuum skirt, got rpm=%.0f ok=%v conf=%v", rpm2F, ok2F, conf2F)
 	}
 }
