@@ -12,9 +12,12 @@ import (
 const (
 	shadowEWMAAlpha              = 0.65
 	shadowMinSustainedSamples    = 3
+	shadowMinSettleDuration      = 2 * time.Second
+	shadowMaxSpinupGraceDuration = 9 * time.Second
+	shadowMinAirCutDuration      = 2 * time.Second
 	shadowElevatedThresholdSigma = 2.0
 	shadowDivergentSigma         = 3.0
-	shadowLoadBaseSigmaPct       = 5.0
+	shadowLoadBaseSigmaPct       = 7.5
 	shadowLoadRelSigma           = 0.06
 	shadowAcousticDroopSigmaPct  = 3.5
 	shadowTachDroopSigmaPct      = 4.0
@@ -94,9 +97,10 @@ type LiveShadowTwin struct {
 	fp              MachineFingerprint
 	mat             MaterialLimits
 	maxSpindlePWM   float64
-	lineStats       map[int]MoveCutStat
-	nonG54WCS       bool
-	stockUnverified bool
+	lineStats           map[int]MoveCutStat
+	nonG54WCS           bool
+	stockUnverified     bool
+	continuationProgram bool
 
 	active            bool
 	lineNumber        int
@@ -113,8 +117,13 @@ type LiveShadowTwin struct {
 	samplesObserved   int
 	anomalyCount      int
 	reachedSpeed      bool
+	sawSpinupRamp     bool
 	settledStreak     int
+	inBandSince       time.Time
+	spinupStartedAt   time.Time
+	airCutSince       time.Time
 	prevTargetRPM     float64
+	prevTool          int
 }
 
 // NewLiveShadowTwin pre-computes per-line CutSim cutting metrics and prepares a thread-safe
@@ -140,9 +149,13 @@ func NewLiveShadowTwin(jobID string, setup Setup, program []byte, opts CutSimOpt
 	}
 
 	lineStats := make(map[int]MoveCutStat, len(sim.MoveStats))
+	maxSimPowerW := 0.0
 	for _, st := range sim.MoveStats {
 		if st.Line <= 0 {
 			continue
+		}
+		if st.SpindlePowerW > maxSimPowerW {
+			maxSimPowerW = st.SpindlePowerW
 		}
 		prev, exists := lineStats[st.Line]
 		if !exists || st.SpindlePowerW > prev.SpindlePowerW || st.CuttingForceN > prev.CuttingForceN {
@@ -157,15 +170,16 @@ func NewLiveShadowTwin(jobID string, setup Setup, program []byte, opts CutSimOpt
 		setup.MachineFromPlate == nil
 
 	return &LiveShadowTwin{
-		jobID:           jobID,
-		fp:              normFP,
-		mat:             matLimits,
-		maxSpindlePWM:   maxPWM,
-		lineStats:       lineStats,
-		nonG54WCS:       programUsesNonG54WCS(program),
-		stockUnverified: stockUnverified,
-		active:          true,
-		status:          "idle",
+		jobID:               jobID,
+		fp:                  normFP,
+		mat:                 matLimits,
+		maxSpindlePWM:       maxPWM,
+		lineStats:           lineStats,
+		nonG54WCS:           programUsesNonG54WCS(program),
+		stockUnverified:     stockUnverified,
+		continuationProgram: maxSimPowerW > 250.0,
+		active:              true,
+		status:              "idle",
 	}, nil
 }
 
@@ -280,7 +294,11 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 
 	if sample.State != "Run" {
 		t.reachedSpeed = false
+		t.sawSpinupRamp = false
 		t.settledStreak = 0
+		t.inBandSince = time.Time{}
+		t.spinupStartedAt = time.Time{}
+		t.airCutSince = time.Time{}
 		if sample.State == "Hold" {
 			t.active = true
 		} else {
@@ -293,30 +311,59 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 	t.active = true
 
 	// Gate anomaly scoring to active, driven spindle cutting samples past BLDC spin-up.
-	// Require 3 consecutive settled samples within ±3% of target RPM before latching reachedSpeed.
+	// Once a spin-up ramp (RPM below target, high ramp PWM, target step-up, or tool change)
+	// is observed, require RPM to remain continuously within ±3% of target for >= 2.0 s
+	// (so 10 Hz telemetry flying through target RPM during BLDC overshoot cannot latch
+	// reachedSpeed prematurely), or >= 9.0 s since spin-up began.
 	spindleDriven := sample.SpindlePWM == nil || (finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0.02)
+	toolChanged := sample.ActiveTool > 0 && t.prevTool > 0 && sample.ActiveTool != t.prevTool
+	if sample.ActiveTool > 0 {
+		t.prevTool = sample.ActiveTool
+	}
 	if sample.SpindleRPM < 500 || !spindleDriven {
 		t.reachedSpeed = false
+		t.sawSpinupRamp = false
 		t.settledStreak = 0
+		t.inBandSince = time.Time{}
+		t.spinupStartedAt = time.Time{}
+		t.airCutSince = time.Time{}
 	} else {
-		if sample.TargetRPM > t.prevTargetRPM+100 {
+		if (t.prevTargetRPM > 0 && sample.TargetRPM > t.prevTargetRPM+100) || toolChanged {
 			t.reachedSpeed = false
+			t.sawSpinupRamp = true
 			t.settledStreak = 0
+			t.inBandSince = time.Time{}
+			t.spinupStartedAt = sample.At
+			t.airCutSince = time.Time{}
 		}
 		if sample.TargetRPM > 0 {
 			t.prevTargetRPM = sample.TargetRPM
 		}
 		nearTarget := sample.TargetRPM <= 0 || math.Abs(sample.SpindleRPM-sample.TargetRPM)/sample.TargetRPM <= 0.03
-		// When SpindleLoadPct is nil while raw SpindlePWM is pegged near max_pwm during ramp-up,
-		// wait for telemetry to settle before scoring load divergence.
+		highRampPWM := sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM >= t.maxSpindlePWM-0.05
+		if !t.reachedSpeed && (!nearTarget || highRampPWM) {
+			t.sawSpinupRamp = true
+			if t.spinupStartedAt.IsZero() && !sample.At.IsZero() {
+				t.spinupStartedAt = sample.At
+			}
+		}
+		// When raw SpindlePWM is pegged near max_pwm during ramp-up, wait for it to settle.
 		spinupPegged := sample.SpindleLoadPct == nil && sample.SpindlePWM != nil && *sample.SpindlePWM >= t.maxSpindlePWM-0.01
 		if nearTarget && !spinupPegged {
 			t.settledStreak++
-			if t.settledStreak >= shadowMinSustainedSamples {
+			if t.inBandSince.IsZero() && !sample.At.IsZero() {
+				t.inBandSince = sample.At
+			}
+			timeSettled := !t.sawSpinupRamp || sample.At.IsZero() ||
+				(!t.inBandSince.IsZero() && sample.At.Sub(t.inBandSince) >= shadowMinSettleDuration) ||
+				(!t.spinupStartedAt.IsZero() && sample.At.Sub(t.spinupStartedAt) >= shadowMaxSpinupGraceDuration)
+			if t.settledStreak >= shadowMinSustainedSamples && timeSettled {
 				t.reachedSpeed = true
+				t.sawSpinupRamp = false
 			}
 		} else {
 			t.settledStreak = 0
+			t.inBandSince = time.Time{}
 		}
 	}
 	if sample.LineNumber <= 0 || sample.SpindleRPM < 1000 || !spindleDriven || !t.reachedSpeed {
@@ -358,17 +405,31 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 	}
 
 	// Compute instantaneous z-scores across spindle load, acoustic RPM bogging, and tach RPM droop.
-	// Positive load excess (chip packing / dull cutter) always scores at full sensitivity.
-	// Negative load deficit (broken tool / air cut) only scores when measured load drops near
-	// free-air idle (<= 3.5% while >= 20% was expected), and is suppressed when expected load
-	// saturates >= 99% on stale/unverified stock or non-G54 WCS (such as multi-stage Op 2 passes).
-	allowAirCutAlert := !(expectedLoadPct >= 99.0 && (t.nonG54WCS || t.stockUnverified))
+	// Positive load excess (chip packing / dull cutter) scores at full sensitivity unless the
+	// spindle is actively overshooting target RPM (BLDC PID spin-up integral windup decaying down).
+	// Negative load deficit (broken tool / air cut) is suppressed on non-G54 WCS, unverified stock,
+	// or continuation cuts where solid-stock CutSim predicts >250 W, and requires sustained duration
+	// (>= 2 s) to outlast Carvera's 2.5 s PWM LPF and planner lookahead.
+	allowAirCutAlert := !t.nonG54WCS && !t.continuationProgram && !(expectedLoadPct >= 99.0 && t.stockUnverified)
+	rpmOvershooting := sample.TargetRPM >= 3000 && sample.SpindleRPM > sample.TargetRPM*1.01
+	isAirCutSample := allowAirCutAlert && hasLoad && t.deltaLoadPct < 0 && measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0
+	if isAirCutSample {
+		if t.airCutSince.IsZero() && !sample.At.IsZero() {
+			t.airCutSince = sample.At
+		}
+	} else {
+		t.airCutSince = time.Time{}
+	}
+	airCutSustained := isAirCutSample && (sample.At.IsZero() || (!t.airCutSince.IsZero() && sample.At.Sub(t.airCutSince) >= shadowMinAirCutDuration))
+
 	zLoad := 0.0
 	if hasLoad {
 		loadSigma := shadowLoadBaseSigmaPct + shadowLoadRelSigma*expectedLoadPct
 		if t.deltaLoadPct >= 0 {
-			zLoad = t.deltaLoadPct / loadSigma
-		} else if allowAirCutAlert && measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 {
+			if !rpmOvershooting {
+				zLoad = t.deltaLoadPct / loadSigma
+			}
+		} else if isAirCutSample {
 			zLoad = math.Abs(t.deltaLoadPct) / loadSigma
 		}
 	}
@@ -405,8 +466,13 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 		t.consecutiveHigh = 0
 	}
 
+	// Only allow air-cut divergence once low-load air-cutting has lasted >= 2 s
+	// (outlasting Carvera's 2.5 s PWM LPF and motion planner lookahead).
+	onlyAirCut := isAirCutSample && zAcoustic < shadowDivergentSigma && zTach < shadowDivergentSigma
+	canDiverge := !onlyAirCut || airCutSustained
+
 	switch {
-	case t.ewmaSigma >= shadowDivergentSigma && t.consecutiveHigh >= shadowMinSustainedSamples:
+	case canDiverge && t.ewmaSigma >= shadowDivergentSigma && t.consecutiveHigh >= shadowMinSustainedSamples:
 		t.status = "divergent"
 		t.anomalyCount++
 		switch {

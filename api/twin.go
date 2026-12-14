@@ -339,7 +339,8 @@ func (s Server) registerTwinRoutes(mux *http.ServeMux) {
 		}
 
 		fp := s.Machine.MachineFingerprint()
-		report := workspace.ComputeStabilityLobes(fp, tool, material, q.RPMMin, q.RPMMax, q.StepRPM)
+		cals, _ := s.Machine.CuttingCalibrations()
+		report := workspace.ComputeStabilityLobesWithCalibrations(fp, tool, material, q.RPMMin, q.RPMMax, q.StepRPM, cals)
 		respond(w, report, nil)
 	})
 

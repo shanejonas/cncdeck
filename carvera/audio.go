@@ -287,8 +287,15 @@ func estimateAcousticRPM(mags []float64, targetRPM float64) (acousticRPM float64
 }
 
 func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM float64, bandRMSdB float64, highConfidence bool, ok bool) {
+	return estimateAcousticRPMForFlutes(mags, targetRPM, 1)
+}
+
+func estimateAcousticRPMForFlutes(mags []float64, targetRPM float64, flutes int) (acousticRPM float64, bandRMSdB float64, highConfidence bool, ok bool) {
 	if targetRPM < 3000 || len(mags) < 4 {
 		return 0, -120.0, false, false
+	}
+	if flutes < 1 {
+		flutes = 1
 	}
 	binHz := float64(audioSampleRateHz) / float64(audioFFTSize)
 	fSpindle := targetRPM / 60.0
@@ -330,9 +337,8 @@ func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM
 	effMedian := math.Max(medianMag, 1e-9)
 
 	// 1. Check energy near f_target (within ±1.5 bins of fSpindle): if a genuine
-	// local peak still sits at target frequency (prominence >= 3x median and at
-	// least 45% of the band maximum), stay locked on f_target instead of jumping
-	// to low-frequency stepper or room tones.
+	// local peak still sits at target frequency (prominence >= 3x median), stay
+	// locked on f_target instead of jumping to low-frequency vacuum or stepper tones.
 	tLo := int(math.Ceil((fSpindle - 1.5*binHz) / binHz))
 	if tLo < minBin {
 		tLo = minBin
@@ -343,10 +349,11 @@ func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM
 	}
 	peakBin := -1
 	peakMag := 0.0
+	peakDivisor := 1.0
 	lockedTarget := false
 	for i := tLo; i <= tHi; i++ {
 		m := mags[i]
-		if m >= 1e-4 && m >= effMedian*3.0 && m >= maxBandMag*0.45 && m >= mags[i-1] && m >= mags[i+1] {
+		if m >= 1e-4 && m >= effMedian*3.0 && m >= mags[i-1] && m >= mags[i+1] {
 			if m > peakMag {
 				peakMag = m
 				peakBin = i
@@ -355,14 +362,41 @@ func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM
 		}
 	}
 
-	// 2. Otherwise select the strongest harmonic-product candidate (mag(f) * mag(2f)
-	// when 2f is inside Nyquist) so non-spindle room/stepper tones without a
-	// second harmonic cannot win over the true spindle fundamental.
+	// 1b. For multi-flute cutters (2F/3F) where tooth-pass energy (flutes * fSpindle)
+	// dominates over 1*fSpindle, also lock on flutes*fSpindle when it sits sharply
+	// on target above its own local neighborhood median.
+	if !lockedTarget && flutes >= 2 {
+		fTooth := fSpindle * float64(flutes)
+		ftLo := int(math.Ceil((fTooth - 1.5*binHz) / binHz))
+		ftHi := int(math.Floor((fTooth + 1.5*binHz) / binHz))
+		if ftLo >= 1 && ftHi <= len(mags)-2 {
+			ftMed := math.Max(localBandMedian(mags, (ftLo+ftHi)/2, 8), 1e-9)
+			bestFT := 0.0
+			bestFTBin := -1
+			for i := ftLo; i <= ftHi; i++ {
+				m := mags[i]
+				if m >= 1e-4 && m >= ftMed*3.0 && m >= mags[i-1] && m >= mags[i+1] && m > bestFT {
+					bestFT = m
+					bestFTBin = i
+				}
+			}
+			if bestFTBin > 0 {
+				peakBin = bestFTBin
+				peakMag = bestFT
+				peakDivisor = float64(flutes)
+				lockedTarget = true
+			}
+		}
+	}
+
+	// 2. Otherwise select the strongest harmonic-product local peak (mag(f) * mag(2f)
+	// when 2f is inside Nyquist) so falling skirts of low-frequency vacuum tones at
+	// minBin and non-spindle room tones without a second harmonic cannot win.
 	if !lockedTarget {
 		bestScore := -1.0
 		for i := minBin; i <= maxBin; i++ {
 			m1 := mags[i]
-			if m1 < 1e-4 || m1 < effMedian*3.0 {
+			if m1 < 1e-4 || m1 < effMedian*3.0 || m1 < mags[i-1] || m1 < mags[i+1] {
 				continue
 			}
 			score := m1 * effMedian
@@ -378,20 +412,20 @@ func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM
 		}
 	}
 
-	if peakBin < 0 || peakMag < 1e-4 || peakMag < effMedian*3.0 {
+	if peakBin < 0 || peakMag < 1e-4 || (!lockedTarget && peakMag < effMedian*3.0) {
 		return 0, bandRMSdB, false, false
 	}
 
 	// Determine harmonic confidence: locked on f_target, backed by a clear 2f/3f
 	// harmonic peak above its own local neighborhood median, or strongly prominent (>= 5x median).
 	h2Conf := false
-	if 2*peakBin < len(mags) {
+	if !lockedTarget && 2*peakBin < len(mags) {
 		h2 := localBinPeak(mags, 2*peakBin, 1)
 		h2Med := math.Max(localBandMedian(mags, 2*peakBin, 6), 1e-9)
 		h2Conf = h2 >= 1e-4 && h2 >= h2Med*2.5
 	}
 	h3Conf := false
-	if 3*peakBin < len(mags) {
+	if !lockedTarget && 3*peakBin < len(mags) {
 		h3 := localBinPeak(mags, 3*peakBin, 1)
 		h3Med := math.Max(localBandMedian(mags, 3*peakBin, 6), 1e-9)
 		h3Conf = h3 >= 1e-4 && h3 >= h3Med*2.5
@@ -399,7 +433,7 @@ func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM
 	highConfidence = lockedTarget || h2Conf || h3Conf || peakMag >= effMedian*5.0
 
 	delta := 0.0
-	if peakBin > minBin && peakBin < maxBin {
+	if peakBin > 0 && peakBin < len(mags)-1 {
 		yL := math.Log(math.Max(mags[peakBin-1], 1e-12))
 		yC := math.Log(math.Max(mags[peakBin], 1e-12))
 		yR := math.Log(math.Max(mags[peakBin+1], 1e-12))
@@ -413,7 +447,7 @@ func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM
 			}
 		}
 	}
-	peakHz := (float64(peakBin) + delta) * binHz
+	peakHz := ((float64(peakBin) + delta) * binHz) / peakDivisor
 	return math.Round(peakHz * 60.0), bandRMSdB, highConfidence, true
 }
 
@@ -1572,7 +1606,7 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 	var acousticOverload bool
 	var overloadMsg string
 	if cuttingActive && targetRPM >= 3000 {
-		estRPM, bandRMSdB, highConf, hasEst := estimateAcousticRPMDetailed(mags[:], targetRPM)
+		estRPM, bandRMSdB, highConf, hasEst := estimateAcousticRPMForFlutes(mags[:], targetRPM, flutes)
 		if hasEst {
 			acousticRPM = estRPM
 			acousticRPMConfident = highConf
@@ -1584,6 +1618,9 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 		// Gate acoustic_overload on settled spindle speed (liveRPM >= 90% of target
 		// after spin-up) and require >= 8 consecutive high-confidence frames (~0.5 s),
 		// or >= 3 frames when corroborated by live tach droop or high ESC PWM.
+		// When live Hall-effect tach confirms the spindle is steady within 2% of target
+		// and ESC PWM is below 0.78, suppress uncorroborated acoustic droop alerts caused
+		// by off-target vacuum or stepper tones.
 		if d.spindleSettled {
 			if hasEst && highConf && acousticRPMDroopPct >= 12.0 {
 				d.droopFrames++
@@ -1613,7 +1650,8 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 
 			tachCorroborated := hasLiveTach && liveRPM < targetRPM*0.95
 			pwmCorroborated := hasLivePWM && livePWM >= 0.80
-			droopOverload := d.droopFrames >= audioOverloadDroopFrames ||
+			tachHealthy := hasLiveTach && liveRPM >= targetRPM*0.98 && (!hasLivePWM || livePWM < 0.78)
+			droopOverload := (!tachHealthy && d.droopFrames >= audioOverloadDroopFrames) ||
 				(d.droopFrames >= audioOverloadCorrobFrames && (tachCorroborated || pwmCorroborated))
 			clipSurgeOverload := d.clipSurgeFrames >= 4
 			acousticOverload = droopOverload || clipSurgeOverload

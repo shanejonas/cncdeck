@@ -490,32 +490,45 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	var reachedSpeed bool
 	var prevTargetRPM float64
 	var prevState string
-	var prevPWM float64
+	var prevTool int
 	var spinupStartedAt time.Time
+	var withinBandSince time.Time
 	for i, s := range input.Telemetry {
 		spindleDriven := s.SpindlePWM == nil || !finite(*s.SpindlePWM) || *s.SpindlePWM > 0.02
 		curPWM := 0.0
 		if s.SpindlePWM != nil && finite(*s.SpindlePWM) && *s.SpindlePWM > 0 {
 			curPWM = *s.SpindlePWM
 		}
+		toolChanged := s.ActiveTool > 0 && prevTool > 0 && s.ActiveTool != prevTool
+		if s.ActiveTool > 0 {
+			prevTool = s.ActiveTool
+		}
 		if s.State != "Run" || s.SpindleRPM < 500 || !spindleDriven {
 			reachedSpeed = false
 			spinupStartedAt = time.Time{}
-			prevPWM = 0
+			withinBandSince = time.Time{}
 		} else {
 			withinBand := s.TargetRPM <= 0 || math.Abs(s.SpindleRPM-s.TargetRPM)/s.TargetRPM <= 0.03
-			if prevTargetRPM > 0 && s.TargetRPM > prevTargetRPM+100 {
+			if (prevTargetRPM > 0 && s.TargetRPM > prevTargetRPM+100) || toolChanged {
 				reachedSpeed = false
 				spinupStartedAt = s.At
+				withinBandSince = time.Time{}
 			}
 			if !reachedSpeed && spinupStartedAt.IsZero() {
 				if !withinBand || (prevState != "" && prevState != "Run" && curPWM >= maxPWM-0.02) {
 					spinupStartedAt = s.At
 				}
 			}
+			if withinBand {
+				if withinBandSince.IsZero() && !s.At.IsZero() {
+					withinBandSince = s.At
+				}
+			} else {
+				withinBandSince = time.Time{}
+			}
 			settled := spinupStartedAt.IsZero() || s.At.IsZero() ||
 				s.At.Sub(spinupStartedAt) >= 9*time.Second ||
-				(prevPWM > 0 && curPWM >= prevPWM-0.002 && s.At.Sub(spinupStartedAt) >= 4*time.Second)
+				(!withinBandSince.IsZero() && s.At.Sub(withinBandSince) >= 2500*time.Millisecond)
 			if withinBand && settled {
 				reachedSpeed = true
 				spinupStartedAt = time.Time{}
@@ -527,9 +540,6 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 			prevTargetRPM = s.TargetRPM
 		}
 		prevState = s.State
-		if curPWM > 0 {
-			prevPWM = curPWM
-		}
 		if settledMask[i] && (s.LineNumber > 0 || !hasLineNumbers) {
 			if load, ok := sampleLoadValue(s, maxPWM); ok && s.State == "Run" && s.SpindleRPM >= 500 {
 				allLoads = append(allLoads, load)
@@ -577,13 +587,15 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 	}
 
 	// Filter historical acoustic samples: ignore Idle/Tool/spindle-off spikes
-	// whose nearest telemetry sample is not Run with RPM >= 500.
+	// whose nearest telemetry sample is not Run with RPM >= 500, and strip
+	// tooth-pass/spindle harmonics saved by older pre-fix recordings.
 	validAcoustics := make([]PostRunAcousticSample, 0, len(input.Acoustics))
 	var maxNudge int
 	for _, a := range input.Acoustics {
 		if a.NudgeCount > maxNudge {
 			maxNudge = a.NudgeCount
 		}
+		sampleRPM := 0.0
 		if len(input.Telemetry) > 0 && !a.At.IsZero() {
 			bestIdx := -1
 			var bestDist time.Duration
@@ -605,7 +617,13 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				if nt.State != "Run" || nt.SpindleRPM < 500 {
 					continue
 				}
+				sampleRPM = nt.SpindleRPM
 			}
+		}
+		if a.PeakChatterHz > 0 && isToothOrSpindleHarmonic(a.PeakChatterHz, a.ToothFreqHz, sampleRPM) {
+			a.ChatterIndex = 0
+			a.PeakChatterHz = 0
+			a.ChatterActive = false
 		}
 		validAcoustics = append(validAcoustics, a)
 	}
@@ -1120,6 +1138,14 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 		var suggestedRPMs []int
 		var estFeedMult float64 = 1.0
 		skipDownwardKc11 := false
+		isContinuationCut := false
+		if len(agg.predPowers) >= 3 && len(agg.loads) >= 3 {
+			predP95W := percentile(agg.predPowers, 0.95)
+			measP95Load := percentile(agg.loads, 0.95)
+			if predP95W > 250.0 && measP95Load < 25.0 {
+				isContinuationCut = true
+			}
+		}
 
 		// 1. Empirical Kc11Scale update (asymmetric damping: tighten immediately, speed up <= ~35% per run).
 		if len(agg.ratios) >= 3 {
@@ -1135,7 +1161,7 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				candidateScale := math.Round(math.Max(minCalibrationKc11Scale, blended)*100) / 100
 				predP95W := percentile(agg.predPowers, 0.95)
 				measP95Load := percentile(agg.loads, 0.95)
-				if candidateScale < 0.85 && predP95W > 200.0 && measP95Load < 10.0 {
+				if (candidateScale < 0.85 && predP95W > 200.0 && measP95Load < 10.0) || isContinuationCut {
 					skipDownwardKc11 = true
 					report.Warnings = append(report.Warnings, fmt.Sprintf(
 						"continuation_skim_detected: CutSim predicted %.0f W (P95) on solid stock for %s while measured load was only %.1f%% (P95) — skipped downward Kc11 shift to %.2f×.",
@@ -1163,13 +1189,13 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 			sort.Float64s(agg.chatterHzs)
 			domHz := math.Round(percentile(agg.chatterHzs, 0.50)*10) / 10
 			prop.AvoidChatterHz = appendUniqueFreq(prop.AvoidChatterHz, domHz, 45.0)
-			if len(agg.chatterForces) > 0 {
+			if !isContinuationCut && len(agg.chatterForces) > 0 {
 				safeForce := math.Round(percentile(agg.chatterForces, 0.25)*0.85*10) / 10
 				if safeForce >= 6 && (prop.MaxForceN == 0 || safeForce < prop.MaxForceN) {
 					prop.MaxForceN = safeForce
 				}
 			}
-			if len(agg.chatterDefls) > 0 {
+			if !isContinuationCut && len(agg.chatterDefls) > 0 {
 				safeDefl := math.Round(percentile(agg.chatterDefls, 0.25)*0.85*10000) / 10000
 				if safeDefl >= 0.005 && (prop.MaxDeflectionMM == 0 || safeDefl < prop.MaxDeflectionMM) {
 					prop.MaxDeflectionMM = safeDefl
@@ -1180,7 +1206,11 @@ func AnalyzePostRun(input PostRunInput) (PostRunReport, error) {
 				avgRPM = agg.avgRPM / float64(agg.rpmCount)
 			}
 			suggestedRPMs = suggestChatterAvoidanceRPMs(domHz, maxInt(agg.tool.Flutes, 1), avgRPM)
-			rationaleParts = append(rationaleParts, fmt.Sprintf("Chatter observed around %.0f Hz; recording avoided resonance and tightening force/deflection limits.", domHz))
+			if isContinuationCut {
+				rationaleParts = append(rationaleParts, fmt.Sprintf("Chatter observed around %.0f Hz; recording avoided resonance (skipped solid-stock force/deflection bounds on continuation cut).", domHz))
+			} else {
+				rationaleParts = append(rationaleParts, fmt.Sprintf("Chatter observed around %.0f Hz; recording avoided resonance and tightening force/deflection limits.", domHz))
+			}
 		}
 
 		if skipDownwardKc11 && len(agg.chatterHzs) == 0 {

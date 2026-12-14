@@ -129,7 +129,8 @@ func (s *Server) registerTwinTools() {
 			}
 
 			fp := s.ctrl.MachineFingerprint()
-			report := workspace.ComputeStabilityLobes(fp, tool, material, args.RPMMin, args.RPMMax, args.StepRPM)
+			cals, _ := s.ctrl.CuttingCalibrations()
+			report := workspace.ComputeStabilityLobesWithCalibrations(fp, tool, material, args.RPMMin, args.RPMMax, args.StepRPM, cals)
 			return toolJSON(report)
 		},
 	)

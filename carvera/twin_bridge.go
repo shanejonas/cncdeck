@@ -521,6 +521,13 @@ func (c *Controller) latestAcousticRPM(sample TelemetrySample) float64 {
 	if sample.State != "Run" || sample.FeedMMMin <= 0 || sample.SpindleRPM < 1000 {
 		return 0
 	}
+	// If live Hall-effect tach confirms the spindle is rock-solid within 1.5% of
+	// target RPM and ESC PWM is below 0.78, do not feed off-target room/vacuum
+	// acoustic estimates into the Shadow Twin divergence detector.
+	if sample.TargetRPM >= 3000 && sample.SpindleRPM >= sample.TargetRPM*0.985 &&
+		(sample.SpindlePWM == nil || !finite(*sample.SpindlePWM) || *sample.SpindlePWM < 0.78) {
+		return 0
+	}
 	c.audio.mu.Lock()
 	running := c.audio.running
 	rpm := c.audio.acousticRPM

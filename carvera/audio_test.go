@@ -681,4 +681,19 @@ func TestAudioOneFluteHigherHarmonicsAndAcousticRPMLock(t *testing.T) {
 		t.Fatalf("expected resetDSPBaseline to clear prior job baseline, still %.2f dB", dsp.fundBandBaselineDB)
 	}
 	wg.Wait()
+
+	// 5. Two-flute tool (e.g. T32 @ 12,500 RPM): when a 125 Hz shop-vac skirt sits
+	//    at minBin (132.8 Hz) while 2*f0 = 416.7 Hz tooth-pass is strong on target,
+	//    estimateAcousticRPMForFlutes stays locked near 12,500 RPM instead of jumping to ~7,969 RPM.
+	twoFluteVac := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 125.0, amp: 0.25}, // loud shop-vac tone whose right skirt hits minBin (132.8 Hz)
+		{hz: 208.3, amp: 0.03}, // weak 1*f0 spindle fundamental
+		{hz: 416.7, amp: 0.18}, // strong 2*f0 tooth-pass harmonic (2-flute @ 12,500 RPM)
+		{hz: 833.3, amp: 0.14}, // 4*f0 harmonic
+	})
+	mags2F := computeFFT2048(twoFluteVac)
+	rpm2F, _, conf2F, ok2F := estimateAcousticRPMForFlutes(mags2F[:], 12500, 2)
+	if !ok2F || !conf2F || math.Abs(rpm2F-12500) > 250 {
+		t.Fatalf("expected 2-flute target lock near 12,500 RPM despite 125 Hz vacuum skirt, got rpm=%.0f ok=%v conf=%v", rpm2F, ok2F, conf2F)
+	}
 }

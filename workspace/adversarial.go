@@ -118,15 +118,15 @@ func cloneToolEnvelopes(m map[int]ToolEnvelope) map[int]ToolEnvelope {
 	return out
 }
 
-func buildStabilityLookup(fp MachineFingerprint, tools map[int]CutTool, defaultTool CutTool, material string) map[int]StabilityLobeReport {
+func buildStabilityLookup(fp MachineFingerprint, tools map[int]CutTool, defaultTool CutTool, material string, cals []CuttingCalibration) map[int]StabilityLobeReport {
 	out := make(map[int]StabilityLobeReport, len(tools)+1)
 	normDef, err := normalizeCutTool(defaultTool, true)
 	if err != nil {
 		normDef = defaultFallbackTool()
 	}
-	out[0] = ComputeStabilityLobes(fp, normDef, material, defaultLobeRPMMin, defaultLobeRPMMax, defaultLobeStepRPM)
+	out[0] = ComputeStabilityLobesWithCalibrations(fp, normDef, material, defaultLobeRPMMin, defaultLobeRPMMax, defaultLobeStepRPM, cals)
 	for num, ct := range tools {
-		out[num] = ComputeStabilityLobes(fp, ct, material, defaultLobeRPMMin, defaultLobeRPMMax, defaultLobeStepRPM)
+		out[num] = ComputeStabilityLobesWithCalibrations(fp, ct, material, defaultLobeRPMMin, defaultLobeRPMMax, defaultLobeStepRPM, cals)
 	}
 	return out
 }
@@ -365,7 +365,7 @@ func RunPreFlightGauntlet(setup Setup, program []byte, opts GauntletOptions) (Pr
 	}
 
 	// Precompute nominal stability lobe tables once (read-only across worker goroutines).
-	lobeMap := buildStabilityLookup(fp, opts.Tools, opts.DefaultTool, matLimits.Name)
+	lobeMap := buildStabilityLookup(fp, opts.Tools, opts.DefaultTool, matLimits.Name, opts.Calibrations)
 
 	type scenarioSpec struct {
 		index        int
@@ -986,7 +986,7 @@ func OptimizeProgramPareto(setup Setup, program []byte, fp MachineFingerprint, o
 	}
 	baseWarnings, _ := countWarnings(baseSim.WarningCounts)
 
-	lobeMap := buildStabilityLookup(normFP, opts.Tools, opts.DefaultTool, matLimits.Name)
+	lobeMap := buildStabilityLookup(normFP, opts.Tools, opts.DefaultTool, matLimits.Name, opts.Calibrations)
 	rpmTunedProg, tunedRPMs := rewriteProgramRPMsForStability(program, lobeMap)
 
 	baseMaxForce := defaultMaterialMaxForceN[matLimits.Name]

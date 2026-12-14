@@ -26,7 +26,8 @@ This skill defines the agent-in-the-loop workflow for turning real Carvera Air m
    - Hard ESC ceiling is **`max_spindle_pwm = 0.90`** (headroom is `0.90 - base_pwm(rpm)`, not `1.0 - base_pwm`). Read the active machine's calibrated no-load PWM curve and structural modes from `get_machine_fingerprint`.
    - Stock Carvera Air firmware sets `spindle.control_smoothing 2.5` (a 2.5 s LPF inside the spindle PID), so a sudden stall can trip hardware `H:41` before `PWM:` spikes — treat CNCdeck's ~50 ms acoustic RPM tracker and live Shadow Twin (`get_shadow_twin`) as the early overload signal.
    - Carvera retains `S[1]` (`target_rpm`) after `M5` while `PWM == 0.000` — never treat `PWM == 0` moves as cutting load or RPM droop.
-   - Exclude the ~2.5 s BLDC spin-up surge (`PWM = 0.90`) from peak-load, Shadow Twin, and `kc11_scale` estimates; prefer full-stock cuts (not sliced `0.05 mm` skim continuations simulated against unmachined stock) when updating `kc11_scale`.
+   - Exclude the BLDC spin-up surge (`PWM = 0.90`) and post-`M6` RPM overshoot tail (typically `~3–4 s` until RPM settles within `±3%` of target) from peak-load, Shadow Twin, and `kc11_scale` estimates.
+   - Treat continuation cuts on already-machined stock (`predP95W > 250 W` on solid stock while measured P95 load is `< 25%`) as invalid for downward `kc11_scale` shifts and solid-stock `max_force_n`/`max_deflection_mm` tightening, while still extracting valid acoustic resonance frequencies (`avoid_chatter_hz`) after filtering integer tooth-pass harmonics (`k · f_tooth`) and quiet free-air stepper whine.
    - Watch for `stock_origin_mismatch` warnings in `analyze_flight_recording`: if `WorkOrigin` in `/workspace` does not match the job's `G54`/`G55` datum (e.g., corner vs. center), CNCdeck intentionally skips `kc11_scale` proposals while still reporting empirical load, droop, and chatter metrics.
 
 ---

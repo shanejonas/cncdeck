@@ -281,6 +281,31 @@ func settledTelemetryMask(samples []PostRunTelemetrySample, maxPWM float64) []bo
 	return mask
 }
 
+// isToothOrSpindleHarmonic returns true when peakHz sits within the harmonic
+// notch band of a tooth-pass harmonic (k * toothFreqHz) or a low-order spindle
+// fundamental harmonic (1..4 * rpm/60), preventing historical pre-fix acoustic
+// samples from polluting structural resonance modes or chatter proposals.
+func isToothOrSpindleHarmonic(peakHz, toothFreqHz, rpm float64) bool {
+	if !finite(peakHz) || peakHz <= 0 {
+		return false
+	}
+	if finite(toothFreqHz) && toothFreqHz >= 20.0 {
+		k := math.Round(peakHz / toothFreqHz)
+		if k >= 1 && math.Abs(peakHz-k*toothFreqHz) <= 16.0 {
+			return true
+		}
+	}
+	if finite(rpm) && rpm >= 1000.0 {
+		f0 := rpm / 60.0
+		for k := 1; k <= 4; k++ {
+			if math.Abs(peakHz-float64(k)*f0) <= 16.0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // IdentifyMachineFingerprint updates a MachineFingerprint from one or more flight
 // recordings and their PostRunReports, blending newly observed spindle PWM curves,
 // torque slope, thermal rise, acoustic chatter modes, and tool wear smoothly with existing data.
@@ -385,12 +410,14 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 			}
 		}
 
-		// Extract real cutting acoustic chatter peaks (ChatterIndex >= 20, RPM >= 3000).
+		// Extract real cutting acoustic chatter peaks (ChatterIndex >= 20, RPM >= 3000),
+		// rejecting low-frequency motor tones (< 800 Hz) and tooth-pass/spindle harmonics.
 		for _, ac := range rec.Acoustics {
-			if ac.ChatterIndex < 20.0 || !finite(ac.PeakChatterHz) || ac.PeakChatterHz < 300 || ac.PeakChatterHz > 10000 {
+			if ac.ChatterIndex < 20.0 || !finite(ac.PeakChatterHz) || ac.PeakChatterHz < 800 || ac.PeakChatterHz > 10000 {
 				continue
 			}
 			validCutting := len(rec.Telemetry) == 0
+			sampleRPM := 0.0
 			if len(rec.Telemetry) > 0 {
 				bestIdx := -1
 				var bestDist time.Duration
@@ -414,10 +441,11 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 					nt := rec.Telemetry[bestIdx]
 					if nt.State == "Run" && nt.SpindleRPM >= 3000 {
 						validCutting = true
+						sampleRPM = nt.SpindleRPM
 					}
 				}
 			}
-			if validCutting {
+			if validCutting && !isToothOrSpindleHarmonic(ac.PeakChatterHz, ac.ToothFreqHz, sampleRPM) {
 				chatterSamples = append(chatterSamples, chatterObs{hz: ac.PeakChatterHz, index: ac.ChatterIndex})
 			}
 		}
@@ -437,19 +465,22 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 		}
 		headroom := math.Max(0.05, fp.MaxSpindlePWM-basePWM)
 		for _, op := range rep.Operations {
-			if op.EmpiricalLoadPctPerWatt > 0 && op.CutSimMatchedSamples >= 3 {
-				slope := (op.EmpiricalLoadPctPerWatt / 100.0) * headroom
-				if finite(slope) && slope >= 0.0002 && slope <= 0.006 {
-					torqueSlopes = append(torqueSlopes, slope)
-				}
-			} else if op.MeasuredPeakDeltaPWM > 0.005 && op.PredictedPeakPowerW >= 15.0 {
-				slope := op.MeasuredPeakDeltaPWM / op.PredictedPeakPowerW
-				if finite(slope) && slope >= 0.0002 && slope <= 0.006 {
-					torqueSlopes = append(torqueSlopes, slope)
+			isContinuationOp := op.PredictedPeakPowerW > 250.0 && op.MeasuredP95LoadPct < 25.0
+			if !isContinuationOp {
+				if op.EmpiricalLoadPctPerWatt > 0 && op.CutSimMatchedSamples >= 3 {
+					slope := (op.EmpiricalLoadPctPerWatt / 100.0) * headroom
+					if finite(slope) && slope >= 0.0002 && slope <= 0.006 {
+						torqueSlopes = append(torqueSlopes, slope)
+					}
+				} else if op.MeasuredPeakDeltaPWM > 0.005 && op.PredictedPeakPowerW >= 15.0 {
+					slope := op.MeasuredPeakDeltaPWM / op.PredictedPeakPowerW
+					if finite(slope) && slope >= 0.0002 && slope <= 0.006 {
+						torqueSlopes = append(torqueSlopes, slope)
+					}
 				}
 			}
 			if op.ToolSignature != "" {
-				if op.ImpliedKc11Scale > 0 {
+				if !isContinuationOp && op.ImpliedKc11Scale > 0 {
 					driftPct := (op.ImpliedKc11Scale - 1.0) * 100.0
 					toolDrifts[op.ToolSignature] = append(toolDrifts[op.ToolSignature], driftPct)
 				}
@@ -457,7 +488,7 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 					toolSeconds[op.ToolSignature] += float64(op.MatchedSamples) * 0.5
 				}
 			}
-			if len(chatterSamples) == 0 && op.MeasuredPeakChatterIndex >= 20.0 && op.DominantChatterHz >= 300 && op.DominantChatterHz <= 10000 {
+			if len(chatterSamples) == 0 && op.MeasuredPeakChatterIndex >= 20.0 && op.DominantChatterHz >= 800 && op.DominantChatterHz <= 10000 {
 				chatterSamples = append(chatterSamples, chatterObs{hz: op.DominantChatterHz, index: op.MeasuredPeakChatterIndex})
 			}
 		}
@@ -686,6 +717,16 @@ type StabilityLobeReport struct {
 // (Altintas / Tlusty boundary b_lim = -1 / (2 * K_t * N_t * Re[G(w)])) across
 // fp.StructuralModes coupled with the cutter's cantilever stiffness (D^4 / L^3).
 func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string, rpmMin, rpmMax, stepRPM float64) StabilityLobeReport {
+	return ComputeStabilityLobesWithCalibrations(fp, tool, material, rpmMin, rpmMax, stepRPM, nil)
+}
+
+// ComputeStabilityLobesWithCalibrations evaluates stability lobes while folding in
+// the matched tool CuttingCalibration: scaling K_t by learned Kc11Scale, merging
+// exact-tool AvoidChatterHz resonances into the modal set (when not already covered
+// within ±45 Hz by a machine structural mode), and steering RecommendedRPM clear of
+// ±8% tooth-passing harmonic bands around AvoidChatterHz so Pareto RPM tuning stays
+// consistent with OptimizeGCodeFeeds advisories.
+func ComputeStabilityLobesWithCalibrations(fp MachineFingerprint, tool CutTool, material string, rpmMin, rpmMax, stepRPM float64, cals []CuttingCalibration) StabilityLobeReport {
 	normFP := normalizeMachineFingerprint(fp)
 	normTool, err := normalizeCutTool(tool, true)
 	if err != nil {
@@ -719,6 +760,41 @@ func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string,
 	flutes := maxInt(normTool.Flutes, 1)
 	sig := ToolSignature(normTool)
 
+	cal, hasCal := ResolveToolCalibration(mat.Name, normTool, cals)
+	kc11Scale := 1.0
+	if hasCal && finite(cal.Kc11Scale) && cal.Kc11Scale > 0 {
+		kc11Scale = clampFloat(cal.Kc11Scale, minCalibrationKc11Scale, maxCalibrationKc11Scale)
+	}
+
+	// Merge exact-tool AvoidChatterHz into the evaluated modal set if not already
+	// covered by a machine structural mode within ±45 Hz.
+	modes := append([]StructuralMode(nil), normFP.StructuralModes...)
+	var avoidHz []float64
+	if hasCal && len(cal.AvoidChatterHz) > 0 {
+		for _, hz := range cal.AvoidChatterHz {
+			if !finite(hz) || hz < 300 || hz > 10000 {
+				continue
+			}
+			avoidHz = append(avoidHz, hz)
+			covered := false
+			for _, m := range modes {
+				if math.Abs(m.FreqHz-hz) <= 45.0 {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				modes = append(modes, StructuralMode{
+					FreqHz:          math.Round(hz*10) / 10,
+					DampingRatio:    0.042,
+					StiffnessNPerMM: clampFloat(1100.0+(hz-800.0)*0.45, 1100.0, 2600.0),
+					Confidence:      0.90,
+					Observations:    10,
+				})
+			}
+		}
+	}
+
 	// Tool cantilever stiffness k_tool = 3 * E * I / L^3 [N/mm], scaling with D^4 / L^3.
 	coreDia := fluteCoreDiameterRatio * normTool.DiameterMM
 	inertia := math.Pi * coreDia * coreDia * coreDia * coreDia / 64.0
@@ -728,7 +804,7 @@ func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string,
 		kTool = 10.0
 	}
 
-	// Radial cutting stiffness coefficient K_r (~0.30 * Kc1.1 for 30-50% radial immersion milling)
+	// Radial cutting stiffness coefficient K_r (~0.30 * Kc1.1 * kc11Scale for 30-50% radial immersion milling)
 	// scaled by empirical tool wear factor if known.
 	wearFactor := 1.0
 	if ws, ok := normFP.ToolWear[sig]; ok && ws.WearFactor > 1.0 {
@@ -736,7 +812,7 @@ func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string,
 	}
 	// Effective oriented radial cutting stiffness [N/mm^2].
 	directionalFactor := 0.25
-	ktEffective := mat.Kc11MPa * 0.30 * wearFactor
+	ktEffective := mat.Kc11MPa * kc11Scale * 0.30 * wearFactor
 
 	// Build RPM grid.
 	var rpms []float64
@@ -761,7 +837,7 @@ func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string,
 		points[i] = StabilityLobePoint{
 			RPM:            r,
 			MaxStableDOCMM: maxCapDOC,
-			DominantModeHz: normFP.StructuralModes[0].FreqHz,
+			DominantModeHz: modes[0].FreqHz,
 			LobeNumber:     0,
 		}
 	}
@@ -780,7 +856,7 @@ func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string,
 		blim float64
 	}
 
-	for _, mode := range normFP.StructuralModes {
+	for _, mode := range modes {
 		// Series combination of machine structural stiffness and cutter cantilever stiffness.
 		kEff := (mode.StiffnessNPerMM * kTool) / (mode.StiffnessNPerMM + kTool)
 		// Tool compliance shifts effective modal frequency slightly downward.
@@ -858,14 +934,39 @@ func ComputeStabilityLobes(fp MachineFingerprint, tool CutTool, material string,
 	var refRPM float64
 	bestRefDist := math.Inf(1)
 
+	rpmExcitesAvoidHz := func(rpm float64) bool {
+		if len(avoidHz) == 0 || rpm <= 0 {
+			return false
+		}
+		toothHz := rpm * float64(flutes) / 60.0
+		if toothHz <= 0 {
+			return false
+		}
+		for _, hz := range avoidHz {
+			harm := math.Round(hz / toothHz)
+			if harm < 1 {
+				harm = 1
+			}
+			if math.Abs(hz-harm*toothHz)/hz <= 0.08 {
+				return true
+			}
+		}
+		return false
+	}
+
 	for i := range points {
 		points[i].MaxStableDOCMM = math.Round(points[i].MaxStableDOCMM*1000) / 1000
 		points[i].Stable = points[i].MaxStableDOCMM >= targetDOC
 
-		// Prefer highest stable DOC, giving a tiny tie-breaker preference for >= 7000 RPM.
+		// Prefer highest stable DOC, giving a tiny tie-breaker preference for >= 7000 RPM,
+		// and penalizing RPMs whose tooth-passing harmonics fall inside any learned
+		// AvoidChatterHz ±8% band so RecommendedRPM stays consistent with OptimizeGCodeFeeds.
 		score := points[i].MaxStableDOCMM
 		if points[i].RPM >= 7000 {
 			score *= 1.02
+		}
+		if rpmExcitesAvoidHz(points[i].RPM) {
+			score *= 0.45
 		}
 		if score > bestScore {
 			bestScore = score

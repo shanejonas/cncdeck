@@ -254,6 +254,66 @@ func TestComputeStabilityLobesStickoutAndDiameterPhysics(t *testing.T) {
 	}
 }
 
+func TestComputeStabilityLobesWithCalibrationsAppliesKc11AndAvoidChatterHz(t *testing.T) {
+	fp := DefaultMachineFingerprint()
+	tool := CutTool{Number: 32, Kind: "chamfer", DiameterMM: 3.175, Flutes: 2, StickoutMM: 19.0, TipAngleDeg: 90, ToolMaterial: "carbide"}
+	base := ComputeStabilityLobes(fp, tool, "aluminum_6061", 6000, 15000, 250)
+
+	// Pick a frequency that the baseline RecommendedRPM directly excites (an integer harmonic of its tooth-passing freq).
+	baseToothHz := base.RecommendedRPM * float64(tool.Flutes) / 60.0
+	avoidHz := math.Round(baseToothHz * 6.0) // exact 6th tooth-pass harmonic of baseline RPM
+	if avoidHz < 1200 {
+		avoidHz = math.Round(baseToothHz * 10.0)
+	}
+
+	cals := []CuttingCalibration{
+		{
+			ID:                  CalibrationKey("aluminum_6061", ToolSignature(tool)),
+			Material:            "aluminum_6061",
+			ToolSignature:       ToolSignature(tool),
+			ToolFamily:          ToolFamilySignature(tool),
+			ReferenceStickoutMM: 19.0,
+			Kc11Scale:           0.72,
+			AvoidChatterHz:      []float64{avoidHz},
+		},
+	}
+
+	calRep := ComputeStabilityLobesWithCalibrations(fp, tool, "aluminum_6061", 6000, 15000, 250, cals)
+
+	// 1. RecommendedRPM must steer clear of the ±8% tooth-passing harmonic band around avoidHz.
+	calToothHz := calRep.RecommendedRPM * float64(tool.Flutes) / 60.0
+	harm := math.Round(avoidHz / calToothHz)
+	if harm < 1 {
+		harm = 1
+	}
+	if rel := math.Abs(avoidHz-harm*calToothHz) / avoidHz; rel <= 0.08 {
+		t.Fatalf("expected calibrated RecommendedRPM %.0f to avoid %.0f Hz (±8%%), got harmonic %.0f×%.1f Hz (rel=%.3f)",
+			calRep.RecommendedRPM, avoidHz, harm, calToothHz, rel)
+	}
+
+	// 2. Lower Kc11Scale (0.72) must raise average stable DOC when no new avoid mode is added.
+	kcOnly := []CuttingCalibration{
+		{
+			ID:                  CalibrationKey("aluminum_6061", ToolSignature(tool)),
+			Material:            "aluminum_6061",
+			ToolSignature:       ToolSignature(tool),
+			ToolFamily:          ToolFamilySignature(tool),
+			ReferenceStickoutMM: 19.0,
+			Kc11Scale:           0.72,
+		},
+	}
+	kcRep := ComputeStabilityLobesWithCalibrations(fp, tool, "aluminum_6061", 6000, 15000, 250, kcOnly)
+	var baseAvg, kcAvg float64
+	for i := range base.Points {
+		baseAvg += base.Points[i].MaxStableDOCMM
+		kcAvg += kcRep.Points[i].MaxStableDOCMM
+	}
+	if kcAvg <= baseAvg*1.15 {
+		t.Fatalf("expected Kc11Scale=0.72 to raise mean stable DOC significantly, got base=%.3f kc=%.3f",
+			baseAvg/float64(len(base.Points)), kcAvg/float64(len(kcRep.Points)))
+	}
+}
+
 func TestPredictVirtualFAIDeterministicAndPhysicsDriven(t *testing.T) {
 	setup := testSimSetup(80, 60, 20)
 	// Program with heavy slot near (0,0,-2) so deflection is substantial around the bore feature.

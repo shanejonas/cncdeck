@@ -367,3 +367,52 @@ func TestLiveShadowTwinIgnoresSharpToolLighterThanModel(t *testing.T) {
 		t.Fatalf("expected 10%% active cutting load to remain in_sync without air-cut anomaly, got %+v", st)
 	}
 }
+
+func TestLiveShadowTwinIgnoresHighRateBLDCOvershootAfterToolChange(t *testing.T) {
+	twin, cutLine := shadowTestProgramAndTwin(t)
+	t0 := time.Now().UTC()
+
+	// Simulate 10 Hz Carvera Air BLDC spin-up after M6 T32: accelerates through
+	// target RPM (12500) in 0.7 s, overshoots to 13350 while PWM decays 0.90 -> 0.79,
+	// then settles at 12500 RPM / 12.8% load. Must stay clean with 0 divergence.
+	steps := []struct {
+		ms   int
+		rpm  float64
+		pwm  float64
+		load float64
+	}{
+		{0, 9600, 0.900, 95},
+		{100, 10200, 0.900, 95},
+		{200, 10800, 0.900, 95},
+		{300, 11400, 0.897, 94},
+		{400, 11900, 0.889, 92},
+		{500, 12180, 0.874, 86.7},
+		{600, 12315, 0.874, 86.7},
+		{700, 12490, 0.865, 82.1},
+		{800, 12660, 0.855, 76.9},
+		{900, 12850, 0.844, 71.3},
+		{1000, 13020, 0.833, 65.6},
+		{1100, 13200, 0.807, 52.3},
+		{1200, 13350, 0.792, 44.6},
+		{2500, 12500, 0.730, 12.8},
+		{3500, 12500, 0.730, 12.8},
+		{4600, 12500, 0.730, 12.8},
+	}
+	for _, s := range steps {
+		st := twin.Observe(ShadowObservation{
+			At:              t0.Add(time.Duration(s.ms) * time.Millisecond),
+			State:           "Run",
+			LineNumber:      cutLine,
+			ActiveTool:      32,
+			SpindleRPM:      s.rpm,
+			TargetRPM:       12500,
+			SpindlePWM:      f64Ptr(s.pwm),
+			SpindleLoadPct:  f64Ptr(s.load),
+			FeedMMMin:       480,
+			FeedOverridePct: 100,
+		})
+		if st.Status == "divergent" || st.AnomalyCount != 0 {
+			t.Fatalf("unexpected divergence during 10 Hz BLDC spin-up overshoot at +%dms: %+v", s.ms, st)
+		}
+	}
+}
