@@ -167,15 +167,17 @@ func (s *Server) registerPillarTools() {
 
 	s.addTool(
 		"set_media_recording_policy",
-		"Configure automatic per-job webcam MP4 and microphone WAV capture (including spindle-active-only gating, video FPS, and retention cap).",
+		"Configure automatic per-job webcam MP4 and microphone WAV capture (including spindle-active-only gating, video FPS, CRF, bitrate cap, and retention cap).",
 		objSchema(map[string]any{
-			"enabled":             map[string]any{"type": "boolean", "description": "Enable automatic per-job A/V recording."},
-			"record_video":        map[string]any{"type": "boolean", "description": "Record H.264 MP4 from the configured shop camera."},
-			"record_audio":        map[string]any{"type": "boolean", "description": "Record 16 kHz mono WAV from the configured microphone."},
-			"spindle_active_only": map[string]any{"type": "boolean", "description": "Record only while the spindle is running (pauses during tool changes and holds)."},
-			"split_by_operation":  map[string]any{"type": "boolean", "description": "Split multi-operation jobs into separate per-operation MP4 and WAV files under ops/ (default true)."},
-			"video_fps":           map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Target webcam recording framerate (default 12 fps)."},
-			"max_storage_mb":      map[string]any{"type": "integer", "minimum": 100, "maximum": 512000, "description": "Disk cap in MiB before pruning oldest job media directories (default 10240 MiB)."},
+			"enabled":                map[string]any{"type": "boolean", "description": "Enable automatic per-job A/V recording."},
+			"record_video":           map[string]any{"type": "boolean", "description": "Record H.264 MP4 from the configured shop camera."},
+			"record_audio":           map[string]any{"type": "boolean", "description": "Record 16 kHz mono WAV from the configured microphone."},
+			"spindle_active_only":    map[string]any{"type": "boolean", "description": "Record only while the spindle is running (pauses during tool changes and holds)."},
+			"split_by_operation":     map[string]any{"type": "boolean", "description": "Split multi-operation jobs into separate per-operation MP4 and WAV files under ops/ (default true)."},
+			"video_fps":              map[string]any{"type": "integer", "minimum": 1, "maximum": 30, "description": "Target webcam recording framerate (default 12 fps)."},
+			"video_crf":              map[string]any{"type": "integer", "minimum": 16, "maximum": 35, "description": "H.264 Constant Rate Factor quality target (16–35; lower is higher quality, default 26)."},
+			"video_max_bitrate_kbps": map[string]any{"type": "integer", "minimum": 250, "maximum": 20000, "description": "Maximum H.264 video bitrate cap in kbps (250–20000, default 2500)."},
+			"max_storage_mb":         map[string]any{"type": "integer", "minimum": 100, "maximum": 512000, "description": "Disk cap in MiB before pruning oldest job media directories (default 10240 MiB)."},
 		}),
 		func(_ context.Context, raw json.RawMessage) toolCallResult {
 			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
@@ -186,13 +188,15 @@ func (s *Server) registerPillarTools() {
 				cur = carvera.DefaultMediaRecordingPolicy()
 			}
 			var patch struct {
-				Enabled           *bool `json:"enabled"`
-				RecordVideo       *bool `json:"record_video"`
-				RecordAudio       *bool `json:"record_audio"`
-				SpindleActiveOnly *bool `json:"spindle_active_only"`
-				SplitByOperation  *bool `json:"split_by_operation"`
-				VideoFPS          *int  `json:"video_fps"`
-				MaxStorageMB      *int  `json:"max_storage_mb"`
+				Enabled             *bool `json:"enabled"`
+				RecordVideo         *bool `json:"record_video"`
+				RecordAudio         *bool `json:"record_audio"`
+				SpindleActiveOnly   *bool `json:"spindle_active_only"`
+				SplitByOperation    *bool `json:"split_by_operation"`
+				VideoFPS            *int  `json:"video_fps"`
+				VideoCRF            *int  `json:"video_crf"`
+				VideoMaxBitrateKbps *int  `json:"video_max_bitrate_kbps"`
+				MaxStorageMB        *int  `json:"max_storage_mb"`
 			}
 			if err := decodeArgs(raw, &patch); err != nil {
 				return toolErrMsg(err.Error())
@@ -214,6 +218,18 @@ func (s *Server) registerPillarTools() {
 			}
 			if patch.VideoFPS != nil {
 				cur.VideoFPS = *patch.VideoFPS
+			}
+			if patch.VideoCRF != nil {
+				if *patch.VideoCRF < 16 || *patch.VideoCRF > 35 {
+					return toolErrMsg("video_crf must be between 16 and 35")
+				}
+				cur.VideoCRF = *patch.VideoCRF
+			}
+			if patch.VideoMaxBitrateKbps != nil {
+				if *patch.VideoMaxBitrateKbps < 250 || *patch.VideoMaxBitrateKbps > 20000 {
+					return toolErrMsg("video_max_bitrate_kbps must be between 250 and 20000")
+				}
+				cur.VideoMaxBitrateKbps = *patch.VideoMaxBitrateKbps
 			}
 			if patch.MaxStorageMB != nil {
 				cur.MaxStorageMB = *patch.MaxStorageMB
@@ -271,6 +287,47 @@ func (s *Server) registerPillarTools() {
 				out["audio_path"] = audioPath
 			}
 			return toolJSON(out)
+		},
+	)
+
+	s.addTool(
+		"generate_flight_timelapse",
+		"Generate a telemetry-synced H.264 MP4 timelapse from a completed flight recording's recorded video segments (mode: stepdowns or passes).",
+		objSchema(map[string]any{
+			"flight_id": map[string]any{
+				"type":        "string",
+				"description": "Completed flight recording / job ID.",
+			},
+			"mode": map[string]any{
+				"type":        "string",
+				"enum":        []string{"stepdowns", "passes"},
+				"description": "Keyframe selection mode: stepdowns (default) or passes.",
+			},
+		}, "flight_id"),
+		func(ctx context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				FlightID string `json:"flight_id"`
+				Mode     string `json:"mode"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			flightID := strings.TrimSpace(args.FlightID)
+			if flightID == "" {
+				return toolErrMsg("flight_id is required")
+			}
+			mode := strings.TrimSpace(args.Mode)
+			if mode == "" {
+				mode = carvera.TimelapseModeStepdowns
+			}
+			tl, err := s.ctrl.GenerateFlightTimelapse(ctx, flightID, mode)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(tl)
 		},
 	)
 
@@ -1124,6 +1181,10 @@ func (s *Server) registerPillarTools() {
 			"search_mm":      map[string]any{"type": "number"},
 			"feed_mm_min":    map[string]any{"type": "number"},
 			"apply_rotation": map[string]any{"type": "boolean"},
+			"auto_stage": map[string]any{
+				"type":        "boolean",
+				"description": "Automatically transit at safe clearance Z to the stock edge start position before probing (zero-jog workflow).",
+			},
 		}, "edge", "span_mm"),
 		func(ctx context.Context, raw json.RawMessage) toolCallResult {
 			var spec carvera.StockAngleSpec

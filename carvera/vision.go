@@ -33,7 +33,36 @@ const (
 	visionMaxRefIDRunes        = 128
 )
 
-var usbCameraCaptureMu sync.Mutex
+var (
+	usbCameraCaptureMu   sync.Mutex
+	usbCameraLastStopAt  time.Time
+)
+
+func noteUSBCameraStopped() {
+	usbCameraCaptureMu.Lock()
+	usbCameraLastStopAt = time.Now()
+	usbCameraCaptureMu.Unlock()
+}
+
+// isUSBCameraSource reports whether raw parses as a local USB camera backend
+// (avfoundation or v4l2) that cannot be opened concurrently by two processes.
+func isUSBCameraSource(raw string) bool {
+	backend, _, err := ParseCameraSource(raw)
+	return err == nil && (backend == "avfoundation" || backend == "v4l2")
+}
+
+// isValidJPEG verifies both JPEG SOI (0xFF 0xD8) and trailing EOI (0xFF 0xD9)
+// markers so truncated mid-write snapshots are rejected cleanly.
+func isValidJPEG(data []byte) bool {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return false
+	}
+	tailStart := len(data) - 16
+	if tailStart < 2 {
+		tailStart = 2
+	}
+	return bytes.LastIndex(data[tailStart:], []byte{0xFF, 0xD9}) >= 0
+}
 
 // Visual checkpoint lifecycle stages.
 const (
@@ -429,7 +458,7 @@ func runFFmpegCameraFrame(ctx context.Context, ffmpegPath string, args []string)
 	if len(data) > visionMaxImageBytes {
 		return nil, errors.New("camera image exceeds 10 MiB limit")
 	}
-	if len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
+	if !isValidJPEG(data) {
 		return nil, errors.New("camera capture did not produce a valid JPEG image")
 	}
 	return data, nil

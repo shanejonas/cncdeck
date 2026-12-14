@@ -25,9 +25,12 @@ const (
 	flightRecordingMaxSamples    = 1800
 	flightRecordingRawSoftCap    = 36000
 	flightRecordingRawCompactLen = 18000
-	spindleSpinupGrace           = 6 * time.Second
+	spindleSpinupGrace           = 8 * time.Second
 	spindleRingdownSettling      = 9 * time.Second
-	spindleDeadStopGrace         = 2 * time.Second
+	spindleDeadStopGrace         = 4 * time.Second
+	spindleSettledInBandMin      = 2 * time.Second
+	spindleRollingPWMWindow      = 1 * time.Second
+	spindleRollingPWMMaxDelta    = 0.005
 )
 
 // maxSpindlePWM returns the firmware PWM ceiling for the machine model.
@@ -274,7 +277,20 @@ type activeFlightRecording struct {
 	lastParkedAt         time.Time
 	alerts               []WatchdogAlert
 	samples              []TelemetrySample
+	sampleKeepEvery      int
+	sampleStridePos      int
+	lastSample           TelemetrySample
+	hasLastSample        bool
 	acoustics            []AcousticSample
+	acousticKeepEvery    int
+	acousticStridePos    int
+	lastAcoustic         AcousticSample
+	hasLastAcoustic      bool
+}
+
+type pwmHistoryPoint struct {
+	at  time.Time
+	pwm float64
 }
 
 // TelemetryHub holds the in-memory 1,800-sample ring buffer, active job flight
@@ -296,11 +312,14 @@ type TelemetryHub struct {
 	lastState         string
 	lastTargetRPM     float64
 	lastSpindleRPM    float64
+	lastSpindleDriven bool
 	lastSpindlePWM    float64
 	hasLastSpindlePWM bool
 	reachedTarget     bool
 	spinupGraceUntil  time.Time
 	spinupStartedAt   time.Time
+	inBandSince       time.Time
+	pwmHistory        []pwmHistoryPoint
 	spinupSettled     bool
 	pwmBaselineByRPM  map[int]float64
 	active            *activeFlightRecording
@@ -501,19 +520,28 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 		hub.reachedTarget = false
 		hub.spinupGraceUntil = time.Time{}
 		hub.spinupStartedAt = time.Time{}
+		hub.inBandSince = time.Time{}
+		hub.pwmHistory = nil
 		hub.spinupSettled = false
 		hub.hasLastSpindlePWM = false
 	} else {
 		enteredRun := hub.lastState != "Run"
+		spindleJustDriven := !hub.lastSpindleDriven && spindleDriven
 		targetRaised := effectiveTarget > hub.lastTargetRPM+100
 		restartedFromStop := hub.lastSpindleRPM < 500 && sample.SpindleRPM <= 500 && hub.reachedTarget
-		if enteredRun || targetRaised || restartedFromStop {
+		if enteredRun || spindleJustDriven || targetRaised || restartedFromStop {
 			hub.reachedTarget = false
 			hub.spinupGraceUntil = sample.At.Add(spindleSpinupGrace)
+			hub.inBandSince = time.Time{}
+			hub.pwmHistory = nil
 			hub.droopStreak = 0
 			hub.droopLatched = false
-			if withinTargetBand && !(hasPWM && curPWM >= maxPWM-0.02 && hub.lastState != "") {
+			if withinTargetBand && !(hasPWM && curPWM >= maxPWM-0.02 && hub.lastState != "") && !spindleJustDriven {
 				// Synthetic unit tests or mid-cut attaches already at target RPM settle immediately.
+				hub.spinupStartedAt = time.Time{}
+				hub.spinupSettled = true
+			} else if withinTargetBand && hub.lastState == "" && !(hasPWM && curPWM >= maxPWM-0.02) {
+				// First-ever sample already at target RPM (unit test / mid-cut attach).
 				hub.spinupStartedAt = time.Time{}
 				hub.spinupSettled = true
 			} else {
@@ -521,13 +549,52 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 				hub.spinupSettled = false
 			}
 		}
+		if withinTargetBand {
+			if hub.inBandSince.IsZero() {
+				hub.inBandSince = sample.At
+			}
+			if hasPWM {
+				hub.pwmHistory = append(hub.pwmHistory, pwmHistoryPoint{at: sample.At, pwm: curPWM})
+				cutoff := sample.At.Add(-1500 * time.Millisecond)
+				trim := 0
+				for trim < len(hub.pwmHistory)-1 && hub.pwmHistory[trim].at.Before(cutoff) {
+					trim++
+				}
+				if trim > 0 {
+					hub.pwmHistory = append(hub.pwmHistory[:0], hub.pwmHistory[trim:]...)
+				}
+			}
+		} else {
+			hub.inBandSince = time.Time{}
+			hub.pwmHistory = nil
+		}
 		if !hub.spinupSettled {
 			if hub.spinupStartedAt.IsZero() && !withinTargetBand {
 				hub.spinupStartedAt = sample.At
 			}
-			pwmDecaying := hasPWM && hub.hasLastSpindlePWM && curPWM < hub.lastSpindlePWM-0.002
 			elapsedSettled := hub.spinupStartedAt.IsZero() || sample.At.IsZero() || sample.At.Sub(hub.spinupStartedAt) >= spindleRingdownSettling
-			if withinTargetBand && (!pwmDecaying || elapsedSettled) {
+			inBandSustained := !hub.inBandSince.IsZero() && sample.At.Sub(hub.inBandSince) >= spindleSettledInBandMin
+			pwmStable := true
+			if hasPWM {
+				pwmStable = false
+				if len(hub.pwmHistory) >= 2 {
+					// Compare current PWM against the sample ~1 s earlier in the rolling history
+					// so quantized 50 ms plateaus during BLDC ring-down do not prematurely settle.
+					refIdx := -1
+					refCutoff := sample.At.Add(-spindleRollingPWMWindow)
+					for idx := len(hub.pwmHistory) - 2; idx >= 0; idx-- {
+						if !hub.pwmHistory[idx].at.After(refCutoff) {
+							refIdx = idx
+							break
+						}
+					}
+					if refIdx >= 0 {
+						rollingDelta := math.Abs(curPWM - hub.pwmHistory[refIdx].pwm)
+						pwmStable = rollingDelta < spindleRollingPWMMaxDelta
+					}
+				}
+			}
+			if withinTargetBand && ((inBandSustained && pwmStable) || elapsedSettled) {
 				hub.spinupSettled = true
 			}
 		}
@@ -538,14 +605,16 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	accelerating := sample.SpindleRPM > hub.lastSpindleRPM+50
 	nearTarget := effectiveTarget >= 1000 && sample.SpindleRPM >= effectiveTarget*0.92
 	overshoot := effectiveTarget >= 1000 && sample.SpindleRPM > effectiveTarget*1.03
-	deadStopEnergizing := sample.SpindleRPM < 500 && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil.Add(-(spindleSpinupGrace - spindleDeadStopGrace)))
+	deadStopWindow := !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil.Add(-(spindleSpinupGrace - spindleDeadStopGrace)))
+	deadStopEnergizing := sample.SpindleRPM < 500 && (deadStopWindow || (hasPWM && curPWM > 0.20))
 	inSpinupGrace := !hub.reachedTarget && !hub.spinupGraceUntil.IsZero() && sample.At.Before(hub.spinupGraceUntil) && (deadStopEnergizing || accelerating)
 	spinupSurge := !nearTarget && (inSpinupGrace || accelerating)
 	steadyCuttingSpindle := sample.State == "Run" && spindleDriven && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge && !overshoot && hub.spinupSettled && (hub.reachedTarget || nearTarget)
 
-	// Track per-RPM-band no-load PWM baseline and derive DeltaPWM + SpindleLoadPct
-	// from remaining ESC PWM headroom: Load% = clamp((PWM - BasePWM) / (maxPWM - BasePWM) * 100, 0, 100).
-	if hasPWM && effectiveTarget >= 1000 && sample.SpindleRPM >= 500 && !spinupSurge {
+	// Track per-RPM-band no-load PWM baseline (gated on steadyCuttingSpindle) and derive
+	// DeltaPWM + SpindleLoadPct from remaining ESC PWM headroom:
+	// Load% = clamp((PWM - BasePWM) / (maxPWM - BasePWM) * 100, 0, 100).
+	if hasPWM && steadyCuttingSpindle {
 		band := int(math.Round(effectiveTarget/500.0)) * 500
 		if hub.pwmBaselineByRPM == nil {
 			hub.pwmBaselineByRPM = map[int]float64{}
@@ -613,16 +682,26 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 			if steadyCuttingSpindle && sample.SpindleLoadPct != nil && finite(*sample.SpindleLoadPct) && *sample.SpindleLoadPct > rec.peakLoadPct {
 				rec.peakLoadPct = *sample.SpindleLoadPct
 			}
-			if sample.State == "Run" && spindleDriven && sample.TargetRPM > 0 && hub.reachedTarget {
+			if steadyCuttingSpindle {
 				if !rec.hasLoadSample || sample.SpindleRPM < rec.minRPMUnderLoad {
 					rec.minRPMUnderLoad = sample.SpindleRPM
 					rec.hasLoadSample = true
 				}
 			}
-			rec.samples = append(rec.samples, cloneTelemetrySample(sample))
-			if len(rec.samples) >= flightRecordingRawSoftCap {
-				rec.samples = decimateSamples(rec.samples, flightRecordingRawCompactLen)
+			cpSample := cloneTelemetrySample(sample)
+			rec.lastSample = cpSample
+			rec.hasLastSample = true
+			if rec.sampleKeepEvery <= 1 || rec.sampleStridePos%rec.sampleKeepEvery == 0 {
+				rec.samples = append(rec.samples, cpSample)
+				if len(rec.samples) >= flightRecordingRawSoftCap {
+					rec.samples = compactSamplesHalve(rec.samples)
+					if rec.sampleKeepEvery < 1 {
+						rec.sampleKeepEvery = 1
+					}
+					rec.sampleKeepEvery *= 2
+				}
 			}
+			rec.sampleStridePos++
 		}
 	}
 
@@ -685,6 +764,7 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	hub.lastState = sample.State
 	hub.lastTargetRPM = effectiveTarget
 	hub.lastSpindleRPM = sample.SpindleRPM
+	hub.lastSpindleDriven = spindleDriven
 	if hasPWM {
 		hub.lastSpindlePWM = curPWM
 		hub.hasLastSpindlePWM = true
@@ -881,21 +961,27 @@ func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA2
 	hub.recordingSeq++
 	seq := hub.recordingSeq
 	hub.active = &activeFlightRecording{
-		seq:           seq,
-		jobID:         jobID,
-		jobName:       jobName,
-		programSHA256: strings.TrimSpace(programSHA256),
-		material:      strings.TrimSpace(material),
-		toolsSnapshot: toolsCopy,
-		startedAt:     time.Now().UTC(),
-		alerts:        []WatchdogAlert{},
-		samples:       []TelemetrySample{},
-		acoustics:     []AcousticSample{},
+		seq:               seq,
+		jobID:             jobID,
+		jobName:           jobName,
+		programSHA256:     strings.TrimSpace(programSHA256),
+		material:          strings.TrimSpace(material),
+		toolsSnapshot:     toolsCopy,
+		startedAt:         time.Now().UTC(),
+		alerts:            []WatchdogAlert{},
+		samples:           []TelemetrySample{},
+		sampleKeepEvery:   1,
+		acoustics:         []AcousticSample{},
+		acousticKeepEvery: 1,
 	}
+	hub.pwmBaselineByRPM = map[int]float64{}
 	hub.shadow = nil
 	hub.shadowLastStatus = ""
 	hub.shadowLastAlertAt = time.Time{}
 	hub.mu.Unlock()
+	if c.audio != nil {
+		c.audio.resetDSPBaseline()
+	}
 	if c.media != nil {
 		c.media.onJobBegin(jobID, jobName, strings.TrimSpace(programSHA256))
 	}
@@ -951,10 +1037,19 @@ func (c *Controller) RecordAcousticSample(sample AcousticSample) {
 	if sample.NudgeCount > rec.autoNudgeCount {
 		rec.autoNudgeCount = sample.NudgeCount
 	}
-	rec.acoustics = append(rec.acoustics, sample)
-	if len(rec.acoustics) >= flightRecordingRawSoftCap {
-		rec.acoustics = decimateAcousticSamples(rec.acoustics, flightRecordingRawCompactLen)
+	rec.lastAcoustic = sample
+	rec.hasLastAcoustic = true
+	if rec.acousticKeepEvery <= 1 || rec.acousticStridePos%rec.acousticKeepEvery == 0 {
+		rec.acoustics = append(rec.acoustics, sample)
+		if len(rec.acoustics) >= flightRecordingRawSoftCap {
+			rec.acoustics = compactAcousticSamplesHalve(rec.acoustics)
+			if rec.acousticKeepEvery < 1 {
+				rec.acousticKeepEvery = 1
+			}
+			rec.acousticKeepEvery *= 2
+		}
 	}
+	rec.acousticStridePos++
 }
 
 // FinishFlightRecording finalizes the active recording for jobID, decimates
@@ -985,6 +1080,14 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 	for i, a := range active.alerts {
 		alerts[i] = cloneWatchdogAlert(a)
 	}
+	rawSamples := active.samples
+	if active.hasLastSample && (len(rawSamples) == 0 || !rawSamples[len(rawSamples)-1].At.Equal(active.lastSample.At)) {
+		rawSamples = append(rawSamples, active.lastSample)
+	}
+	rawAcoustics := active.acoustics
+	if active.hasLastAcoustic && (len(rawAcoustics) == 0 || !rawAcoustics[len(rawAcoustics)-1].At.Equal(active.lastAcoustic.At)) {
+		rawAcoustics = append(rawAcoustics, active.lastAcoustic)
+	}
 	rec := FlightRecording{
 		JobID:             active.jobID,
 		JobName:           active.jobName,
@@ -1006,8 +1109,8 @@ func (c *Controller) FinishFlightRecording(jobID string) (FlightRecording, error
 		ChatterSeconds:    math.Round(active.chatterSeconds*10) / 10,
 		AutoNudgeCount:    active.autoNudgeCount,
 		Alerts:            alerts,
-		Samples:           decimateSamples(active.samples, flightRecordingMaxSamples),
-		AcousticSamples:   decimateAcousticSamples(active.acoustics, flightRecordingMaxSamples),
+		Samples:           decimateSamples(rawSamples, flightRecordingMaxSamples),
+		AcousticSamples:   decimateAcousticSamples(rawAcoustics, flightRecordingMaxSamples),
 	}
 
 	payload, err := json.Marshal(rec)
@@ -1180,6 +1283,30 @@ func decodeFlightRecording(r Record) (FlightRecording, error) {
 		rec.Samples = []TelemetrySample{}
 	}
 	return rec, nil
+}
+
+// compactSamplesHalve keeps every even-indexed sample (0, 2, 4, ...) so
+// power-of-2 stride admission keeps uniform temporal density across long jobs.
+func compactSamplesHalve(samples []TelemetrySample) []TelemetrySample {
+	if len(samples) <= 1 {
+		return samples
+	}
+	out := make([]TelemetrySample, 0, (len(samples)+1)/2)
+	for i := 0; i < len(samples); i += 2 {
+		out = append(out, samples[i])
+	}
+	return out
+}
+
+func compactAcousticSamplesHalve(samples []AcousticSample) []AcousticSample {
+	if len(samples) <= 1 {
+		return samples
+	}
+	out := make([]AcousticSample, 0, (len(samples)+1)/2)
+	for i := 0; i < len(samples); i += 2 {
+		out = append(out, samples[i])
+	}
+	return out
 }
 
 func decimateSamples(samples []TelemetrySample, maxSamples int) []TelemetrySample {

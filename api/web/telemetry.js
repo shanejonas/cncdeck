@@ -1029,9 +1029,10 @@ function resolveReplayAcousticContext(selectedRec, activeSeg, toolLibrary) {
   return { rpm, flutes, toothHz, peakChatterHz, peakChatterIndex };
 }
 
-function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, toolLibrary = [], audioFilter = 'raw', audioNoiseReductionDB = null) {
+function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, toolLibrary = [], audioFilter = 'raw', audioNoiseReductionDB = null, timelapseOpts = null) {
   const media = selectedRec?.media;
-  if (!media || (!(media.video_bytes > 0) && !(media.audio_bytes > 0))) return '';
+  const timelapses = Array.isArray(media?.timelapses) ? media.timelapses : [];
+  if (!media || (!(media.video_bytes > 0) && !(media.audio_bytes > 0) && !timelapses.length)) return '';
   const jobId = encodeURIComponent(selectedRec.job_id);
   const segs = Array.isArray(media.segments) ? media.segments : [];
   const isSplit = !!media.split_by_operation && segs.length > 1;
@@ -1042,12 +1043,22 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
   const segQuery = isSplit ? `?seg=${encodeURIComponent(activeSegIdx)}` : '';
   const hasVid = isSplit ? !!(activeSeg?.video_bytes > 0) : !!(media.video_bytes > 0);
   const hasAud = isSplit ? !!(activeSeg?.audio_bytes > 0) : !!(media.audio_bytes > 0);
+  const hasAnyVideo = !!(media.video_bytes > 0) || segs.some(s => (s.video_bytes > 0) || /\.mp4$/i.test(String(s.video_file || '')));
+  const tlMode = timelapseOpts?.mode === 'passes' ? 'passes' : 'stepdowns';
+  const tlGenerating = !!timelapseOpts?.generating;
+  const tlGeneratingOther = !!timelapseOpts?.generatingOther;
+  const tlVersion = Number(timelapseOpts?.version) || 0;
+  const activeTlFile = timelapseOpts?.activeFile || '';
+  const explicitTl = activeTlFile ? (timelapses.find(t => t.file === activeTlFile) || null) : null;
+  const activeTl = explicitTl || ((!hasVid && !hasAud && timelapses.length) ? timelapses[0] : null);
   const isSpindle = audioFilter === 'spindle';
   const filterSuffix = segQuery ? '&filter=spindle' : '?filter=spindle';
   const rawVidUrl = `/telemetry/recordings/${jobId}/video${segQuery}`;
   const rawAudUrl = `/telemetry/recordings/${jobId}/audio${segQuery}`;
   const vidUrl = isSpindle ? `${rawVidUrl}${filterSuffix}` : rawVidUrl;
   const audUrl = isSpindle ? `${rawAudUrl}${filterSuffix}` : rawAudUrl;
+  const tlBust = activeTl ? (activeTl.generated_at ? `?v=${encodeURIComponent(activeTl.generated_at)}` : (tlVersion ? `?v=${tlVersion}` : '')) : '';
+  const tlUrl = activeTl ? `/flights/${jobId}/media/timelapse/${encodeURIComponent(activeTl.file)}${tlBust}` : '';
   const ac = resolveReplayAcousticContext(selectedRec, activeSeg, toolLibrary);
 
   const badges = [];
@@ -1077,13 +1088,17 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
     : '';
 
   const useBlobFetch = useAuthBlob || isSpindle;
-  const mediaElement = hasVid
-    ? `<video id="flight-media-player" class="flight-video-player" controls preload="metadata" data-raw-src="${esc(rawVidUrl)}" ${useBlobFetch ? `data-auth-src="${esc(vidUrl)}"` : `src="${esc(vidUrl)}"`}></video>`
-    : `<audio id="flight-media-player" class="flight-audio-player" controls preload="metadata" data-raw-src="${esc(rawAudUrl)}" ${useBlobFetch ? `data-auth-src="${esc(audUrl)}"` : `src="${esc(audUrl)}"`}></audio>`;
+  const mediaElement = activeTl
+    ? `<video id="flight-media-player" class="flight-video-player" controls preload="metadata" data-timelapse-file="${esc(activeTl.file)}" ${useAuthBlob ? `data-auth-src="${esc(tlUrl)}"` : `src="${esc(tlUrl)}"`}></video>`
+    : hasVid
+      ? `<video id="flight-media-player" class="flight-video-player" controls preload="metadata" data-raw-src="${esc(rawVidUrl)}" ${useBlobFetch ? `data-auth-src="${esc(vidUrl)}"` : `src="${esc(vidUrl)}"`}></video>`
+      : `<audio id="flight-media-player" class="flight-audio-player" controls preload="metadata" data-raw-src="${esc(rawAudUrl)}" ${useBlobFetch ? `data-auth-src="${esc(audUrl)}"` : `src="${esc(audUrl)}"`}></audio>`;
 
-  const playerLabel = hasVid
-    ? `Webcam + mic video${activeSeg?.video_file ? ` · <span class="mono">${esc(activeSeg.video_file)}</span>` : ''}`
-    : `Microphone audio${activeSeg?.audio_file ? ` · <span class="mono">${esc(activeSeg.audio_file)}</span>` : ''}`;
+  const playerLabel = activeTl
+    ? `Timelapse preview · ${esc(activeTl.name || (activeTl.mode === 'passes' ? 'Passes timelapse' : 'Stepdowns timelapse'))} · <span class="mono">${esc(activeTl.file)}</span>`
+    : hasVid
+      ? `Webcam + mic video${activeSeg?.video_file ? ` · <span class="mono">${esc(activeSeg.video_file)}</span>` : ''}`
+      : `Microphone audio${activeSeg?.audio_file ? ` · <span class="mono">${esc(activeSeg.audio_file)}</span>` : ''}`;
 
   let nrCls = 'badge good mono no-wrap';
   let nrText = '';
@@ -1100,7 +1115,7 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
       nrText = 'Filtered audio';
     }
   }
-  const audioToggle = hasAud
+  const audioToggle = hasAud && !activeTl
     ? `<div class="flight-audio-filter-group">
         <div class="flight-audio-toggle" role="group" aria-label="Replay audio filter">
           <button type="button" class="quiet${!isSpindle ? ' is-active' : ''}" data-action="set-replay-audio-filter" data-filter="raw" aria-pressed="${!isSpindle ? 'true' : 'false'}">Audio (Raw)</button>
@@ -1119,6 +1134,42 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
     ? `<div class="flight-media-controls">${opSelector}${audioToggle}${downloadButtons ? `<div class="actions">${downloadButtons}</div>` : ''}</div>`
     : '';
 
+  const hasCutMedia = hasVid || hasAud;
+  const backLabel = hasVid ? 'Back to cut video' : 'Back to cut audio';
+  const timelapseItems = timelapses.length
+    ? `<div class="flight-timelapse-list">${timelapses.map(tl => {
+        const isViewing = !!(activeTl && activeTl.file === tl.file);
+        const meta = [];
+        if (Number.isFinite(tl.frame_count) && tl.frame_count > 0) meta.push(`${tl.frame_count}f`);
+        if (Number.isFinite(tl.size_bytes) && tl.size_bytes > 0) meta.push(formatMediaBytes(tl.size_bytes));
+        const label = `${tl.name || (tl.mode === 'passes' ? 'Passes' : 'Stepdowns')}${meta.length ? ` (${meta.join(' · ')})` : ''}`;
+        const viewBtn = (isViewing && !hasCutMedia)
+          ? ''
+          : `<button type="button" class="quiet${isViewing ? ' is-active' : ''}" data-action="preview-flight-timelapse" data-job-id="${esc(selectedRec.job_id)}" data-file="${esc(tl.file)}" aria-pressed="${isViewing ? 'true' : 'false'}">${isViewing ? backLabel : 'View'}</button>`;
+        return `<div class="flight-timelapse-item">
+          <span class="badge neutral mono no-wrap">${esc(label)}</span>
+          ${viewBtn}
+          <button type="button" class="quiet" data-action="download-flight-timelapse" data-job-id="${esc(selectedRec.job_id)}" data-file="${esc(tl.file)}">Download</button>
+        </div>`;
+      }).join('')}</div>`
+    : '';
+
+  const tlBtnDisabled = tlGenerating || tlGeneratingOther;
+  const tlBtnLabel = tlGenerating ? 'Generating timelapse…' : tlGeneratingOther ? 'Timelapse busy…' : 'Generate timelapse';
+  const timelapseRow = (hasAnyVideo || timelapses.length)
+    ? `<div id="flight-timelapse-bar" class="flight-timelapse-bar">
+        ${hasAnyVideo ? `<div class="flight-timelapse-controls">
+          <label for="flight-timelapse-mode" class="fine">Timelapse</label>
+          <select id="flight-timelapse-mode" aria-label="Timelapse mode">
+            <option value="stepdowns"${tlMode === 'stepdowns' ? ' selected' : ''}>Stepdowns</option>
+            <option value="passes"${tlMode === 'passes' ? ' selected' : ''}>Passes</option>
+          </select>
+          <button type="button" class="secondary" data-action="generate-flight-timelapse" data-job-id="${esc(selectedRec.job_id)}" ${tlBtnDisabled ? 'disabled' : ''}>${tlBtnLabel}</button>
+        </div>` : ''}
+        ${timelapseItems}
+      </div>`
+    : '';
+
   return `<div class="flight-media-box section-space" id="flight-media-panel">
     <div class="flight-media-head">
       <div>
@@ -1130,6 +1181,7 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
       </div>
     </div>
     ${controlsRow}
+    ${timelapseRow}
     <div class="flight-media-grid">
       <div class="flight-media-card">
         <span class="fine">${playerLabel}</span>
@@ -1137,14 +1189,16 @@ function recordedMediaMarkup(selectedRec, selectedSeg = 0, useAuthBlob = false, 
       </div>
       <div class="flight-media-card flight-fft-card">
         <div class="flight-fft-head">
-          <span class="fine">Synchronized FFT (0–4000 Hz)</span>
+          <span class="fine">${activeTl ? 'Synchronized FFT (cut audio only)' : 'Synchronized FFT (0–4000 Hz)'}</span>
           <div class="flight-fft-pills">
             <span class="badge neutral mono no-wrap" id="flight-fft-tooth">fₜ ${Math.round(ac.toothHz)} Hz</span>
             <span class="badge neutral mono no-wrap" id="flight-fft-peak">${ac.peakChatterHz ? `Chatter ${Math.round(ac.peakChatterHz)} Hz` : 'Peak —'}</span>
             <span class="badge neutral mono no-wrap" id="flight-fft-rms">RMS —</span>
           </div>
         </div>
-        <canvas id="flight-fft-canvas" class="flight-fft-canvas" width="560" height="240" data-rpm="${esc(ac.rpm)}" data-flutes="${esc(ac.flutes)}" data-tooth-hz="${esc(ac.toothHz.toFixed(1))}" data-chatter-hz="${esc(ac.peakChatterHz.toFixed(1))}" data-chatter-index="${esc(ac.peakChatterIndex.toFixed(1))}"></canvas>
+        ${activeTl
+          ? '<p class="fine">Silent timelapse preview — return to cut video or audio for synchronized FFT playback.</p>'
+          : `<canvas id="flight-fft-canvas" class="flight-fft-canvas" width="560" height="240" data-rpm="${esc(ac.rpm)}" data-flutes="${esc(ac.flutes)}" data-tooth-hz="${esc(ac.toothHz.toFixed(1))}" data-chatter-hz="${esc(ac.peakChatterHz.toFixed(1))}" data-chatter-index="${esc(ac.peakChatterIndex.toFixed(1))}"></canvas>`}
       </div>
     </div>
   </div>`;
@@ -1381,6 +1435,7 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
 
   const timeline = buildReplayTimeline(selectedRec, selectedMediaSeg);
   const player = panel.querySelector('#flight-media-player');
+  const isTimelapsePlayer = !!player?.dataset?.timelapseFile;
   const chartWraps = Array.from(panel.querySelectorAll('.tele-svg-wrap[data-replay-chart]'));
   const readoutEl = panel.querySelector('#replay-scrub-readout');
 
@@ -1624,14 +1679,14 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
   };
 
   const syncFromVideo = () => {
-    if (!player || dragging || performance.now() < ignoreVideoUntil) return;
+    if (!player || isTimelapsePlayer || dragging || performance.now() < ignoreVideoUntil) return;
     const frac = videoTimeToChartFrac(player.currentTime || 0);
     renderScrubAtFrac(frac);
   };
 
   const seekVideoFromChart = (frac, allowSegmentSwitch) => {
     const target = chartFracToMediaTarget(frac);
-    if (!player || target.kind === 'none') {
+    if (!player || isTimelapsePlayer || target.kind === 'none') {
       renderScrubAtFrac(frac);
       return;
     }
@@ -1740,7 +1795,7 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
     }
   };
 
-  if (player) {
+  if (player && !isTimelapsePlayer) {
     const onReady = () => {
       if (pendingSeek && !applyPendingDone) {
         applyPendingSeek();
@@ -1766,13 +1821,13 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
   }
 
   // Initial scrub placement: align to pending seek or active clip start.
-  if (pendingSeek && player) {
+  if (pendingSeek && player && !isTimelapsePlayer) {
     renderScrubAtFrac(videoTimeToChartFrac(Number(pendingSeek.sec) || 0));
   } else {
     renderScrubAtFrac(currentFrac);
   }
 
-  const disposeFFT = attachReplayFFTMonitor(panel, syncFromVideo);
+  const disposeFFT = isTimelapsePlayer ? () => {} : attachReplayFFTMonitor(panel, syncFromVideo);
 
   return () => {
     disposeFFT();
@@ -1780,7 +1835,7 @@ export function attachReplayControllers(root = document, selectedRec = null, opt
   };
 }
 
-export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null, selectedMediaSeg = 0, useAuthBlob = false, toolLibrary = [], appliedCalibrations = null, savedCalCount = null, audioFilter = 'raw', audioNoiseReductionDB = null }) {
+export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport = null, selectedMediaSeg = 0, useAuthBlob = false, toolLibrary = [], appliedCalibrations = null, savedCalCount = null, audioFilter = 'raw', audioNoiseReductionDB = null, timelapseMode = 'stepdowns', generatingTimelapse = false, generatingTimelapseOther = false, activeTimelapseFile = '', timelapseVersion = 0 }) {
   if (!selectedRec) return '';
   const recSamples = Array.isArray(selectedRec.samples) ? selectedRec.samples : [];
   const recAlerts = Array.isArray(selectedRec.alerts) ? selectedRec.alerts : [];
@@ -1792,7 +1847,8 @@ export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport 
       ? ` · Peak ΔPWM +${(selectedRec.peak_delta_pwm * 100).toFixed(0)}%`
       : '');
   const activeReport = postRunReport && postRunReport.job_id === selectedRec.job_id ? postRunReport : null;
-  const scrubHint = replayTimeline.hasMedia
+  const showingTimelapse = !!activeTimelapseFile || (!replayTimeline.hasMedia && Array.isArray(selectedRec?.media?.timelapses) && selectedRec.media.timelapses.length > 0);
+  const scrubHint = replayTimeline.hasMedia && !showingTimelapse
     ? 'Click or drag any chart to scrub telemetry and seek video'
     : 'Click or drag any chart to inspect telemetry across the run';
   return `<div class="tele-replay-box section-space" id="tele-replay-panel">
@@ -1808,7 +1864,7 @@ export function flightReplayMarkup(selectedRec, wd, { date, time, postRunReport 
       </div>
     </div>
     ${recSamples.length ? `<div class="tele-replay-scrubbar"><span class="fine">${esc(scrubHint)}</span><span class="badge neutral mono no-wrap" id="replay-scrub-readout">—</span></div>${telemetryChartsMarkup(replayState, 'replay', replayTimeline)}` : '<p class="fine">No per-sample telemetry points saved in this recording.</p>'}
-    ${recordedMediaMarkup(selectedRec, selectedMediaSeg, useAuthBlob, toolLibrary, audioFilter, audioNoiseReductionDB)}
+    ${recordedMediaMarkup(selectedRec, selectedMediaSeg, useAuthBlob, toolLibrary, audioFilter, audioNoiseReductionDB, { mode: timelapseMode, generating: generatingTimelapse, generatingOther: generatingTimelapseOther, activeFile: activeTimelapseFile, version: timelapseVersion })}
     ${activeReport ? postRunScorecardMarkup(activeReport, { appliedCalibrations, savedCalCount, acousticSamples: selectedRec.acoustic_samples || [] }) : ''}
     ${recAlerts.length ? `<div class="section-space">${telemetryAlertsMarkup(replayState, time, 'Recorded flight watchdog alerts')}</div>` : ''}
   </div>`;

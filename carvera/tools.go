@@ -67,8 +67,18 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 	}
 	if start.Report != nil {
 		st := start.Report.State
-		sdActiveRun := st == "Run" && ((len(start.Report.Feed) > 0 && start.Report.Feed[0] > 0) || (len(start.Report.Progress) >= 4 && start.Report.Progress[3] == 1))
-		if st == "Tool" || st == "Alarm" || sdActiveRun {
+		if st == "Run" {
+			c.mu.Lock()
+			playing := c.jobPlaying
+			toolChanging := c.toolChangeRunning
+			c.mu.Unlock()
+			feedMoving := len(start.Report.Feed) > 0 && start.Report.Feed[0] > 0
+			sdPlaying := len(start.Report.Progress) >= 4 && start.Report.Progress[3] == 1
+			spindleRunning := len(start.Report.Spindle) > 0 && start.Report.Spindle[0] > 0
+			if toolChanging || playing || feedMoving || sdPlaying || !spindleRunning {
+				return r, fmt.Errorf("tool inspection requires Idle state (machine is %s)", st)
+			}
+		} else if st != "Idle" {
 			return r, fmt.Errorf("tool inspection requires Idle state (machine is %s)", st)
 		}
 	}
@@ -79,7 +89,8 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 	if !strings.HasPrefix(r.Identity["model"], "CA1,") || !communityProfile(r.Identity["version"]) {
 		return r, errors.New("tool inspection supports CA1 community 2.2.0c")
 	}
-	for attempt := 0; attempt < 2; attempt++ {
+	modalDelays := []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, 500 * time.Millisecond}
+	for attempt := 0; attempt < len(modalDelays)+1; attempt++ {
 		modal, err := c.inspectionText(ctx, queryModal)
 		if err != nil {
 			return r, err
@@ -111,18 +122,18 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 		if r.Units != "" && r.CoordinateSystem != "" {
 			break
 		}
-		if attempt == 0 {
+		if attempt < len(modalDelays) {
 			// Carvera occasionally returns an empty/partial $G reply right as
-			// $H or M6 finishes; retry once after a short settle pause.
+			// $H or M6 finishes; retry with stepped settle pauses.
 			select {
 			case <-ctx.Done():
 				return r, ctx.Err()
-			case <-time.After(150 * time.Millisecond):
+			case <-time.After(modalDelays[attempt]):
 			}
 		}
 	}
 	if r.Units == "" || r.CoordinateSystem == "" {
-		return r, errors.New("modal report lacks units or coordinate system")
+		return r, errors.New("Controller did not finish reporting active units and coordinate system ($G); wait a moment and retry.")
 	}
 	c.setActiveWCS(r.CoordinateSystem)
 	offsets, err := c.inspectionText(ctx, queryOffsets)
@@ -152,6 +163,9 @@ func (c *Controller) inspectTools(ctx context.Context) (ToolInspection, error) {
 	r.Status, err = c.Refresh(ctx)
 	if err != nil {
 		return r, err
+	}
+	if r.Diagnostic.EXT != nil {
+		vacuumRuntimeFor(c).setLastEXT(r.Diagnostic.EXT, r.Status.Generation)
 	}
 	if r.Status.Generation != start.Generation {
 		return r, ErrDisconnected
@@ -336,33 +350,33 @@ func (c *Controller) CheckTools(ctx context.Context, q ToolCheckSpec) (ToolCheck
 		return r, err
 	}
 	if q.ExpectedTool == nil {
-		r.Problems = append(r.Problems, "expected tool was not supplied")
+		r.Problems = append(r.Problems, "Expected tool was not supplied.")
 	} else if t.ActiveTool == nil || *t.ActiveTool != *q.ExpectedTool {
-		r.Problems = append(r.Problems, "active tool differs from expected tool")
+		r.Problems = append(r.Problems, "Active tool differs from expected tool.")
 	}
 	if t.TLOConsistent == nil || !*t.TLOConsistent {
-		r.Problems = append(r.Problems, "status and coordinate TLO reports disagree or are incomplete")
+		r.Problems = append(r.Problems, "Status and coordinate TLO reports disagree or are incomplete.")
 	}
 	if q.ExpectedTLO != nil && (t.StatusTLO == nil || math.Abs(*q.ExpectedTLO-*t.StatusTLO) > q.Tolerance) {
-		r.Problems = append(r.Problems, "TLO differs from expected value")
+		r.Problems = append(r.Problems, "TLO differs from expected value.")
 	}
 	if q.ProbeType != "" {
 		if q.ProbeType == "wireless-probe" && (q.ExpectedTool == nil || (*q.ExpectedTool != 9999 && *q.ExpectedTool < 999990)) {
-			r.Problems = append(r.Problems, "wireless probe requires tool 9999 or 999990–999999; no tool selection was sent")
+			r.Problems = append(r.Problems, "Wireless probe requires tool 9999 or 999990–999999; no tool selection was sent.")
 		}
 		if t.Diagnostic.ProbeTriggered == nil || *t.Diagnostic.ProbeTriggered {
-			r.Problems = append(r.Problems, "probe input is triggered or unknown")
+			r.Problems = append(r.Problems, "Probe input is triggered or unknown.")
 		}
 		if t.Diagnostic.CalibrationTriggered == nil || *t.Diagnostic.CalibrationTriggered {
-			r.Problems = append(r.Problems, "tool-setter input is triggered or unknown")
+			r.Problems = append(r.Problems, "Tool-setter input is triggered or unknown.")
 		}
 		if check, err := c.verifiedInput("probe", t.Identity); err != nil {
-			r.Problems = append(r.Problems, "manual probe release/contact/release check has not been verified for this profile")
+			r.Problems = append(r.Problems, "Manual probe release/contact/release check has not been verified for this profile.")
 		} else if t.Status.Report == nil || !slices.Equal(check.Tool, t.Status.Report.Tool) {
-			r.Problems = append(r.Problems, "tool or TLO changed since the manual probe check; repeat the input check")
+			r.Problems = append(r.Problems, "Tool or TLO changed since the manual probe check; repeat the input check.")
 		}
 		if t.Status.Report == nil || t.Status.Report.State != "Idle" || len(t.Status.Report.Spindle) == 0 || t.Status.Report.Spindle[0] != 0 || t.Diagnostic.SpindleOn == nil || *t.Diagnostic.SpindleOn || t.Diagnostic.LaserOn == nil || *t.Diagnostic.LaserOn {
-			r.Problems = append(r.Problems, "machine must be Idle with spindle and laser off")
+			r.Problems = append(r.Problems, "Machine must be Idle with spindle and laser off.")
 		}
 	}
 	r.Passed = len(r.Problems) == 0

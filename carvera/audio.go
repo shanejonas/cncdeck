@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,16 +30,21 @@ const (
 	audioMinDecibels      = -95.0
 	audioMaxDecibels      = -15.0
 	audioSmoothingAlpha   = 0.68
-	audioChatterMinHz     = 400.0
-	audioChatterMaxHz     = 3500.0
-	audioHarmonicWindowHz = 55.0
-	audioDefaultRPM       = 12000.0
-	audioDefaultFlutes    = 2
-	audioDefaultThreshold = 62.0
-	audioDefaultSustain   = 1500 * time.Millisecond
-	audioDefaultCooldown  = 8 * time.Second
-	audioMaxWAVBytes      = 64 * 1024 * 1024
-	audioDeviceCacheTTL   = 5 * time.Second
+	audioChatterMinHz          = 400.0
+	audioChatterMaxHz          = 3500.0
+	audioHarmonicMinHz         = 120.0
+	audioHarmonicWindowHz      = 55.0
+	audioHighHarmonicWindowHz  = 20.0
+	audioDefaultRPM            = 12000.0
+	audioDefaultFlutes         = 2
+	audioDefaultThreshold      = 62.0
+	audioDefaultSustain        = 1500 * time.Millisecond
+	audioDefaultCooldown       = 8 * time.Second
+	audioMaxWAVBytes           = 256 * 1024 * 1024
+	audioDeviceCacheTTL        = 5 * time.Second
+	audioOverloadDroopFrames   = 8
+	audioOverloadCorrobFrames  = 3
+	audioBaselineIdleReset     = 10 * time.Second
 )
 
 // AudioDevice describes a capture input source usable by the daemon chatter monitor.
@@ -224,12 +231,64 @@ func computeClipPct(samples []float64) float64 {
 	return math.Round((float64(clipped)/float64(len(samples)))*10000) / 100
 }
 
+func localBinPeak(mags []float64, center, radius int) float64 {
+	if center < 1 || center >= len(mags) {
+		return 0
+	}
+	lo := center - radius
+	if lo < 1 {
+		lo = 1
+	}
+	hi := center + radius
+	if hi >= len(mags) {
+		hi = len(mags) - 1
+	}
+	best := 0.0
+	for i := lo; i <= hi; i++ {
+		if mags[i] > best {
+			best = mags[i]
+		}
+	}
+	return best
+}
+
+func localBandMedian(mags []float64, center, radius int) float64 {
+	if center < 1 || center >= len(mags) {
+		return 0
+	}
+	lo := center - radius
+	if lo < 1 {
+		lo = 1
+	}
+	hi := center + radius
+	if hi >= len(mags) {
+		hi = len(mags) - 1
+	}
+	n := hi - lo + 1
+	if n <= 0 {
+		return 0
+	}
+	buf := make([]float64, n)
+	copy(buf, mags[lo:hi+1])
+	slices.Sort(buf)
+	if n%2 == 0 {
+		return 0.5 * (buf[n/2-1] + buf[n/2])
+	}
+	return buf[n/2]
+}
+
 // estimateAcousticRPM finds the dominant spindle fundamental peak in
-// [0.65 * f_spindle, 1.30 * f_spindle] using log-parabolic bin interpolation
-// and returns the estimated RPM and fundamental-band RMS level in dB.
+// [0.65 * f_spindle, 1.30 * f_spindle] using median-prominence gating,
+// target-frequency lock, harmonic-product scoring (f + 2f), and log-parabolic
+// bin interpolation.
 func estimateAcousticRPM(mags []float64, targetRPM float64) (acousticRPM float64, bandRMSdB float64, ok bool) {
+	rpm, db, _, ok := estimateAcousticRPMDetailed(mags, targetRPM)
+	return rpm, db, ok
+}
+
+func estimateAcousticRPMDetailed(mags []float64, targetRPM float64) (acousticRPM float64, bandRMSdB float64, highConfidence bool, ok bool) {
 	if targetRPM < 3000 || len(mags) < 4 {
-		return 0, -120.0, false
+		return 0, -120.0, false, false
 	}
 	binHz := float64(audioSampleRateHz) / float64(audioFFTSize)
 	fSpindle := targetRPM / 60.0
@@ -242,32 +301,102 @@ func estimateAcousticRPM(mags []float64, targetRPM float64) (acousticRPM float64
 		maxBin = len(mags) - 2
 	}
 	if maxBin <= minBin {
-		return 0, -120.0, false
+		return 0, -120.0, false, false
 	}
 
-	var sumSq, sumMag float64
-	peakBin := minBin
-	peakMag := -1.0
-	count := 0
+	count := maxBin - minBin + 1
+	bandMags := make([]float64, count)
+	var sumSq float64
+	maxBandMag := 0.0
 	for i := minBin; i <= maxBin; i++ {
 		m := mags[i]
+		bandMags[i-minBin] = m
 		sumSq += m * m
-		sumMag += m
-		count++
-		if m > peakMag {
-			peakMag = m
-			peakBin = i
+		if m > maxBandMag {
+			maxBandMag = m
 		}
 	}
 	bandRMS := math.Sqrt(sumSq)
 	bandRMSdB = math.Round(20.0*math.Log10(math.Max(bandRMS, 1e-9))*100) / 100
-	if count == 0 || peakMag < 1e-4 {
-		return 0, bandRMSdB, false
+	if count == 0 || maxBandMag < 1e-4 {
+		return 0, bandRMSdB, false, false
 	}
-	avgMag := sumMag / float64(count)
-	if peakMag < avgMag*1.4 {
-		return 0, bandRMSdB, false
+
+	slices.Sort(bandMags)
+	medianMag := bandMags[count/2]
+	if count%2 == 0 && count >= 2 {
+		medianMag = 0.5 * (bandMags[count/2-1] + bandMags[count/2])
 	}
+	effMedian := math.Max(medianMag, 1e-9)
+
+	// 1. Check energy near f_target (within ±1.5 bins of fSpindle): if a genuine
+	// local peak still sits at target frequency (prominence >= 3x median and at
+	// least 45% of the band maximum), stay locked on f_target instead of jumping
+	// to low-frequency stepper or room tones.
+	tLo := int(math.Ceil((fSpindle - 1.5*binHz) / binHz))
+	if tLo < minBin {
+		tLo = minBin
+	}
+	tHi := int(math.Floor((fSpindle + 1.5*binHz) / binHz))
+	if tHi > maxBin {
+		tHi = maxBin
+	}
+	peakBin := -1
+	peakMag := 0.0
+	lockedTarget := false
+	for i := tLo; i <= tHi; i++ {
+		m := mags[i]
+		if m >= 1e-4 && m >= effMedian*3.0 && m >= maxBandMag*0.45 && m >= mags[i-1] && m >= mags[i+1] {
+			if m > peakMag {
+				peakMag = m
+				peakBin = i
+				lockedTarget = true
+			}
+		}
+	}
+
+	// 2. Otherwise select the strongest harmonic-product candidate (mag(f) * mag(2f)
+	// when 2f is inside Nyquist) so non-spindle room/stepper tones without a
+	// second harmonic cannot win over the true spindle fundamental.
+	if !lockedTarget {
+		bestScore := -1.0
+		for i := minBin; i <= maxBin; i++ {
+			m1 := mags[i]
+			if m1 < 1e-4 || m1 < effMedian*3.0 {
+				continue
+			}
+			score := m1 * effMedian
+			if 2*i < len(mags) {
+				h2 := localBinPeak(mags, 2*i, 1)
+				score = m1 * (h2 + effMedian)
+			}
+			if score > bestScore {
+				bestScore = score
+				peakBin = i
+				peakMag = m1
+			}
+		}
+	}
+
+	if peakBin < 0 || peakMag < 1e-4 || peakMag < effMedian*3.0 {
+		return 0, bandRMSdB, false, false
+	}
+
+	// Determine harmonic confidence: locked on f_target, backed by a clear 2f/3f
+	// harmonic peak above its own local neighborhood median, or strongly prominent (>= 5x median).
+	h2Conf := false
+	if 2*peakBin < len(mags) {
+		h2 := localBinPeak(mags, 2*peakBin, 1)
+		h2Med := math.Max(localBandMedian(mags, 2*peakBin, 6), 1e-9)
+		h2Conf = h2 >= 1e-4 && h2 >= h2Med*2.5
+	}
+	h3Conf := false
+	if 3*peakBin < len(mags) {
+		h3 := localBinPeak(mags, 3*peakBin, 1)
+		h3Med := math.Max(localBandMedian(mags, 3*peakBin, 6), 1e-9)
+		h3Conf = h3 >= 1e-4 && h3 >= h3Med*2.5
+	}
+	highConfidence = lockedTarget || h2Conf || h3Conf || peakMag >= effMedian*5.0
 
 	delta := 0.0
 	if peakBin > minBin && peakBin < maxBin {
@@ -285,7 +414,7 @@ func estimateAcousticRPM(mags []float64, targetRPM float64) (acousticRPM float64
 		}
 	}
 	peakHz := (float64(peakBin) + delta) * binHz
-	return math.Round(peakHz * 60.0), bandRMSdB, true
+	return math.Round(peakHz * 60.0), bandRMSdB, highConfidence, true
 }
 
 func analyzeChatterSpectrum(mags []float64, rpm float64, flutes int) (chatterIndex float64, peakHz float64, toothFreqHz float64) {
@@ -297,7 +426,26 @@ func analyzeChatterSpectrum(mags []float64, rpm float64, flutes int) (chatterInd
 	}
 	binHz := float64(audioSampleRateHz) / float64(audioFFTSize)
 	toothFreqHz = (rpm / 60.0) * float64(flutes)
-	harmonics := [4]float64{toothFreqHz, toothFreqHz * 2, toothFreqHz * 3, toothFreqHz * 4}
+
+	type harmonicBand struct {
+		hz     float64
+		window float64
+		order  int
+	}
+	var harmonics []harmonicBand
+	if toothFreqHz >= 20.0 {
+		for k := 1; ; k++ {
+			h := toothFreqHz * float64(k)
+			win := audioHarmonicWindowHz
+			if k >= 5 {
+				win = audioHighHarmonicWindowHz
+			}
+			if h-win > audioChatterMaxHz {
+				break
+			}
+			harmonics = append(harmonics, harmonicBand{hz: h, window: win, order: k})
+		}
+	}
 
 	minBin := int(math.Floor(audioChatterMinHz / binHz))
 	if minBin < 1 {
@@ -308,7 +456,32 @@ func analyzeChatterSpectrum(mags []float64, rpm float64, flutes int) (chatterInd
 		maxBin = len(mags) - 1
 	}
 
+	// Compute harmonicPeak starting from k=1 down to 120 Hz so 1-flute tools
+	// (whose 1x/2x tooth frequencies sit below 400 Hz) still anchor harmonicPeak.
 	harmonicPeak := 1.0
+	harmMinBin := int(math.Floor(audioHarmonicMinHz / binHz))
+	if harmMinBin < 1 {
+		harmMinBin = 1
+	}
+	for _, hb := range harmonics {
+		if hb.order > 4 || hb.hz < audioHarmonicMinHz {
+			continue
+		}
+		lo := int(math.Floor((hb.hz - hb.window) / binHz))
+		hi := int(math.Ceil((hb.hz + hb.window) / binHz))
+		if lo < harmMinBin {
+			lo = harmMinBin
+		}
+		if hi > maxBin {
+			hi = maxBin
+		}
+		for i := lo; i <= hi; i++ {
+			if mag := magnitudeToByte(mags[i]); mag > harmonicPeak {
+				harmonicPeak = mag
+			}
+		}
+	}
+
 	var nonHarmonicEnergy float64
 	var nonHarmonicCount int
 	var maxNonHarmonic float64
@@ -317,8 +490,8 @@ func analyzeChatterSpectrum(mags []float64, rpm float64, flutes int) (chatterInd
 		hz := float64(i) * binHz
 		mag := magnitudeToByte(mags[i])
 		nearHarmonic := false
-		for _, h := range harmonics {
-			if math.Abs(hz-h) <= audioHarmonicWindowHz {
+		for _, hb := range harmonics {
+			if math.Abs(hz-hb.hz) <= hb.window {
 				nearHarmonic = true
 				break
 			}
@@ -388,11 +561,14 @@ type audioManager struct {
 	lastNudgeAt         string
 	lastError           string
 	statusText          string
-	clipPct             float64
-	micClipping         bool
-	acousticRPM         float64
-	acousticRPMDroopPct float64
-	acousticOverload    bool
+	clipPct              float64
+	micClipping          bool
+	acousticRPM          float64
+	acousticRPMConfident bool
+	acousticRPMDroopPct  float64
+	acousticOverload     bool
+
+	resetBaselineSeq atomic.Uint64
 
 	sustainDuration  time.Duration
 	cooldownDuration time.Duration
@@ -408,6 +584,13 @@ type audioManager struct {
 
 	pcmSinkMu sync.RWMutex
 	pcmSink   func([]byte)
+}
+
+func (am *audioManager) resetDSPBaseline() {
+	if am == nil {
+		return
+	}
+	am.resetBaselineSeq.Add(1)
 }
 
 func (am *audioManager) setPCMSink(fn func([]byte)) {
@@ -851,6 +1034,7 @@ func (am *audioManager) stop() AudioStatus {
 	am.clipPct = 0
 	am.micClipping = false
 	am.acousticRPM = 0
+	am.acousticRPMConfident = false
 	am.acousticRPMDroopPct = 0
 	am.acousticOverload = false
 	am.statusText = "Audio monitor stopped."
@@ -964,6 +1148,7 @@ func (am *audioManager) start(ctx context.Context, req AudioConfig, allowAnyFile
 	am.clipPct = 0
 	am.micClipping = false
 	am.acousticRPM = 0
+	am.acousticRPMConfident = false
 	am.acousticRPMDroopPct = 0
 	am.acousticOverload = false
 	am.statusText = fmt.Sprintf("Daemon capture active (%s) · live FFT 0–4000 Hz.", input)
@@ -1101,6 +1286,46 @@ func (am *audioManager) runFFmpegLoop(ctx context.Context, backend, spec string,
 	if err != nil {
 		return fmt.Errorf("ffmpeg is required for %s audio capture: %w", backend, err)
 	}
+	const (
+		minBackoff = 1 * time.Second
+		maxBackoff = 15 * time.Second
+	)
+	backoff := minBackoff
+
+	for {
+		startedAt := time.Now()
+		runErr := am.runFFmpegCaptureOnce(ctx, ffmpegPath, backend, spec, state)
+		if ctx.Err() != nil {
+			return nil
+		}
+		if time.Since(startedAt) >= 10*time.Second {
+			backoff = minBackoff
+		}
+
+		am.mu.Lock()
+		activeInput := am.activeInput
+		if runErr != nil {
+			am.lastError = runErr.Error()
+		}
+		am.statusText = fmt.Sprintf("Audio capture interrupted (%s); restarting in %s...", activeInput, backoff)
+		am.mu.Unlock()
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
+func (am *audioManager) runFFmpegCaptureOnce(ctx context.Context, ffmpegPath, backend, spec string, state *dspState) error {
 	args := []string{
 		"-nostdin",
 		"-loglevel", "error",
@@ -1125,12 +1350,22 @@ func (am *audioManager) runFFmpegLoop(ctx context.Context, backend, spec string,
 	rawHop := make([]byte, audioHopSize*2)
 	window := make([]float64, audioFFTSize)
 	filled := 0
+	restoredStatus := false
 
 	var readErr error
 	for {
 		_, readErr = io.ReadFull(stdout, rawHop)
 		if readErr != nil {
 			break
+		}
+		if !restoredStatus {
+			restoredStatus = true
+			am.mu.Lock()
+			if am.lastError != "" {
+				am.lastError = ""
+				am.statusText = fmt.Sprintf("Daemon capture active (%s) · live FFT 0–4000 Hz.", am.activeInput)
+			}
+			am.mu.Unlock()
 		}
 		am.emitRawPCM(rawHop)
 		if filled < audioFFTSize {
@@ -1190,6 +1425,10 @@ type dspState struct {
 	clipSurgeFrames     int
 	fundBandBaselineDB  float64
 	hasFundBandBaseline bool
+	lastBaselineSeq     uint64
+	lastTargetRPM       float64
+	idleSince           time.Time
+	spindleSettled      bool
 	overloadLatched     bool
 	lastOverloadAlertAt time.Time
 }
@@ -1208,6 +1447,12 @@ func applyChatterRMSFloor(chatterIndex, rmsDB float64) float64 {
 	}
 	scale := (rmsDB - audioNoiseGateMinDB) / (audioNoiseGateMaxDB - audioNoiseGateMinDB)
 	return math.Round(chatterIndex*scale*100) / 100
+}
+
+func (d *dspState) resetFundamentalBaseline() {
+	d.hasFundBandBaseline = false
+	d.fundBandBaselineDB = 0
+	d.clipSurgeFrames = 0
 }
 
 func (d *dspState) processWindow(ctx context.Context, window []float64, now time.Time) {
@@ -1232,17 +1477,30 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 	backend := d.am.backend
 	d.am.mu.Unlock()
 
+	if seq := d.am.resetBaselineSeq.Load(); seq != d.lastBaselineSeq {
+		d.lastBaselineSeq = seq
+		d.resetFundamentalBaseline()
+		d.spindleSettled = false
+		d.droopFrames = 0
+		d.overloadLatched = false
+	}
+
 	// On live microphone capture connected to a machine, suppress chatter
 	// alerts and auto-nudge whenever the spindle is not actively cutting
 	// (e.g. Idle, Tool change wait, or M490.2 tool-setter probing with RPM=0).
 	cuttingActive := true
 	targetRPM := rpm
+	liveRPM := rpm
+	hasLiveTach := false
+	livePWM := 0.0
+	hasLivePWM := false
 	if backend != "file" && d.am.ctrl != nil {
 		st := d.am.ctrl.Status()
 		if st.Connected && st.Report != nil {
-			liveRPM := 0.0
+			liveRPM = 0.0
 			if len(st.Report.Spindle) > 0 && finite(st.Report.Spindle[0]) {
 				liveRPM = st.Report.Spindle[0]
+				hasLiveTach = true
 			}
 			if len(st.Report.Spindle) >= 2 && finite(st.Report.Spindle[1]) && st.Report.Spindle[1] >= 3000 {
 				tRPM := st.Report.Spindle[1]
@@ -1250,6 +1508,12 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 					tRPM = tRPM * (st.Report.Spindle[2] / 100.0)
 				}
 				targetRPM = tRPM
+			}
+			if rawPWM := strings.TrimSpace(st.Report.Fields["PWM"]); rawPWM != "" {
+				if parsed, err := strconv.ParseFloat(rawPWM, 64); err == nil && finite(parsed) && parsed >= 0 {
+					livePWM = parsed
+					hasLivePWM = true
+				}
 			}
 			liveFeed := 0.0
 			if len(st.Report.Feed) > 0 && finite(st.Report.Feed[0]) {
@@ -1262,6 +1526,8 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 				cs := sim.ChaosSnapshot()
 				if cs.SpindleTrueRPM >= 1000 || cs.ChatterActive || cs.BoggingActive {
 					cuttingActive = true
+					liveRPM = cs.SpindleTrueRPM
+					hasLiveTach = true
 				}
 				if targetRPM < 3000 && cs.SpindleTarget >= 3000 {
 					targetRPM = cs.SpindleTarget
@@ -1269,72 +1535,111 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 			}
 		}
 	}
+
+	// Reset fundamental-band baseline on target RPM step changes or prolonged idle (>10 s).
+	if targetRPM >= 3000 {
+		if d.lastTargetRPM > 0 && math.Abs(targetRPM-d.lastTargetRPM) > 250 {
+			d.resetFundamentalBaseline()
+			if targetRPM > d.lastTargetRPM+250 {
+				d.spindleSettled = false
+			}
+		}
+		d.lastTargetRPM = targetRPM
+	}
 	if !cuttingActive {
+		if d.idleSince.IsZero() {
+			d.idleSince = now
+		} else if now.Sub(d.idleSince) > audioBaselineIdleReset {
+			d.resetFundamentalBaseline()
+		}
+		d.spindleSettled = false
 		chatterIndex = 0
 		peakHz = 0
+	} else {
+		d.idleSince = time.Time{}
+		if backend == "file" || !hasLiveTach {
+			d.spindleSettled = true
+		} else if targetRPM >= 3000 && liveRPM >= targetRPM*0.90 {
+			d.spindleSettled = true
+		}
 	}
 	chatterActive := cuttingActive && chatterIndex >= threshold
 
 	// Track acoustic spindle fundamental RPM and overload precursors
 	// (fast 64 ms response without the Carvera Air firmware's 2.5 s LPF lag).
 	var acousticRPM, acousticRPMDroopPct float64
+	var acousticRPMConfident bool
 	var acousticOverload bool
 	var overloadMsg string
 	if cuttingActive && targetRPM >= 3000 {
-		estRPM, bandRMSdB, hasEst := estimateAcousticRPM(mags[:], targetRPM)
+		estRPM, bandRMSdB, highConf, hasEst := estimateAcousticRPMDetailed(mags[:], targetRPM)
 		if hasEst {
 			acousticRPM = estRPM
+			acousticRPMConfident = highConf
 			if acousticRPM < targetRPM {
 				acousticRPMDroopPct = math.Round(((targetRPM-acousticRPM)/targetRPM)*1000) / 10
 			}
 		}
-		if hasEst && acousticRPMDroopPct >= 12.0 {
-			d.droopFrames++
+
+		// Gate acoustic_overload on settled spindle speed (liveRPM >= 90% of target
+		// after spin-up) and require >= 8 consecutive high-confidence frames (~0.5 s),
+		// or >= 3 frames when corroborated by live tach droop or high ESC PWM.
+		if d.spindleSettled {
+			if hasEst && highConf && acousticRPMDroopPct >= 12.0 {
+				d.droopFrames++
+			} else {
+				d.droopFrames = 0
+			}
+
+			// Track rolling cutting baseline in the spindle fundamental band during non-clipping frames.
+			if bandRMSdB > -80.0 && clipPct < 5.0 {
+				if !d.hasFundBandBaseline {
+					d.fundBandBaselineDB = bandRMSdB
+					d.hasFundBandBaseline = true
+				} else {
+					d.fundBandBaselineDB = 0.95*d.fundBandBaselineDB + 0.05*bandRMSdB
+				}
+			}
+
+			bandSurgeDB := 0.0
+			if d.hasFundBandBaseline {
+				bandSurgeDB = bandRMSdB - d.fundBandBaselineDB
+			}
+			if clipPct >= 25.0 && d.hasFundBandBaseline && bandSurgeDB >= 9.0 {
+				d.clipSurgeFrames++
+			} else {
+				d.clipSurgeFrames = 0
+			}
+
+			tachCorroborated := hasLiveTach && liveRPM < targetRPM*0.95
+			pwmCorroborated := hasLivePWM && livePWM >= 0.80
+			droopOverload := d.droopFrames >= audioOverloadDroopFrames ||
+				(d.droopFrames >= audioOverloadCorrobFrames && (tachCorroborated || pwmCorroborated))
+			clipSurgeOverload := d.clipSurgeFrames >= 4
+			acousticOverload = droopOverload || clipSurgeOverload
+			if acousticOverload {
+				switch {
+				case droopOverload && clipSurgeOverload:
+					overloadMsg = fmt.Sprintf(
+						"Acoustic overload: spindle fundamental bogged to %.0f RPM (%.1f%% below %.0f RPM target) with %.1f%% mic clipping and +%.1f dB surge",
+						acousticRPM, acousticRPMDroopPct, targetRPM, clipPct, bandSurgeDB,
+					)
+				case droopOverload:
+					overloadMsg = fmt.Sprintf(
+						"Acoustic overload: spindle fundamental bogged to %.0f RPM (%.1f%% below %.0f RPM target for %d consecutive frames)",
+						acousticRPM, acousticRPMDroopPct, targetRPM, d.droopFrames,
+					)
+				default:
+					overloadMsg = fmt.Sprintf(
+						"Acoustic overload: sustained microphone clipping (%.1f%%) with +%.1f dB spindle-band RMS surge above cutting baseline",
+						clipPct, bandSurgeDB,
+					)
+				}
+			}
 		} else {
 			d.droopFrames = 0
-		}
-
-		// Track rolling cutting baseline in the spindle fundamental band during non-clipping frames.
-		if bandRMSdB > -80.0 && clipPct < 5.0 {
-			if !d.hasFundBandBaseline {
-				d.fundBandBaselineDB = bandRMSdB
-				d.hasFundBandBaseline = true
-			} else {
-				d.fundBandBaselineDB = 0.95*d.fundBandBaselineDB + 0.05*bandRMSdB
-			}
-		}
-
-		bandSurgeDB := 0.0
-		if d.hasFundBandBaseline {
-			bandSurgeDB = bandRMSdB - d.fundBandBaselineDB
-		}
-		if clipPct >= 25.0 && d.hasFundBandBaseline && bandSurgeDB >= 9.0 {
-			d.clipSurgeFrames++
-		} else {
 			d.clipSurgeFrames = 0
-		}
-
-		droopOverload := d.droopFrames >= 3
-		clipSurgeOverload := d.clipSurgeFrames >= 4
-		acousticOverload = droopOverload || clipSurgeOverload
-		if acousticOverload {
-			switch {
-			case droopOverload && clipSurgeOverload:
-				overloadMsg = fmt.Sprintf(
-					"Acoustic overload: spindle fundamental bogged to %.0f RPM (%.1f%% below %.0f RPM target) with %.1f%% mic clipping and +%.1f dB surge",
-					acousticRPM, acousticRPMDroopPct, targetRPM, clipPct, bandSurgeDB,
-				)
-			case droopOverload:
-				overloadMsg = fmt.Sprintf(
-					"Acoustic overload: spindle fundamental bogged to %.0f RPM (%.1f%% below %.0f RPM target for %d consecutive frames)",
-					acousticRPM, acousticRPMDroopPct, targetRPM, d.droopFrames,
-				)
-			default:
-				overloadMsg = fmt.Sprintf(
-					"Acoustic overload: sustained microphone clipping (%.1f%%) with +%.1f dB spindle-band RMS surge above cutting baseline",
-					clipPct, bandSurgeDB,
-				)
-			}
+			d.overloadLatched = false
 		}
 	} else {
 		d.droopFrames = 0
@@ -1361,6 +1666,7 @@ func (d *dspState) processWindow(ctx context.Context, window []float64, now time
 	d.am.clipPct = clipPct
 	d.am.micClipping = micClipping
 	d.am.acousticRPM = acousticRPM
+	d.am.acousticRPMConfident = acousticRPMConfident
 	d.am.acousticRPMDroopPct = acousticRPMDroopPct
 	d.am.acousticOverload = acousticOverload
 	if backend == "avfoundation" {

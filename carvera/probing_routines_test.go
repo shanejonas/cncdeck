@@ -680,3 +680,103 @@ func TestProbeTravelZUpperZeroFallbackAndNonG54RotatedLiveMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestGeneralProbeParkAfterCurrentSessionStaleAndPlainEnglishErrors(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Plain-English validation errors (no raw snake_case field identifiers).
+	badSpecs := []GeneralProbeSpec{
+		{Routine: "z_surface", ProbeDepthMM: 99},
+		{Routine: "z_surface", ClearanceMM: 99},
+		{Routine: "z_surface", SearchDistanceMM: 99},
+		{Routine: "z_surface", FeedMMMin: 5},
+		{Routine: "z_surface", BallDiameterMM: 20},
+		{Routine: "z_surface", PlateThicknessMM: 99},
+		{Routine: "bore_center", PlateThicknessMM: 5, ExpectedDiameterMM: 20},
+		{Routine: "bore_center", ExpectedDiameterMM: 1},
+		{Routine: "bore_center", ExpectedDiameterMM: 40, SearchDistanceMM: 5},
+		{Routine: "boss_center", ExpectedWidthMM: 0, ExpectedLengthMM: 0},
+		{Routine: "web_pocket", Axis: "X", Feature: "pocket", ExpectedDiameterMM: 1},
+	}
+	rawTokens := []string{"probe_depth_mm", "clearance_mm", "search_distance_mm", "feed_mm_min", "ball_diameter_mm", "plate_thickness_mm", "expected_diameter_mm"}
+	for idx, sp := range badSpecs {
+		_, err := normalizeGeneralProbeSpec(sp)
+		if err == nil {
+			t.Fatalf("case %d: expected validation error for %+v", idx, sp)
+		}
+		for _, tok := range rawTokens {
+			if strings.Contains(err.Error(), tok) {
+				t.Fatalf("case %d: validation error %q still exposes raw field name %q", idx, err.Error(), tok)
+			}
+		}
+	}
+
+	// 2. ParkAfter emits G53 G0 Z-2 at the end of RunGeneralProbe and adds park waypoint.
+	surface := -30.0
+	c := setupMachine(t, "framed", simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(40.0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			SurfaceZ:   &surface,
+		},
+	})
+	setupProfile(t, c)
+	c.sim.SetPosition([3]float64{-120.0, -80.0, -20.0})
+	rev, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "z_surface",
+		WCS:              "G54",
+		SetOrigin:        true,
+		ParkAfter:        true,
+		SearchDistanceMM: 20.0,
+		ClearanceMM:      5.0,
+	})
+	if err != nil {
+		t.Fatalf("ReviewGeneralProbe ParkAfter: %v", err)
+	}
+	lastWP := rev.Waypoints[len(rev.Waypoints)-1]
+	if lastWP.Label != "park clearance Z" || math.Abs(lastWP.Position[2]-(-2.0)) > 1e-6 {
+		t.Fatalf("expected park clearance Z waypoint at Z=-2, got %+v", lastWP)
+	}
+	rec, err := c.RunGeneralProbe(ctx, rev.ID, true)
+	if err != nil || rec.State != "completed" {
+		t.Fatalf("RunGeneralProbe ParkAfter: state=%s err=%v detail=%s", rec.State, err, rec.Error)
+	}
+	if !strings.Contains(strings.Join(c.sim.Commands(), "\n"), "G53 G0 Z-2") {
+		t.Fatalf("expected G53 G0 Z-2 park command, got %v", c.sim.Commands())
+	}
+
+	// 3. ProbedOrigins preserves CurrentSession=true across a transient stale status packet
+	// when the connection is still up on the same generation/session.
+	c.session.mu.Lock()
+	c.session.last = time.Now().Add(-10 * time.Minute)
+	c.session.mu.Unlock()
+	if !c.session.snapshot().Stale {
+		t.Fatal("expected test snapshot to be marked Stale")
+	}
+	originsStale, err := c.ProbedOrigins()
+	if err != nil {
+		t.Fatalf("ProbedOrigins during transient stale: %v", err)
+	}
+	if !originsStale["G54"].CurrentSession {
+		t.Fatalf("expected G54 CurrentSession=true during transient stale packet, got %+v", originsStale["G54"])
+	}
+
+	// An actual disconnect/session mismatch clears CurrentSession.
+	c.session.mu.Lock()
+	savedConn := c.session.conn
+	c.session.conn = nil
+	c.session.mu.Unlock()
+	originsDisc, err := c.ProbedOrigins()
+	c.session.mu.Lock()
+	c.session.conn = savedConn
+	c.session.mu.Unlock()
+	if err != nil {
+		t.Fatalf("ProbedOrigins when disconnected: %v", err)
+	}
+	if originsDisc["G54"].CurrentSession {
+		t.Fatalf("expected G54 CurrentSession=false when disconnected, got %+v", originsDisc["G54"])
+	}
+}

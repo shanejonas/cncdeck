@@ -15,6 +15,11 @@ import (
 	"cncdeck/workspace"
 )
 
+var (
+	ErrJobNotFound     = errors.New("job not found")
+	ErrProfileNotFound = errors.New("no saved machine profile")
+)
+
 func (c *Controller) persist(r *Record) error {
 	if err := c.store.save(r); err != nil {
 		c.fatal = err
@@ -77,10 +82,13 @@ func (c *Controller) DeleteJob(ctx context.Context, id string) error {
 	job, err := c.store.get(id)
 	c.mu.Unlock()
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
 		return err
 	}
 	if job.Kind != "job" {
-		return sql.ErrNoRows
+		return ErrJobNotFound
 	}
 	switch job.State {
 	case "starting", "running", "paused", "tool_change_wait", "cancel_requested", "created", "uploading":
@@ -263,10 +271,13 @@ func (c *Controller) Prepare(ctx context.Context, name string, data []byte, key 
 func (c *Controller) JobProgram(ctx context.Context, jobID string) (Record, []byte, error) {
 	job, err := c.Record(jobID)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Record{}, nil, ErrJobNotFound
+		}
 		return Record{}, nil, err
 	}
 	if job.Kind != "job" {
-		return Record{}, nil, sql.ErrNoRows
+		return Record{}, nil, ErrJobNotFound
 	}
 	data, err := c.programBytesForRecord(ctx, job)
 	if err != nil {
@@ -322,14 +333,26 @@ func (c *Controller) programBytesForRecord(ctx context.Context, job Record) ([]b
 	return data, nil
 }
 func (c *Controller) StartJob(ctx context.Context, id, key string) (Record, error) {
-	return c.startJob(id, key, "", false, c.cfg.Capability == Machining)
+	op, err := c.startJob(id, key, "", false, c.cfg.Capability == Machining)
+	if err == nil {
+		c.supersedePendingProposals(func(p Proposal) bool {
+			return p.Kind == "start_job" && proposalJobID(p) == id
+		}, "Superseded by direct job start.", op.ID)
+	}
+	return op, err
 }
 
 func (c *Controller) StartReviewedJob(id, key, review string, confirmed bool) (Record, error) {
 	if c.cfg.Capability != Machining && c.cfg.Capability != Simulation {
 		return Record{}, ErrForbidden
 	}
-	return c.startJob(id, key, review, confirmed, true)
+	op, err := c.startJob(id, key, review, confirmed, true)
+	if err == nil {
+		c.supersedePendingProposals(func(p Proposal) bool {
+			return p.Kind == "start_job" && proposalJobID(p) == id
+		}, "Superseded by direct job start.", op.ID)
+	}
+	return op, err
 }
 
 func (c *Controller) startJob(id, key, review string, confirmed, requireReview bool) (Record, error) {
@@ -351,6 +374,9 @@ func (c *Controller) startJob(id, key, review string, confirmed, requireReview b
 	}
 	job, err := c.store.get(id)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Record{}, ErrJobNotFound
+		}
 		return Record{}, err
 	}
 	if job.Kind != "job" || job.State != "ready" {
@@ -446,9 +472,15 @@ func (c *Controller) runJob(job, op Record, planned *JobReview, release func()) 
 	}
 	if planned != nil {
 		c.updateJobVerifyProgress(job.ID, &JobVerifyProgress{Stage: "checking_setup", Bytes: len(data), TotalBytes: len(data), Percent: 94})
-		current, err := c.inspectJob(c.ctx, job, data, JobReviewOptions{AllowStockRapidOverride: planned.StockRapidOverridden})
+		current, err := c.inspectJob(c.ctx, job, data, JobReviewOptions{
+			AllowStockRapidOverride: planned.StockRapidOverridden,
+			PriorJobIDs:             planned.priorJobIDs,
+		})
 		if err != nil {
 			return err
+		}
+		if current.usesSpindle && current.lidClosed != nil && !*current.lidClosed {
+			return errors.New("Close the enclosure lid before starting this job.")
 		}
 		// planned.Expires was already checked at StartReviewedJob entry before SD staging.
 		if !sameJobReview(*planned, current) {
@@ -740,7 +772,8 @@ func (c *Controller) jobStatusRefresh(ctx context.Context, generation uint64, se
 	})
 	status := c.Status()
 	if err == nil && status.Report != nil && !status.Stale {
-		if sample, ok := SampleFromStatus(status, nil); ok {
+		extPtr := vacuumRuntimeFor(c).getLastEXT()
+		if sample, ok := SampleFromStatus(status, extPtr); ok {
 			c.RecordTelemetrySample(sample)
 		}
 	}

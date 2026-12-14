@@ -19,9 +19,8 @@ import (
 )
 
 const (
-	machineFingerprintSettingKey = "machine_fingerprint"
+	machineFingerprintSettingKey  = "machine_fingerprint"
 	shadowDivergenceAlertCooldown = 15 * time.Second
-	spindleVideoRemuxTimeout      = 15 * time.Second
 )
 
 var spindleFilterLocks sync.Map // map[string]*sync.Mutex
@@ -513,16 +512,21 @@ func (c *Controller) startLiveShadowTwinAsync(seq uint64, jobID, programSHA256, 
 }
 
 // latestAcousticRPM returns the current live acoustic RPM from the daemon audio
-// manager when capture is running, without triggering device discovery.
-func (c *Controller) latestAcousticRPM() float64 {
+// manager only when capture is running, harmonic confidence is high, and the
+// spindle is actively cutting (not rapid/retracting).
+func (c *Controller) latestAcousticRPM(sample TelemetrySample) float64 {
 	if c == nil || c.audio == nil {
+		return 0
+	}
+	if sample.State != "Run" || sample.FeedMMMin <= 0 || sample.SpindleRPM < 1000 {
 		return 0
 	}
 	c.audio.mu.Lock()
 	running := c.audio.running
 	rpm := c.audio.acousticRPM
+	confident := c.audio.acousticRPMConfident
 	c.audio.mu.Unlock()
-	if !running || !finite(rpm) || rpm <= 0 {
+	if !running || !confident || !finite(rpm) || rpm <= 0 {
 		return 0
 	}
 	return rpm
@@ -548,7 +552,7 @@ func (c *Controller) observeShadowTelemetry(hub *TelemetryHub, sample TelemetryS
 		TargetRPM:          sample.TargetRPM,
 		SpindlePWM:         cloneFloatPtr(sample.SpindlePWM),
 		SpindleLoadPct:     cloneFloatPtr(sample.SpindleLoadPct),
-		AcousticRPM:        c.latestAcousticRPM(),
+		AcousticRPM:        c.latestAcousticRPM(sample),
 		FeedMMMin:          sample.FeedMMMin,
 		FeedOverridePct:    sample.FeedOverridePct,
 		SpindleOverridePct: sample.SpindleOverridePct,
@@ -559,7 +563,8 @@ func (c *Controller) observeShadowTelemetry(hub *TelemetryHub, sample TelemetryS
 	hub.mu.Lock()
 	if hub.shadow == shadow {
 		if st.Status == "divergent" {
-			if hub.shadowLastStatus != "divergent" || hub.shadowLastAlertAt.IsZero() || sample.At.Sub(hub.shadowLastAlertAt) >= shadowDivergenceAlertCooldown {
+			cooldownReady := hub.shadowLastAlertAt.IsZero() || sample.At.Sub(hub.shadowLastAlertAt) >= shadowDivergenceAlertCooldown
+			if cooldownReady {
 				shouldAlert = true
 				hub.shadowLastAlertAt = sample.At
 			}
@@ -794,7 +799,7 @@ func (c *Controller) EnsureSpindleFilteredVideo(ctx context.Context, jobID strin
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	remuxCtx, cancel := context.WithTimeout(ctx, spindleVideoRemuxTimeout)
+	remuxCtx, cancel := context.WithTimeout(ctx, mediaRemuxTimeout(rawVideoPath, spindleWAVPath))
 	defer cancel()
 
 	tmpMP4 := filepath.Join(jobDir, fmt.Sprintf("spindle_%s.tmp.%d.mp4", cacheTag, time.Now().UnixNano()))

@@ -217,16 +217,17 @@ type parsedOperation struct {
 }
 
 var (
-	opCommentRe   = regexp.MustCompile(`^\s*\(\s*([^()]{2,120})\s*\)\s*$`)
-	toolCommentRe = regexp.MustCompile(`(?i)^T\d+\b`)
-	m6ToolRe      = regexp.MustCompile(`(?i)\bT(\d+)\b`)
-	motionWordRe  = regexp.MustCompile(`(?i)(?:^|\s)G0?[0-3](?:\s|$)`)
+	opCommentRe         = regexp.MustCompile(`^\s*\(\s*([^()]{2,120})\s*\)\s*$`)
+	toolCommentRe       = regexp.MustCompile(`(?i)^T\d+\b`)
+	m6ToolRe            = regexp.MustCompile(`(?i)\bT(\d+)\b`)
+	motionWordRe        = regexp.MustCompile(`(?i)(?:^|\s)G0?[0-3](?:\s|$)`)
+	cuttingMotionWordRe = regexp.MustCompile(`(?i)(?:^|\s)G0?[1-3](?:\s|$)`)
 )
 
-func extractOperationCommentLabel(raw string) (string, bool) {
-	label := strings.TrimSpace(raw)
+func extractOperationCommentLabel(raw string) (label string, explicit bool, ok bool) {
+	label = strings.TrimSpace(raw)
 	if label == "" || toolCommentRe.MatchString(label) {
-		return "", false
+		return "", false, false
 	}
 	low := strings.ToLower(label)
 	// Canonical CamCraft / CNCdeck header: "(OPERATION: Op1_Chamfer_Outer - 2D CHAMFER - G54)"
@@ -236,7 +237,7 @@ func extractOperationCommentLabel(raw string) (string, bool) {
 			rest = strings.TrimSpace(rest[:dash])
 		}
 		if rest != "" {
-			return rest, true
+			return rest, true, true
 		}
 	}
 	if strings.HasPrefix(low, "op") || strings.Contains(low, "rough") || strings.Contains(low, "finish") ||
@@ -245,9 +246,9 @@ func extractOperationCommentLabel(raw string) (string, bool) {
 		strings.Contains(low, "slot") || strings.Contains(low, "engrav") || strings.Contains(low, "thread") ||
 		strings.Contains(low, "vcarve") || strings.Contains(low, "v-carve") || strings.Contains(low, "hemi") ||
 		strings.Contains(low, "skim") {
-		return label, true
+		return label, false, true
 	}
-	return "", false
+	return "", false, false
 }
 
 func parseGCodeOperations(lines []string) []parsedOperation {
@@ -279,7 +280,9 @@ func parseGCodeOperations(lines []string) []parsedOperation {
 		})
 	}
 
+	seenCode := false
 	hasMotionInCurrent := false
+	hasCuttingMotionInCurrent := false
 	for i, raw := range lines {
 		lineNum := i + 1
 		trimmed := strings.TrimSpace(raw)
@@ -288,11 +291,20 @@ func parseGCodeOperations(lines []string) []parsedOperation {
 		}
 		upper := strings.ToUpper(trimmed)
 		if m := opCommentRe.FindStringSubmatch(trimmed); len(m) == 2 {
-			if label, ok := extractOperationCommentLabel(m[1]); ok {
-				if hasMotionInCurrent {
+			if label, explicit, ok := extractOperationCommentLabel(m[1]); ok {
+				// Ignore top-of-file program title/header comments before any
+				// G-code/M-code setup line unless explicitly prefixed "(OPERATION: ...)".
+				if !seenCode && !explicit {
+					continue
+				}
+				// Do not split a bogus seg[0] on rapid-only preamble moves (e.g. G0 Z15)
+				// before the first cutting motion begins.
+				shouldFlush := hasCuttingMotionInCurrent || (hasMotionInCurrent && len(ops) > 0)
+				if shouldFlush {
 					flush(lineNum - 1)
 					curStart = lineNum
 					hasMotionInCurrent = false
+					hasCuttingMotionInCurrent = false
 				}
 				curOpName = label
 				continue
@@ -315,14 +327,18 @@ func parseGCodeOperations(lines []string) []parsedOperation {
 			codePart = codePart[:l] + " " + codePart[l+r+1:]
 		}
 		codePart = strings.TrimSpace(codePart)
+		if codePart != "" {
+			seenCode = true
+		}
 		if codePart != "" && !strings.HasPrefix(codePart, "M117") {
 			if m := m6ToolRe.FindStringSubmatch(codePart); len(m) == 2 {
 				var t int
 				if _, err := fmt.Sscanf(m[1], "%d", &t); err == nil && t > 0 {
-					if hasMotionInCurrent && t != curTool {
+					if hasCuttingMotionInCurrent && t != curTool {
 						flush(lineNum - 1)
 						curStart = lineNum
 						hasMotionInCurrent = false
+						hasCuttingMotionInCurrent = false
 						if curOpName != "" && !strings.Contains(strings.ToLower(curOpName), fmt.Sprintf("t%d", t)) {
 							curOpName = ""
 						}
@@ -333,6 +349,9 @@ func parseGCodeOperations(lines []string) []parsedOperation {
 		}
 		if motionWordRe.MatchString(codePart) {
 			hasMotionInCurrent = true
+		}
+		if cuttingMotionWordRe.MatchString(codePart) {
+			hasCuttingMotionInCurrent = true
 		}
 	}
 	flush(len(lines))

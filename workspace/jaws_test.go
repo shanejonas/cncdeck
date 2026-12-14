@@ -304,3 +304,107 @@ func TestJawChangeInvalidatesStockPlanAndClearance(t *testing.T) {
 		t.Fatal(e, next)
 	}
 }
+
+func TestDefaultSMWStackupAndMeasuredStepValidation(t *testing.T) {
+	s := Default()
+	closeTo(t, s.Plate.Size[2], 17.78)
+	closeTo(t, s.Vises[0].Pose.Position[2], 17.78)
+	closeTo(t, s.Vises[0].JawHeight, SmoothInsert().ContactHeight)
+
+	// Editing JawHeight to a stale value and re-selecting smooth-inserts must re-sync JawHeight.
+	s.Vises[0].JawHeight = 4.57
+	p, err := PreviewJaws(JawRequest{Setup: s, ViseID: "vise-1", Action: "smooth-inserts"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeTo(t, p.Setup.Vises[0].JawHeight, SmoothInsert().ContactHeight)
+
+	// MeasuredStepHeightMM validation: valid (0, 20], rejects <= 0, > 20, NaN.
+	validStep := 3.81
+	s.Vises[0].Jaws.MeasuredStepHeightMM = &validStep
+	if err := s.Validate(); err != nil {
+		t.Fatalf("expected 3.81 mm measured step to validate, got %v", err)
+	}
+	for _, bad := range []float64{0, -0.5, 20.01, math.NaN()} {
+		v := bad
+		s.Vises[0].Jaws.MeasuredStepHeightMM = &v
+		if err := s.Validate(); err == nil {
+			t.Fatalf("expected measured step %v to fail validation", bad)
+		}
+	}
+}
+
+func TestHardwareFaceRegistrationHeightOnlySeatingAndOperatorClampPreflight(t *testing.T) {
+	s := mountedPair(t)
+	v := &s.Vises[0]
+	v.Jaws.Fixed.NeedsReposition = false
+	facePose := v.Jaws.Fixed.Pose
+	facePose.Position = facePose.Apply(Vec3{0, SmoothInsert().Inset + 0.05, 0})
+	v.Jaws.Registration = &FaceRegistration{
+		ID:               "hw-ind-1",
+		Key:              FixedKey(s, *v),
+		State:            "indicated",
+		Source:           "machine",
+		HardwareVerified: true,
+		Face:             facePose,
+		AngleError:       0.01,
+		OffsetError:      0.05,
+		RMS:              0.002,
+		WithinTolerance:  true,
+	}
+	if err := s.Validate(); err != nil {
+		t.Fatalf("hardware-indicated FaceRegistration failed validation: %v", err)
+	}
+	if _, basis := referencePose(*v); basis != "measured-registration" {
+		t.Fatalf("referencePose basis = %q, want measured-registration", basis)
+	}
+	if err := PlaceStock(&s, "vise-1"); err != nil {
+		t.Fatal(err)
+	}
+	if s.Stock.Holding.Basis != "measured-registration" || s.Stock.Holding.SeatState != "planned" {
+		t.Fatalf("PlaceStock holding = %+v, want measured-registration/planned", s.Stock.Holding)
+	}
+
+	// Changing ONLY Stock.Size[2] (height) keeps SeatState == "planned".
+	s.Stock.Size[2] = 14.25
+	RefreshDependencies(&s)
+	if s.Stock.Holding.SeatState != "planned" {
+		t.Fatalf("height-only Stock.Size[2] edit demoted SeatState to %q", s.Stock.Holding.SeatState)
+	}
+	// Legacy 3D PlacementKey is upgraded seamlessly on RefreshDependencies.
+	s.Stock.Holding.PlacementKey = legacyPlacementKey(s, s.Vises[0])
+	RefreshDependencies(&s)
+	if s.Stock.Holding.SeatState != "planned" || s.Stock.Holding.PlacementKey != placementKey(s, s.Vises[0]) {
+		t.Fatalf("legacy PlacementKey did not upgrade cleanly: %+v", s.Stock.Holding)
+	}
+	// Changing XY footprint still demotes SeatState to "needs-review".
+	xyChanged := copySetup(s)
+	xyChanged.Stock.Size[1] += 2
+	RefreshDependencies(&xyChanged)
+	if xyChanged.Stock.Holding.SeatState != "needs-review" {
+		t.Fatalf("XY edit retained SeatState %q", xyChanged.Stock.Holding.SeatState)
+	}
+
+	// Reject inconsistent machine registration with HardwareVerified=false.
+	bad := copySetup(s)
+	bad.Vises[0].Jaws.Registration.HardwareVerified = false
+	if err := bad.Validate(); err == nil {
+		t.Fatal("accepted machine FaceRegistration with HardwareVerified=false")
+	}
+
+	// Preflight accepts ClampState == "operator-reported" without the seating/clamping warning.
+	clamped, err := PreviewJaws(JawRequest{Setup: s, ViseID: "vise-1", Action: "report-clamped", OperatorReported: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := []byte("G21 G90 G54\nG0 X0 Y0 Z30\nG1 X10 Y0 Z30 F200\n")
+	pref, err := InspectProgram(clamped.Setup, program)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range pref.Warnings {
+		if strings.Contains(w, "Stock seating/clamping is not verified") {
+			t.Fatalf("unexpected clamping warning for operator-reported clamp: %q", w)
+		}
+	}
+}

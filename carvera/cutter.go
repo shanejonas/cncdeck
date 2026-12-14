@@ -23,6 +23,8 @@ type CutterChange struct {
 
 const tloDriftWarningThresholdMM = 0.15
 
+var toolChangeStartTimeout = 10 * time.Second
+
 // checkAndRecordToolTLO compares a newly measured tool length offset against
 // the tool library's prior LastMeasuredTLO, emits a tlo_drift_warning event
 // when the shift exceeds 0.15 mm, and records the new calibration.
@@ -124,6 +126,21 @@ func (c *Controller) prepareTool(ctx context.Context, tool int, confirmed, calib
 		release()
 		_, _ = c.finishMachiningRecord(rec, err, measurement)
 	}()
+	supersedeNote := fmt.Sprintf("Superseded by direct tool preparation for T%d.", tool)
+	if calibrateOnly {
+		supersedeNote = fmt.Sprintf("Superseded by direct tool calibration for T%d.", tool)
+	}
+	c.supersedePendingProposals(func(p Proposal) bool {
+		if calibrateOnly {
+			if p.Kind != "calibrate_tool" {
+				return false
+			}
+		} else if p.Kind != "prepare_tool" && p.Kind != "calibrate_tool" {
+			return false
+		}
+		tNum, ok := proposalToolNumber(p)
+		return ok && tNum == tool
+	}, supersedeNote, rec.ID)
 	return rec, nil
 }
 
@@ -153,10 +170,14 @@ func (c *Controller) changeCutter(ctx context.Context, before ToolInspection, to
 		return nil, err
 	}
 	last := ""
-	startDeadline := time.Now().Add(10 * time.Second)
+	seenToolWait := *before.ActiveTool == tool
+	settledIdlePolls := 0
+	startDeadline := time.Now().Add(toolChangeStartTimeout)
 	for {
 		pollWait := 250 * time.Millisecond
-		if last == "Tool" {
+		if settledIdlePolls > 0 {
+			pollWait = 350 * time.Millisecond
+		} else if last == "Tool" {
 			pollWait = 500 * time.Millisecond
 		}
 		select {
@@ -190,45 +211,95 @@ func (c *Controller) changeCutter(ctx context.Context, before ToolInspection, to
 		if r == nil || r.State == "Alarm" {
 			return nil, errors.New("tool preparation stopped")
 		}
-		if r.State == "Tool" && last != "Tool" {
-			if err = c.transition(id, "tool_change_wait", "Install the tool, then confirm it is installed.", nil); err != nil {
-				return nil, err
-			}
-		}
-		if r.State == "Run" && last != "Run" {
-			if err = c.transition(id, "running", "Measuring tool length.", nil); err != nil {
-				return nil, err
-			}
-		}
-		if r.State == "Idle" && (last == "Run" || last == "Tool") && len(r.Tool) >= 3 && r.Tool[0] == float64(tool) {
-			t, _, err := c.machiningState(ctx)
-			if err != nil {
-				// Carvera Air firmware can emit a brief transient Idle frame after
-				// M600 resume right before transitioning into Run to probe the
-				// tool-setter. If the controller is now busy probing (Run/Tool),
-				// keep waiting instead of failing a healthy tool change.
-				if strings.Contains(err.Error(), "tool inspection requires Idle state") {
-					last = "Run"
-					continue
+		if r.State == "Tool" {
+			settledIdlePolls = 0
+			if last != "Tool" {
+				seenToolWait = true
+				if err = c.transition(id, "tool_change_wait", "Install the tool, then confirm it is installed.", nil); err != nil {
+					return nil, err
 				}
-				return nil, err
 			}
-			if t.Status.Generation != g {
-				return nil, ErrDisconnected
-			}
-			if t.CurrentMeasurement == nil || t.ReferenceMeasurement == nil || *t.CurrentMeasurement >= 0 || *t.ReferenceMeasurement >= 0 ||
-				!nearFloat(*t.CurrentMeasurement-*t.ReferenceMeasurement, *t.CoordinateTLO, .003) {
-				return nil, errors.New("the tool length was not verified")
-			}
-			return t.CoordinateTLO, nil
 		}
-		if r.State == "Idle" && time.Now().After(startDeadline) {
+		if r.State == "Run" {
+			settledIdlePolls = 0
+			if last != "Run" {
+				detail := "Moving to tool-change position."
+				if seenToolWait {
+					detail = "Measuring tool length."
+				}
+				if err = c.transition(id, "running", detail, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if r.State == "Idle" && (last == "Run" || last == "Tool") {
+			atcClear := strings.TrimSpace(r.Fields["A"]) == ""
+			toolMatched := len(r.Tool) >= 3 && r.Tool[0] == float64(tool) && (r.Tool[2] == -1 || r.Tool[2] == float64(tool))
+			if atcClear && toolMatched {
+				settledIdlePolls++
+			} else {
+				settledIdlePolls = 0
+			}
+			if settledIdlePolls >= 2 {
+				inspectDeadline := time.Now().Add(15 * time.Second)
+				for {
+					if c.haltEpoch.Load() != epoch {
+						return nil, ErrHalted
+					}
+					t, _, err := c.machiningState(ctx)
+					if err == nil {
+						if t.Status.Generation != g {
+							return nil, ErrDisconnected
+						}
+						if t.CurrentMeasurement == nil || t.ReferenceMeasurement == nil || *t.CurrentMeasurement >= 0 || *t.ReferenceMeasurement >= 0 ||
+							!nearFloat(*t.CurrentMeasurement-*t.ReferenceMeasurement, *t.CoordinateTLO, .003) {
+							return nil, errors.New("the tool length was not verified")
+						}
+						return t.CoordinateTLO, nil
+					}
+					if !isTransientToolInspectionErr(err) || !time.Now().Before(inspectDeadline) {
+						return nil, err
+					}
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(300 * time.Millisecond):
+					}
+				}
+			}
+		} else if r.State != "Idle" {
+			settledIdlePolls = 0
+		}
+		if r.State == "Idle" && last == "" && time.Now().After(startDeadline) {
 			return nil, errors.New("the tool cycle did not complete")
 		}
 		if r.State != "Idle" {
 			last = r.State
 		}
 	}
+}
+
+func isTransientToolInspectionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrBusy) {
+		return true
+	}
+	msg := err.Error()
+	for _, substr := range []string{
+		"tool inspection requires Idle state",
+		"modal report lacks",
+		"did not finish reporting active units",
+		"tool or offset changed during inspection",
+		"machine changed during the check",
+		"wait for Idle",
+	} {
+		if strings.Contains(msg, substr) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Controller) toolChangeRefresh(ctx context.Context, generation, epoch uint64) (Status, error) {

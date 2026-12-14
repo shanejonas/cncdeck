@@ -143,7 +143,7 @@ func TestReviewAndMeasureStockAllOrientations(t *testing.T) {
 			jawTopMach := workspace.Vec3{
 				fixedFaceMach[0],
 				fixedFaceMach[1],
-				plate.Position[2] + v.Jaws.Fixed.Pose.Position[2] + workspace.SmoothInsert().TopHeight + s.Probe.TipDiameter/2,
+				plate.Position[2] + v.Jaws.Fixed.Pose.Position[2] + workspace.SmoothInsert().TopHeight,
 			}
 			quarter := (int(math.Round(tc.yaw/90.0))%4 + 4) % 4
 			var sAxis int
@@ -205,7 +205,7 @@ func TestReviewAndMeasureStockAllOrientations(t *testing.T) {
 			f.StockFixture = &simulator.StockFixture{
 				Min: [2]float64{lo[0] - radius, lo[1] - radius},
 				Max: [2]float64{hi[0] + radius, hi[1] + radius},
-				Top: hi[2] + radius,
+				Top: hi[2],
 			}
 			sim.SetFaults(f)
 			sim.SetPosition([3]float64{-2, -2, -3})
@@ -213,6 +213,16 @@ func TestReviewAndMeasureStockAllOrientations(t *testing.T) {
 			rev, err := c.ReviewStock(ctx, s.Revision)
 			if err != nil {
 				t.Fatalf("ReviewStock failed: %v", err)
+			}
+			if math.Abs(rev.Plate.Position[2]-plate.Position[2]) > 1e-6 {
+				t.Fatalf("Plate.Position[2] = %.4f, want %.4f (bottom-of-ball Z-datum)", rev.Plate.Position[2], plate.Position[2])
+			}
+			if math.Abs(rev.ExpectedTop-hi[2]) > 1e-6 {
+				t.Fatalf("ExpectedTop = %.4f, want %.4f", rev.ExpectedTop, hi[2])
+			}
+			sideBot, _ := rev.stationPath(stockOppositeFace, hi[2])
+			if math.Abs(sideBot[2]-(hi[2]-stockSideDepth)) > 1e-6 {
+				t.Fatalf("side probe Z = %.4f, want %.4f (top - stockSideDepth)", sideBot[2], hi[2]-stockSideDepth)
 			}
 			rec, err := c.MeasureStock(ctx, rev.ID, true)
 			if err != nil || rec.State != "completed" {
@@ -225,7 +235,7 @@ func TestReviewAndMeasureStockAllOrientations(t *testing.T) {
 			if reading.G54 == nil || reading.XSpan == nil || reading.YSpan == nil {
 				t.Fatalf("incomplete StockReading: G54=%v XSpan=%v YSpan=%v", reading.G54, reading.XSpan, reading.YSpan)
 			}
-			wantG54 := workspace.Vec3{lo[0], lo[1], hi[2] + radius - tlo}
+			wantG54 := workspace.Vec3{lo[0], lo[1], hi[2] - tlo}
 			for i := 0; i < 3; i++ {
 				if math.Abs((*reading.G54)[i]-wantG54[i]) > 0.05 {
 					t.Fatalf("G54[%d] = %.4f, want %.4f", i, (*reading.G54)[i], wantG54[i])
@@ -326,5 +336,79 @@ func TestWorkspaceForSimulationRespectsLiveZeroRotation(t *testing.T) {
 	}
 	if math.Abs(simSetupBusy.WorkOrigin.Yaw-1.75) > 0.01 {
 		t.Fatalf("expected WorkOrigin.Yaw == 1.75 from live status R field, got %.4f", simSetupBusy.WorkOrigin.Yaw)
+	}
+}
+
+func TestUpdateWorkspaceStockPreservesSeatingAndClampState(t *testing.T) {
+	c, _ := openMachiningController(t, simulator.Faults{})
+
+	s := workspace.Default()
+	j, err := workspace.PreviewJaws(workspace.JawRequest{
+		Setup: s, ViseID: "vise-1", Action: "mount", Kind: "fixed", Anchor: "M6-X073-Y171",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Setup.Stock.Size = workspace.Vec3{100, 60, 28}
+	j, err = workspace.PreviewJaws(workspace.JawRequest{
+		Setup: j.Setup, ViseID: "vise-1", Action: "place-stock",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err = c.SaveWorkspace(j.Setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Report physically clamped, simulating Op 2 Stage 2A in progress.
+	s, err = c.ReportWorkspaceClamp(s.Revision, "vise-1", "report-clamped", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Stock.Holding.SeatState != "planned" || s.Stock.Holding.ClampState != "operator-reported" {
+		t.Fatalf("unexpected initial holding state: %+v", s.Stock.Holding)
+	}
+
+	// Updating only stock height (Z) and measured vise step height while clamped must succeed
+	// and preserve SeatState == "planned" and ClampState == "operator-reported".
+	step := 3.81
+	updated, err := c.UpdateWorkspaceStock(workspace.Vec3{100, 60, 17.5}, nil, &step, false)
+	if err != nil {
+		t.Fatalf("UpdateWorkspaceStock height-only while clamped failed: %v", err)
+	}
+	if updated.Stock.Size[2] != 17.5 {
+		t.Fatalf("Stock.Size[2] = %.2f, want 17.5", updated.Stock.Size[2])
+	}
+	if updated.Stock.Holding.SeatState != "planned" {
+		t.Fatalf("SeatState = %q, want planned", updated.Stock.Holding.SeatState)
+	}
+	if updated.Stock.Holding.ClampState != "operator-reported" {
+		t.Fatalf("ClampState = %q, want operator-reported", updated.Stock.Holding.ClampState)
+	}
+	if updated.Vises[0].Jaws.MeasuredStepHeightMM == nil || math.Abs(*updated.Vises[0].Jaws.MeasuredStepHeightMM-3.81) > 1e-6 {
+		t.Fatalf("MeasuredStepHeightMM = %v, want 3.81", updated.Vises[0].Jaws.MeasuredStepHeightMM)
+	}
+
+	// Changing XY footprint while physically clamped must still be rejected.
+	if _, err := c.UpdateWorkspaceStock(workspace.Vec3{110, 60, 17.5}, nil, nil, false); err == nil {
+		t.Fatal("expected XY change while physically clamped to fail")
+	}
+
+	// Release clamp, then update size + support height with reseat=true.
+	released, err := c.ReportWorkspaceClamp(updated.Revision, "vise-1", "report-released", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = released
+	sup := 28.0
+	reseated, err := c.UpdateWorkspaceStock(workspace.Vec3{110, 65, 19.0}, &sup, nil, true)
+	if err != nil {
+		t.Fatalf("UpdateWorkspaceStock with reseat failed: %v", err)
+	}
+	if reseated.Stock.Holding.SeatState != "planned" || math.Abs(reseated.Stock.Holding.SupportHeight-28.0) > 1e-6 {
+		t.Fatalf("reseated holding = %+v", reseated.Stock.Holding)
+	}
+	if math.Abs(reseated.Stock.Pose.Position[2]-(reseated.Plate.Size[2]+28.0)) > 1e-6 {
+		t.Fatalf("reseated stock Z = %.4f, want %.4f", reseated.Stock.Pose.Position[2], reseated.Plate.Size[2]+28.0)
 	}
 }

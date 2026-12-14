@@ -20,19 +20,27 @@ type JawMount struct {
 	NeedsReposition bool      `json:"needs_physical_reposition"`
 }
 type ReferenceFace struct {
-	Inset       *float64 `json:"inset_from_ledge_mm"`
-	Height      float64  `json:"contact_height_mm"`
-	Span        float64  `json:"sample_span_mm"`
-	Description string   `json:"description"`
+	Inset *float64 `json:"inset_from_ledge_mm"`
+	// Height is the plate-relative (vise-base-relative) side-probe contact Z
+	// on the insert face (28.4 mm default for SMW S1822). The JSON key
+	// "contact_height_mm" is preserved for compatibility and differs from
+	// InsertCatalog.ContactHeight (4.1275 mm clamping height above the 25.4 mm parallel).
+	Height      float64 `json:"contact_height_mm"`
+	Span        float64 `json:"sample_span_mm"`
+	Description string  `json:"description"`
 }
 type JawPair struct {
-	Inserts             string             `json:"insert_profile,omitempty"`
-	Fixed               JawMount           `json:"fixed"`
-	Adjustable          JawMount           `json:"adjustable"`
-	Reference           ReferenceFace      `json:"reference"`
-	AdjustableInset     *float64           `json:"adjustable_inset_mm"`
-	Registration        *FaceRegistration  `json:"registration,omitempty"`
-	RegistrationHistory []FaceRegistration `json:"registration_history,omitempty"`
+	Inserts         string        `json:"insert_profile,omitempty"`
+	Fixed           JawMount      `json:"fixed"`
+	Adjustable      JawMount      `json:"adjustable"`
+	Reference       ReferenceFace `json:"reference"`
+	AdjustableInset *float64      `json:"adjustable_inset_mm"`
+	// MeasuredStepHeightMM optionally stores the operator's physically measured
+	// vertical step from jaw-insert top down to the parallel seating plane
+	// (e.g. 3.81 mm / 0.150 in) instead of relying on the 4.1275 mm nominal CAD step.
+	MeasuredStepHeightMM *float64           `json:"measured_step_height_mm,omitempty"`
+	Registration         *FaceRegistration  `json:"registration,omitempty"`
+	RegistrationHistory  []FaceRegistration `json:"registration_history,omitempty"`
 }
 type StockHolding struct {
 	ViseID        string   `json:"vise_id"`
@@ -267,13 +275,24 @@ func referencePose(v Vise) (Pose, string) {
 	p := v.Jaws.Fixed.Pose
 	p.Position = p.Apply(Vec3{0, inset(v.Jaws.Reference.Inset), 0})
 	basis := "nominal-assumption"
-	if r := v.Jaws.Registration; r != nil && r.State == "simulated" {
-		p = r.Face
-		basis = "simulated-registration"
+	if r := v.Jaws.Registration; r != nil {
+		switch r.State {
+		case "indicated":
+			p = r.Face
+			basis = "measured-registration"
+		case "simulated":
+			p = r.Face
+			basis = "simulated-registration"
+		}
 	}
 	return p, basis
 }
 func placementKey(s Setup, v Vise) string {
+	p, b := referencePose(v)
+	footprintXY := [2]float64{s.Stock.Size[0], s.Stock.Size[1]}
+	return fingerprint([]any{FixedKey(s, v), p, b, footprintXY, s.Stock.Holding.SupportHeight, s.Stock.Holding.AlongFace, s.Stock.Pose})
+}
+func legacyPlacementKey(s Setup, v Vise) string {
 	p, b := referencePose(v)
 	return fingerprint([]any{FixedKey(s, v), p, b, s.Stock.Size, s.Stock.Holding.SupportHeight, s.Stock.Holding.AlongFace, s.Stock.Pose})
 }
@@ -307,12 +326,17 @@ func RefreshDependencies(s *Setup) {
 		h.Notes = []string{"The referenced fixed jaw is missing."}
 		return
 	}
-	if h.PlacementKey != "" && h.PlacementKey != placementKey(*s, *v) {
-		h.SeatState = "needs-review"
-		if h.ClampState == "simulated" {
-			h.ClampState = "needs-review"
+	if h.PlacementKey != "" {
+		wantKey := placementKey(*s, *v)
+		if h.PlacementKey == legacyPlacementKey(*s, *v) {
+			h.PlacementKey = wantKey
+		} else if h.PlacementKey != wantKey {
+			h.SeatState = "needs-review"
+			if h.ClampState == "simulated" {
+				h.ClampState = "needs-review"
+			}
+			h.Notes = []string{"Reference, stock or support changed. Stock stayed in place; explicitly place/seat it again."}
 		}
-		h.Notes = []string{"Reference, stock or support changed. Stock stayed in place; explicitly place/seat it again."}
 	}
 	if h.CheckKey != "" && h.CheckKey != StockKey(*s) {
 		if h.ClampState == "simulated" {
@@ -655,6 +679,20 @@ func PreviewJaws(q JawRequest) (JawPreview, error) {
 	return JawPreview{s, JawStatuses(s), CheckContact(s)}, nil
 }
 
+func validFaceRegistration(r FaceRegistration) bool {
+	if !validPose(r.Face) || !finite(r.AngleError) || !finite(r.OffsetError) || !finite(r.RMS) {
+		return false
+	}
+	switch r.Source {
+	case "simulation":
+		return !r.HardwareVerified && (r.State == "simulated" || r.State == "stale")
+	case "machine":
+		return r.HardwareVerified && (r.State == "indicated" || r.State == "stale")
+	default:
+		return false
+	}
+}
+
 func validateJaws(s Setup, mounts bool) error {
 	for _, v := range s.Vises {
 		if v.Jaws == nil {
@@ -663,6 +701,9 @@ func validateJaws(s Setup, mounts bool) error {
 		j := v.Jaws
 		if e := validateInserts(v); e != nil {
 			return e
+		}
+		if j.MeasuredStepHeightMM != nil && (!finite(*j.MeasuredStepHeightMM) || *j.MeasuredStepHeightMM <= 0 || *j.MeasuredStepHeightMM > 20) {
+			return errors.New("measured step height must be greater than 0 and at most 20 mm")
 		}
 		for _, m := range []JawMount{j.Fixed, j.Adjustable} {
 			if m.MountRevision < 0 || !validPose(m.Pose) || !finite(m.SlotOffset) || math.Abs(m.SlotOffset) > 10000 {
@@ -685,15 +726,14 @@ func validateJaws(s Setup, mounts bool) error {
 			regs = append(regs, *j.Registration)
 		}
 		for _, r := range regs {
-			if r.HardwareVerified || r.Source != "simulation" || (r.State != "simulated" && r.State != "stale") || !validPose(r.Face) || !finite(r.AngleError) || !finite(r.OffsetError) || !finite(r.RMS) {
-				return errors.New("only finite simulated/stale face registration is supported; physical verification requires commissioning")
+			if !validFaceRegistration(r) {
+				return errors.New("face registration must be either a finite simulated/stale record or a hardware-verified machine/stale indication")
 			}
 		}
 	}
 	if s.Intended != nil && s.Intended.FixedRegistration != nil {
-		r := s.Intended.FixedRegistration
-		if r.HardwareVerified || r.Source != "simulation" {
-			return errors.New("intended setup cannot assert physical registration")
+		if !validFaceRegistration(*s.Intended.FixedRegistration) {
+			return errors.New("intended setup fixed registration is invalid")
 		}
 	}
 	h := s.Stock.Holding

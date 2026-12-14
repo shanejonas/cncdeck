@@ -21,18 +21,28 @@ import (
 )
 
 const (
-	mediaPolicySettingKey    = "media_recording_policy"
-	mediaDefaultVideoFPS     = 12
-	mediaMinVideoFPS         = 1
-	mediaMaxVideoFPS         = 30
-	mediaDefaultMaxStorageMB = 10240 // 10 GiB
-	mediaMinStorageMB        = 100
-	mediaMaxStorageMB        = 512000 // 500 GiB
-	mediaSpindleActiveMinRPM = 300.0
-	mediaSpindleOffGrace     = 4 * time.Second
-	mediaLiveSnapshotMaxAge  = 5 * time.Second
-	mediaFFmpegStopTimeout   = 4 * time.Second
-	mediaWAVHeaderSize       = 44
+	mediaPolicySettingKey           = "media_recording_policy"
+	mediaDefaultVideoFPS            = 12
+	mediaMinVideoFPS                = 1
+	mediaMaxVideoFPS                = 30
+	mediaDefaultVideoCRF            = 26
+	mediaMinVideoCRF                = 16
+	mediaMaxVideoCRF                = 35
+	mediaDefaultVideoMaxBitrateKbps = 2500
+	mediaMinVideoMaxBitrateKbps     = 250
+	mediaMaxVideoMaxBitrateKbps     = 20000
+	mediaDefaultMaxStorageMB        = 10240 // 10 GiB
+	mediaMinStorageMB               = 100
+	mediaMaxStorageMB               = 512000 // 500 GiB
+	mediaSpindleActiveMinRPM        = 300.0
+	mediaSpindleOffGrace            = 4 * time.Second
+	mediaLiveSnapshotMaxAge         = 5 * time.Second
+	mediaLiveSnapshotRotationMaxAge = 15 * time.Second
+	mediaSnapshotCacheTTL           = 1500 * time.Millisecond
+	mediaUSBReopenSettleDelay       = 200 * time.Millisecond
+	mediaUSBStartupVerifyTimeout    = 1500 * time.Millisecond
+	mediaFFmpegStopTimeout          = 4 * time.Second
+	mediaWAVHeaderSize              = 44
 )
 
 // ErrMediaNotFound is returned when no recorded video or audio exists for a job.
@@ -40,33 +50,43 @@ var ErrMediaNotFound = errors.New("flight media not found")
 
 // MediaRecordingPolicy configures automatic per-job webcam MP4 and microphone WAV capture.
 type MediaRecordingPolicy struct {
-	Enabled           bool      `json:"enabled"`
-	RecordVideo       bool      `json:"record_video"`
-	RecordAudio       bool      `json:"record_audio"`
-	SpindleActiveOnly bool      `json:"spindle_active_only"`
-	SplitByOperation  bool      `json:"split_by_operation"`
-	VideoFPS          int       `json:"video_fps"`
-	MaxStorageMB      int       `json:"max_storage_mb"`
-	UpdatedAt         time.Time `json:"updated_at,omitempty"`
+	Enabled            bool      `json:"enabled"`
+	RecordVideo        bool      `json:"record_video"`
+	RecordAudio        bool      `json:"record_audio"`
+	SpindleActiveOnly  bool      `json:"spindle_active_only"`
+	SplitByOperation   bool      `json:"split_by_operation"`
+	VideoFPS           int       `json:"video_fps"`
+	VideoCRF           int       `json:"video_crf,omitempty"`
+	VideoMaxBitrateKbps int      `json:"video_max_bitrate_kbps,omitempty"`
+	MaxStorageMB       int       `json:"max_storage_mb"`
+	UpdatedAt          time.Time `json:"updated_at,omitempty"`
 }
 
 // DefaultMediaRecordingPolicy returns the default spindle-gated, op-split
-// 720p@12fps + 16kHz WAV policy.
+// 1080p@12fps (CRF 26, 2500 kbps cap) + 16kHz WAV policy.
 func DefaultMediaRecordingPolicy() MediaRecordingPolicy {
 	return MediaRecordingPolicy{
-		Enabled:           true,
-		RecordVideo:       true,
-		RecordAudio:       true,
-		SpindleActiveOnly: true,
-		SplitByOperation:  true,
-		VideoFPS:          mediaDefaultVideoFPS,
-		MaxStorageMB:      mediaDefaultMaxStorageMB,
+		Enabled:             true,
+		RecordVideo:         true,
+		RecordAudio:         true,
+		SpindleActiveOnly:   true,
+		SplitByOperation:    true,
+		VideoFPS:            mediaDefaultVideoFPS,
+		VideoCRF:            mediaDefaultVideoCRF,
+		VideoMaxBitrateKbps: mediaDefaultVideoMaxBitrateKbps,
+		MaxStorageMB:        mediaDefaultMaxStorageMB,
 	}
 }
 
 func normalizeMediaRecordingPolicy(p MediaRecordingPolicy) MediaRecordingPolicy {
 	if p.VideoFPS < mediaMinVideoFPS || p.VideoFPS > mediaMaxVideoFPS {
 		p.VideoFPS = mediaDefaultVideoFPS
+	}
+	if p.VideoCRF < mediaMinVideoCRF || p.VideoCRF > mediaMaxVideoCRF {
+		p.VideoCRF = mediaDefaultVideoCRF
+	}
+	if p.VideoMaxBitrateKbps < mediaMinVideoMaxBitrateKbps || p.VideoMaxBitrateKbps > mediaMaxVideoMaxBitrateKbps {
+		p.VideoMaxBitrateKbps = mediaDefaultVideoMaxBitrateKbps
 	}
 	if p.MaxStorageMB < mediaMinStorageMB || p.MaxStorageMB > mediaMaxStorageMB {
 		p.MaxStorageMB = mediaDefaultMaxStorageMB
@@ -93,22 +113,37 @@ type MediaSegment struct {
 	DurationSec    float64   `json:"duration_sec"`
 }
 
+// FlightTimelapse describes one telemetry-synced timelapse MP4 generated from
+// a flight recording's recorded video segments.
+type FlightTimelapse struct {
+	Name        string    `json:"name"`
+	Mode        string    `json:"mode"` // "stepdowns" or "passes"
+	File        string    `json:"file"`
+	SizeBytes   int64     `json:"size_bytes"`
+	DurationSec float64   `json:"duration_sec"`
+	FrameCount  int       `json:"frame_count"`
+	Width       int       `json:"width,omitempty"`
+	Height      int       `json:"height,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 // FlightMedia summarizes the recorded webcam video and microphone WAV files
 // attached to a job's FlightRecording and Debug Bundle.
 type FlightMedia struct {
-	VideoFile         string         `json:"video_file,omitempty"`
-	VideoBytes        int64          `json:"video_bytes,omitempty"`
-	VideoDurationSec  float64        `json:"video_duration_sec,omitempty"`
-	VideoFPS          int            `json:"video_fps,omitempty"`
-	VideoHasAudio     bool           `json:"video_has_audio,omitempty"`
-	AudioFile         string         `json:"audio_file,omitempty"`
-	AudioBytes        int64          `json:"audio_bytes,omitempty"`
-	AudioDurationSec  float64        `json:"audio_duration_sec,omitempty"`
-	AudioSampleRateHz int            `json:"audio_sample_rate_hz,omitempty"`
-	SpindleActiveOnly bool           `json:"spindle_active_only,omitempty"`
-	SplitByOperation  bool           `json:"split_by_operation,omitempty"`
-	Segments          []MediaSegment `json:"segments,omitempty"`
-	Warnings          []string       `json:"warnings,omitempty"`
+	VideoFile         string            `json:"video_file,omitempty"`
+	VideoBytes        int64             `json:"video_bytes,omitempty"`
+	VideoDurationSec  float64           `json:"video_duration_sec,omitempty"`
+	VideoFPS          int               `json:"video_fps,omitempty"`
+	VideoHasAudio     bool              `json:"video_has_audio,omitempty"`
+	AudioFile         string            `json:"audio_file,omitempty"`
+	AudioBytes        int64             `json:"audio_bytes,omitempty"`
+	AudioDurationSec  float64           `json:"audio_duration_sec,omitempty"`
+	AudioSampleRateHz int               `json:"audio_sample_rate_hz,omitempty"`
+	SpindleActiveOnly bool              `json:"spindle_active_only,omitempty"`
+	SplitByOperation  bool              `json:"split_by_operation,omitempty"`
+	Segments          []MediaSegment    `json:"segments,omitempty"`
+	Timelapses        []FlightTimelapse `json:"timelapses,omitempty"`
+	Warnings          []string          `json:"warnings,omitempty"`
 }
 
 // MediaRecorderStatus reports live A/V recording state for UI and MCP inspection.
@@ -205,7 +240,9 @@ func (c *Controller) WaitMediaFinalize() {
 
 // LiveCameraSnapshot returns a live camera JPEG, reading directly from the active
 // video recorder's snapshot tee when recording is active on a USB camera so
-// /camera/snapshot and visual checkpoints never contend with ffmpeg.
+// /camera/snapshot and visual checkpoints never contend with ffmpeg. Idle
+// snapshot calls share a 1.5 s in-memory cache per source so concurrent browser
+// tabs do not open the USB device repeatedly.
 func (c *Controller) LiveCameraSnapshot(ctx context.Context, fallbackSource string) ([]byte, string, error) {
 	src := strings.TrimSpace(fallbackSource)
 	if src == "" && c != nil {
@@ -215,14 +252,28 @@ func (c *Controller) LiveCameraSnapshot(ctx context.Context, fallbackSource stri
 		return c.renderSimCameraSnapshot()
 	}
 	if c != nil && c.media != nil {
-		if data, ct, ok := c.media.liveSnapshot(); ok {
+		if data, ct, ok, usbOwned := c.media.liveSnapshot(ctx); ok {
 			return data, ct, nil
+		} else if usbOwned {
+			return nil, "", errors.New("camera is busy with an active USB recording session")
+		}
+		if isUSBCameraSource(src) {
+			if data, ct, ok := c.media.cachedSnapshot(src); ok {
+				return data, ct, nil
+			}
 		}
 	}
 	if src == "" {
 		return nil, "", errors.New("camera source is not configured")
 	}
-	return CaptureCameraSnapshot(ctx, src)
+	data, ct, err := CaptureCameraSnapshot(ctx, src)
+	if err != nil {
+		return nil, "", err
+	}
+	if c != nil && c.media != nil && isUSBCameraSource(src) {
+		c.media.storeCachedSnapshot(src, data, ct)
+	}
+	return data, ct, nil
 }
 
 func (c *Controller) mediaBaseDir() string {
@@ -410,6 +461,21 @@ func (c *Controller) FlightMediaFiles(jobID string) []struct {
 	}
 	addIfPresent("video.mp4", filepath.Join(jobDir, "video.mp4"), "video/mp4", true)
 	addIfPresent("audio.wav", filepath.Join(jobDir, "audio.wav"), "audio/wav", false)
+
+	if rootEntries, err := os.ReadDir(jobDir); err == nil {
+		slices.SortFunc(rootEntries, func(a, b os.DirEntry) int {
+			return strings.Compare(a.Name(), b.Name())
+		})
+		for _, e := range rootEntries {
+			if e.IsDir() {
+				continue
+			}
+			low := strings.ToLower(e.Name())
+			if strings.HasPrefix(low, "timelapse_") && strings.HasSuffix(low, ".mp4") {
+				addIfPresent(e.Name(), filepath.Join(jobDir, e.Name()), "video/mp4", true)
+			}
+		}
+	}
 
 	opsDir := filepath.Join(jobDir, "ops")
 	if entries, err := os.ReadDir(opsDir); err == nil {
@@ -603,11 +669,41 @@ type videoSegmentProc struct {
 	stdin      io.WriteCloser
 	cmd        *exec.Cmd
 	httpMode   bool
+	usbMode    bool
 	errMu      sync.Mutex
 	errMsg     string
 }
 
-func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSource string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
+func (p *videoSegmentProc) ErrMsg() string {
+	if p == nil {
+		return ""
+	}
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	return p.errMsg
+}
+
+func mediaVideoEncodeArgs(crf, maxBitrateKbps int) []string {
+	if crf < mediaMinVideoCRF || crf > mediaMaxVideoCRF {
+		crf = mediaDefaultVideoCRF
+	}
+	if maxBitrateKbps < mediaMinVideoMaxBitrateKbps || maxBitrateKbps > mediaMaxVideoMaxBitrateKbps {
+		maxBitrateKbps = mediaDefaultVideoMaxBitrateKbps
+	}
+	bufsizeKbps := maxBitrateKbps * 2
+	return []string{
+		"-c:v", "libx264",
+		"-preset", "fast",
+		"-crf", fmt.Sprintf("%d", crf),
+		"-maxrate", fmt.Sprintf("%dk", maxBitrateKbps),
+		"-bufsize", fmt.Sprintf("%dk", bufsizeKbps),
+		"-g", "60",
+		"-pix_fmt", "yuv420p",
+		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+	}
+}
+
+func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSource string, fps, crf, maxBitrateKbps int, segPath, latestPath string) (*videoSegmentProc, error) {
 	trimmed := strings.TrimSpace(cameraSource)
 	if strings.HasPrefix(trimmed, "sim://") {
 		if ctrl == nil || ctrl.Simulator() == nil {
@@ -621,7 +717,7 @@ func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSo
 			fps = mediaDefaultVideoFPS
 		}
 		ctx, cancel := context.WithCancel(parentCtx)
-		return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, segPath, latestPath, func(context.Context) ([]byte, string, error) {
+		return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, crf, maxBitrateKbps, segPath, latestPath, func(context.Context) ([]byte, string, error) {
 			return ctrl.renderSimCameraSnapshot()
 		})
 	}
@@ -637,14 +733,14 @@ func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSo
 		fps = mediaDefaultVideoFPS
 	}
 
-	ctx, cancel := context.WithCancel(parentCtx)
 	if backend == "http" {
-		return startHTTPVideoSegment(ctx, cancel, ffmpegPath, spec, fps, segPath, latestPath)
+		ctx, cancel := context.WithCancel(parentCtx)
+		return startHTTPVideoSegment(ctx, cancel, ffmpegPath, spec, fps, crf, maxBitrateKbps, segPath, latestPath)
 	}
-	return startUSBVideoSegment(ctx, cancel, ffmpegPath, backend, spec, fps, segPath, latestPath)
+	return startUSBVideoSegment(parentCtx, ffmpegPath, backend, spec, fps, crf, maxBitrateKbps, segPath, latestPath)
 }
 
-func startUSBVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath, backend, spec string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
+func startUSBVideoSegmentAttempt(parentCtx context.Context, ffmpegPath, backend, spec string, fps, crf, maxBitrateKbps int, segPath, latestPath string) (*videoSegmentProc, error) {
 	inputArgs := []string{"-loglevel", "error", "-f", backend}
 	if backend == "avfoundation" {
 		inputArgs = append(inputArgs, "-framerate", "30", "-video_size", "1920x1080", "-pixel_format", "uyvy422", "-i", spec)
@@ -655,19 +751,34 @@ func startUSBVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpeg
 		"-map", "0:v",
 		"-r", fmt.Sprintf("%d", fps),
 		"-vf", "scale='min(1920,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
-		"-c:v", "libx264",
-		"-preset", "veryfast",
-		"-crf", "20",
-		"-pix_fmt", "yuv420p",
-		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+	}
+	outputArgs = append(outputArgs, mediaVideoEncodeArgs(crf, maxBitrateKbps)...)
+	outputArgs = append(outputArgs,
 		"-y", segPath,
 		"-map", "0:v",
 		"-vf", "fps=2,scale='min(1920,iw)':-2",
 		"-q:v", "2",
 		"-update", "1",
 		"-y", latestPath,
-	}
+	)
 	args := append(inputArgs, outputArgs...)
+
+	usbCameraCaptureMu.Lock()
+	defer usbCameraCaptureMu.Unlock()
+
+	if !usbCameraLastStopAt.IsZero() {
+		if wait := mediaUSBReopenSettleDelay - time.Since(usbCameraLastStopAt); wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-parentCtx.Done():
+				timer.Stop()
+				return nil, parentCtx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+
+	ctx, cancel := context.WithCancel(parentCtx)
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -687,6 +798,7 @@ func startUSBVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpeg
 		done:       make(chan struct{}),
 		stdin:      stdin,
 		cmd:        cmd,
+		usbMode:    true,
 	}
 	go func() {
 		defer close(p.done)
@@ -705,16 +817,64 @@ func startUSBVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpeg
 			p.errMu.Unlock()
 		}
 	}()
-	return p, nil
+
+	// Verify startup while holding usbCameraCaptureMu so no snapshot request
+	// races AVFoundation open. Exit early once segPath receives >256 bytes,
+	// or return an error if ffmpeg exits immediately during open.
+	deadline := time.Now().Add(mediaUSBStartupVerifyTimeout)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-p.done:
+			cancel()
+			usbCameraLastStopAt = time.Now()
+			msg := p.ErrMsg()
+			if msg == "" {
+				msg = "ffmpeg exited immediately on startup"
+			}
+			return nil, errors.New(msg)
+		case <-parentCtx.Done():
+			cancel()
+			<-p.done
+			usbCameraLastStopAt = time.Now()
+			return nil, parentCtx.Err()
+		case <-ticker.C:
+			if info, statErr := os.Stat(segPath); statErr == nil && info.Size() > 256 {
+				return p, nil
+			}
+			if time.Now().After(deadline) {
+				// ffmpeg is still running after 1.5 s (device open succeeded).
+				return p, nil
+			}
+		}
+	}
 }
 
-func startHTTPVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath, cameraURL string, fps int, segPath, latestPath string) (*videoSegmentProc, error) {
-	return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, segPath, latestPath, func(feedCtx context.Context) ([]byte, string, error) {
+func startUSBVideoSegment(parentCtx context.Context, ffmpegPath, backend, spec string, fps, crf, maxBitrateKbps int, segPath, latestPath string) (*videoSegmentProc, error) {
+	p, err := startUSBVideoSegmentAttempt(parentCtx, ffmpegPath, backend, spec, fps, crf, maxBitrateKbps, segPath, latestPath)
+	if err == nil {
+		return p, nil
+	}
+	if parentCtx.Err() != nil {
+		return nil, err
+	}
+	// Retry once on immediate startup failure (for example AVFoundation transient busy).
+	_ = os.Remove(segPath)
+	p2, err2 := startUSBVideoSegmentAttempt(parentCtx, ffmpegPath, backend, spec, fps, crf, maxBitrateKbps, segPath, latestPath)
+	if err2 != nil {
+		return nil, fmt.Errorf("%w (retry failed: %v)", err, err2)
+	}
+	return p2, nil
+}
+
+func startHTTPVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath, cameraURL string, fps, crf, maxBitrateKbps int, segPath, latestPath string) (*videoSegmentProc, error) {
+	return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, crf, maxBitrateKbps, segPath, latestPath, func(feedCtx context.Context) ([]byte, string, error) {
 		return fetchHTTPVisionImage(feedCtx, cameraURL)
 	})
 }
 
-func startFrameFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath string, fps int, segPath, latestPath string, fetchFrame func(context.Context) ([]byte, string, error)) (*videoSegmentProc, error) {
+func startFrameFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath string, fps, crf, maxBitrateKbps int, segPath, latestPath string, fetchFrame func(context.Context) ([]byte, string, error)) (*videoSegmentProc, error) {
 	args := []string{
 		"-loglevel", "error",
 		"-f", "image2pipe",
@@ -722,13 +882,9 @@ func startFrameFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, 
 		"-framerate", fmt.Sprintf("%d", fps),
 		"-i", "pipe:0",
 		"-vf", "scale='min(1920,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
-		"-c:v", "libx264",
-		"-preset", "veryfast",
-		"-crf", "20",
-		"-pix_fmt", "yuv420p",
-		"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
-		"-y", segPath,
 	}
+	args = append(args, mediaVideoEncodeArgs(crf, maxBitrateKbps)...)
+	args = append(args, "-y", segPath)
 	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -806,6 +962,9 @@ func (p *videoSegmentProc) Stop() {
 	if p == nil {
 		return
 	}
+	if p.usbMode {
+		defer noteUSBCameraStopped()
+	}
 	if p.httpMode {
 		if p.feedCancel != nil {
 			p.feedCancel()
@@ -834,11 +993,13 @@ func (p *videoSegmentProc) Stop() {
 }
 
 type recordedSegmentRun struct {
-	seg        MediaSegment
-	opKey      string
-	pauseEpoch int
-	videoPath  string
-	audioPath  string
+	seg         MediaSegment
+	opKey       string
+	pauseEpoch  int
+	videoPath   string
+	audioPath   string
+	videoProc   *videoSegmentProc
+	expectVideo bool
 }
 
 type activeMediaSession struct {
@@ -872,6 +1033,9 @@ type activeMediaSession struct {
 	lastOpName       string
 	pauseEpoch       int
 
+	lastValidSnap   []byte
+	lastValidSnapAt time.Time
+
 	runs          []recordedSegmentRun
 	curSeg        *MediaSegment
 	accumVideoSec float64
@@ -885,6 +1049,16 @@ func (s *activeMediaSession) resolveOperation(lineNum, activeTool int) (opKey, o
 			if lineNum >= op.StartLine && lineNum <= op.EndLine {
 				return fmt.Sprintf("op%02d:%s", i+1, op.Name), op.Name
 			}
+		}
+		// Clamp preamble lines before the first operation to ops[0] and trailing
+		// footer lines after the last operation to ops[last] so header/footer
+		// spin-up ticks never split into a bogus Tool_T# clip.
+		if lineNum < s.ops[0].StartLine {
+			return fmt.Sprintf("op%02d:%s", 1, s.ops[0].Name), s.ops[0].Name
+		}
+		lastIdx := len(s.ops) - 1
+		if lineNum > s.ops[lastIdx].EndLine {
+			return fmt.Sprintf("op%02d:%s", lastIdx+1, s.ops[lastIdx].Name), s.ops[lastIdx].Name
 		}
 	}
 	if lineNum <= 0 && len(s.ops) > 0 {
@@ -911,6 +1085,12 @@ type mediaRecorder struct {
 	active       *activeMediaSession
 	closed       bool
 	bgWG         sync.WaitGroup
+
+	snapCacheMu   sync.Mutex
+	snapCacheSrc  string
+	snapCacheData []byte
+	snapCacheCT   string
+	snapCacheAt   time.Time
 }
 
 func newMediaRecorder(c *Controller) *mediaRecorder {
@@ -980,25 +1160,134 @@ func (mr *mediaRecorder) status(pol MediaRecordingPolicy) MediaRecorderStatus {
 	return st
 }
 
-func (mr *mediaRecorder) liveSnapshot() ([]byte, string, bool) {
+func readValidSnapshotFile(path string, maxAge time.Duration) ([]byte, bool) {
+	if path == "" {
+		return nil, false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() < 100 || time.Since(info.ModTime()) > maxAge {
+		return nil, false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !isValidJPEG(data) {
+		return nil, false
+	}
+	return data, true
+}
+
+func (mr *mediaRecorder) cachedSnapshot(src string) ([]byte, string, bool) {
+	if src == "" {
+		return nil, "", false
+	}
+	mr.snapCacheMu.Lock()
+	defer mr.snapCacheMu.Unlock()
+	if mr.snapCacheSrc == src && len(mr.snapCacheData) > 0 && time.Since(mr.snapCacheAt) < mediaSnapshotCacheTTL {
+		return slices.Clone(mr.snapCacheData), mr.snapCacheCT, true
+	}
+	return nil, "", false
+}
+
+func (mr *mediaRecorder) storeCachedSnapshot(src string, data []byte, ct string) {
+	if src == "" || len(data) == 0 || ct == "" {
+		return
+	}
+	mr.snapCacheMu.Lock()
+	mr.snapCacheSrc = src
+	mr.snapCacheData = slices.Clone(data)
+	mr.snapCacheCT = ct
+	mr.snapCacheAt = time.Now()
+	mr.snapCacheMu.Unlock()
+}
+
+// liveSnapshot reads a complete JPEG frame from the active recording session's
+// snapshot tee. When an active USB camera recording session owns the device
+// (including brief segment rotations where videoProc is temporarily nil),
+// usbOwned is returned true so LiveCameraSnapshot never falls through to raw
+// CaptureCameraSnapshot and contends on AVFoundation/V4L2.
+func (mr *mediaRecorder) liveSnapshot(ctx context.Context) (data []byte, ct string, ok bool, usbOwned bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	mr.mu.Lock()
-	var snapPath string
-	if mr.active != nil && mr.active.videoProc != nil {
-		snapPath = mr.active.latestSnapPath
+	sess := mr.active
+	if sess == nil || sess.cameraSource == "" {
+		mr.mu.Unlock()
+		return nil, "", false, false
 	}
+	snapPath := sess.latestSnapPath
+	videoActive := sess.videoProc != nil
+	isUSB := isUSBCameraSource(sess.cameraSource)
+	fallback := slices.Clone(sess.lastValidSnap)
+	fallbackAt := sess.lastValidSnapAt
 	mr.mu.Unlock()
-	if snapPath == "" {
-		return nil, "", false
+
+	maxAge := mediaLiveSnapshotMaxAge
+	if !videoActive {
+		maxAge = mediaLiveSnapshotRotationMaxAge
 	}
-	info, err := os.Stat(snapPath)
-	if err != nil || info.IsDir() || info.Size() < 100 || time.Since(info.ModTime()) > mediaLiveSnapshotMaxAge {
-		return nil, "", false
+
+	// Retry briefly on torn mid-write reads before falling back.
+	for attempt := 0; attempt < 3; attempt++ {
+		if frame, valid := readValidSnapshotFile(snapPath, maxAge); valid {
+			mr.mu.Lock()
+			if mr.active == sess {
+				sess.lastValidSnap = slices.Clone(frame)
+				sess.lastValidSnapAt = time.Now()
+			}
+			mr.mu.Unlock()
+			return frame, "image/jpeg", true, isUSB
+		}
+		if attempt < 2 {
+			timer := time.NewTimer(40 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if len(fallback) > 0 && time.Since(fallbackAt) <= mediaLiveSnapshotRotationMaxAge {
+					return fallback, "image/jpeg", true, isUSB
+				}
+				return nil, "", false, isUSB
+			case <-timer.C:
+			}
+		}
 	}
-	data, err := os.ReadFile(snapPath)
-	if err != nil || len(data) < 2 || data[0] != 0xFF || data[1] != 0xD8 {
-		return nil, "", false
+
+	if len(fallback) > 0 && time.Since(fallbackAt) <= mediaLiveSnapshotRotationMaxAge {
+		return fallback, "image/jpeg", true, isUSB
 	}
-	return data, "image/jpeg", true
+
+	if !isUSB {
+		return nil, "", false, false
+	}
+
+	// Active USB recording session with no frame yet (for example right as the
+	// first segment starts or rotates): wait briefly for latest.jpg rather than
+	// opening a competing USB capture process.
+	waitDeadline := time.Now().Add(1200 * time.Millisecond)
+	ticker := time.NewTicker(80 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(waitDeadline) {
+		select {
+		case <-ctx.Done():
+			return nil, "", false, true
+		case <-ticker.C:
+			if frame, valid := readValidSnapshotFile(snapPath, mediaLiveSnapshotRotationMaxAge); valid {
+				mr.mu.Lock()
+				if mr.active == sess {
+					sess.lastValidSnap = slices.Clone(frame)
+					sess.lastValidSnapAt = time.Now()
+				}
+				mr.mu.Unlock()
+				return frame, "image/jpeg", true, true
+			}
+			mr.mu.Lock()
+			stillActive := mr.active == sess
+			mr.mu.Unlock()
+			if !stillActive {
+				return nil, "", false, false
+			}
+		}
+	}
+	return nil, "", false, true
 }
 
 func (mr *mediaRecorder) onJobBegin(jobID, jobName, programSHA256 string) {
@@ -1133,16 +1422,35 @@ func (mr *mediaRecorder) stopDetachedAsync(sess *activeMediaSession, proc *video
 	}()
 }
 
+func effectiveSegmentStartTime(sampleAt, waitBegin time.Time) time.Time {
+	now := time.Now().UTC()
+	if sampleAt.IsZero() {
+		return now
+	}
+	skew := now.Sub(sampleAt)
+	if skew < 0 {
+		skew = -skew
+	}
+	if skew <= 5*time.Second {
+		return now
+	}
+	if !waitBegin.IsZero() {
+		return sampleAt.Add(time.Since(waitBegin))
+	}
+	return sampleAt
+}
+
 func (mr *mediaRecorder) runSessionWorker(sess *activeMediaSession) {
 	defer mr.bgWG.Done()
 
 	if !sess.policy.SpindleActiveOnly {
 		mr.mu.Lock()
-		if !mr.closed && !sess.aborted && !sess.recording {
-			opKey, opName := sess.resolveOperation(0, 0)
-			mr.startSegmentLocked(sess, time.Now().UTC(), 0, 0, opKey, opName)
-		}
+		shouldStart := !mr.closed && !sess.aborted && !sess.recording
+		opKey, opName := sess.resolveOperation(0, 0)
 		mr.mu.Unlock()
+		if shouldStart {
+			mr.startSegment(sess, time.Now().UTC(), time.Time{}, 0, 0, opKey, opName)
+		}
 	}
 
 	for {
@@ -1206,12 +1514,9 @@ func (mr *mediaRecorder) processTelemetrySample(sess *activeMediaSession, sample
 		if !sess.recording {
 			if sample.State == "Run" {
 				mr.mu.Unlock()
+				waitBegin := time.Now()
 				sess.stopWG.Wait()
-				mr.mu.Lock()
-				if !sess.aborted && !sess.recording {
-					mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
-				}
-				mr.mu.Unlock()
+				mr.startSegment(sess, at, waitBegin, sample.ActiveTool, sample.LineNumber, opKey, opName)
 				return
 			}
 			mr.mu.Unlock()
@@ -1220,13 +1525,10 @@ func (mr *mediaRecorder) processTelemetrySample(sess *activeMediaSession, sample
 		if sess.policy.SplitByOperation && sample.LineNumber > 0 && opKey != sess.curOpKey {
 			oldProc, oldWAV := mr.detachSegmentLocked(sess, at, false)
 			mr.mu.Unlock()
+			waitBegin := time.Now()
 			stopDetachedMedia(oldProc, oldWAV)
 			sess.stopWG.Wait()
-			mr.mu.Lock()
-			if !sess.aborted && !sess.recording {
-				mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
-			}
-			mr.mu.Unlock()
+			mr.startSegment(sess, at, waitBegin, sample.ActiveTool, sample.LineNumber, opKey, opName)
 			return
 		}
 		if sess.curSeg != nil {
@@ -1246,24 +1548,18 @@ func (mr *mediaRecorder) processTelemetrySample(sess *activeMediaSession, sample
 		sess.spindleIdleSince = time.Time{}
 		if !sess.recording {
 			mr.mu.Unlock()
+			waitBegin := time.Now()
 			sess.stopWG.Wait()
-			mr.mu.Lock()
-			if !sess.aborted && !sess.recording {
-				mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
-			}
-			mr.mu.Unlock()
+			mr.startSegment(sess, at, waitBegin, sample.ActiveTool, sample.LineNumber, opKey, opName)
 			return
 		}
 		if sess.policy.SplitByOperation && sample.LineNumber > 0 && opKey != sess.curOpKey {
 			oldProc, oldWAV := mr.detachSegmentLocked(sess, at, false)
 			mr.mu.Unlock()
+			waitBegin := time.Now()
 			stopDetachedMedia(oldProc, oldWAV)
 			sess.stopWG.Wait()
-			mr.mu.Lock()
-			if !sess.aborted && !sess.recording {
-				mr.startSegmentLocked(sess, at, sample.ActiveTool, sample.LineNumber, opKey, opName)
-			}
-			mr.mu.Unlock()
+			mr.startSegment(sess, at, waitBegin, sample.ActiveTool, sample.LineNumber, opKey, opName)
 			return
 		}
 		if sess.curSeg != nil {
@@ -1321,15 +1617,43 @@ func (mr *mediaRecorder) pauseJob(jobID, _ string) {
 	mr.stopDetachedAsync(sess, oldProc, oldWAV)
 }
 
-func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Time, toolNum, lineNum int, opKey, opName string) {
-	if sess.recording {
+func (mr *mediaRecorder) startSegment(sess *activeMediaSession, sampleAt, waitBegin time.Time, toolNum, lineNum int, opKey, opName string) {
+	mr.mu.Lock()
+	if mr.closed || sess.aborted || sess.recording {
+		mr.mu.Unlock()
 		return
 	}
 	segIdx := len(sess.runs)
+	camSrc := sess.cameraSource
+	pol := sess.policy
+	jobDir := sess.jobDir
+	latestSnap := sess.latestSnapPath
+	mr.mu.Unlock()
+
+	var (
+		proc    *videoSegmentProc
+		segPath string
+		vidErr  error
+	)
+	if camSrc != "" {
+		segPath = filepath.Join(jobDir, fmt.Sprintf("seg_%03d.mp4", segIdx))
+		proc, vidErr = startVideoSegmentProc(mr.bgCtx(), mr.ctrl, camSrc, pol.VideoFPS, pol.VideoCRF, pol.VideoMaxBitrateKbps, segPath, latestSnap)
+	}
+
+	mr.mu.Lock()
+	if mr.closed || sess.aborted || sess.recording {
+		mr.mu.Unlock()
+		if proc != nil {
+			proc.Stop()
+		}
+		return
+	}
+
+	startedAt := effectiveSegmentStartTime(sampleAt, waitBegin)
 	seg := &MediaSegment{
 		Index:          segIdx,
 		OperationName:  opName,
-		StartedAt:      at,
+		StartedAt:      startedAt,
 		ActiveTool:     toolNum,
 		StartLine:      lineNum,
 		EndLine:        lineNum,
@@ -1353,13 +1677,10 @@ func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Ti
 		}
 	}
 
-	if sess.cameraSource != "" {
-		segPath := filepath.Join(sess.jobDir, fmt.Sprintf("seg_%03d.mp4", segIdx))
-		parentCtx := mr.bgCtx()
-		proc, err := startVideoSegmentProc(parentCtx, mr.ctrl, sess.cameraSource, sess.policy.VideoFPS, segPath, sess.latestSnapPath)
-		if err != nil {
-			sess.warnings = append(sess.warnings, "video segment start failed: "+err.Error())
-		} else {
+	if camSrc != "" {
+		if vidErr != nil {
+			sess.warnings = append(sess.warnings, fmt.Sprintf("segment %d (%s) video start failed: %v", segIdx, opName, vidErr))
+		} else if proc != nil {
 			sess.videoProc = proc
 			sess.curVideoPath = segPath
 		}
@@ -1368,6 +1689,7 @@ func (mr *mediaRecorder) startSegmentLocked(sess *activeMediaSession, at time.Ti
 	sess.curSeg = seg
 	sess.recording = true
 	sess.paused = false
+	mr.mu.Unlock()
 }
 
 func (mr *mediaRecorder) detachSegmentLocked(sess *activeMediaSession, at time.Time, bumpPauseEpoch bool) (*videoSegmentProc, *wavFileWriter) {
@@ -1403,11 +1725,13 @@ func (mr *mediaRecorder) detachSegmentLocked(sess *activeMediaSession, at time.T
 			sess.accumVideoSec += dur
 		}
 		sess.runs = append(sess.runs, recordedSegmentRun{
-			seg:        seg,
-			opKey:      sess.curOpKey,
-			pauseEpoch: sess.pauseEpoch,
-			videoPath:  sess.curVideoPath,
-			audioPath:  sess.curAudioPath,
+			seg:         seg,
+			opKey:       sess.curOpKey,
+			pauseEpoch:  sess.pauseEpoch,
+			videoPath:   sess.curVideoPath,
+			audioPath:   sess.curAudioPath,
+			videoProc:   proc,
+			expectVideo: proc != nil,
 		})
 		sess.curSeg = nil
 	}
@@ -1492,6 +1816,27 @@ func (mr *mediaRecorder) finalizeSession(sess *activeMediaSession) {
 				validVid = r.videoPath
 			} else {
 				_ = os.Remove(r.videoPath)
+				if r.expectVideo {
+					detail := ""
+					if r.videoProc != nil {
+						detail = r.videoProc.ErrMsg()
+					}
+					if detail != "" {
+						media.Warnings = append(media.Warnings, fmt.Sprintf("segment %d (%s) video dropped: %s", r.seg.Index, r.seg.OperationName, detail))
+					} else {
+						media.Warnings = append(media.Warnings, fmt.Sprintf("segment %d (%s) video missing or empty", r.seg.Index, r.seg.OperationName))
+					}
+				}
+			}
+		} else if r.expectVideo {
+			detail := ""
+			if r.videoProc != nil {
+				detail = r.videoProc.ErrMsg()
+			}
+			if detail != "" {
+				media.Warnings = append(media.Warnings, fmt.Sprintf("segment %d (%s) video failed: %s", r.seg.Index, r.seg.OperationName, detail))
+			} else {
+				media.Warnings = append(media.Warnings, fmt.Sprintf("segment %d (%s) video missing", r.seg.Index, r.seg.OperationName))
 			}
 		}
 		if r.audioPath != "" {
@@ -1689,6 +2034,34 @@ func (mr *mediaRecorder) finalizeSession(sess *activeMediaSession) {
 	}
 }
 
+// mediaRemuxTimeout scales ffmpeg stitch/mux timeouts proportionally to total
+// input size (minimum 60 s, +1 s per 10 MiB, maximum 10 min) so multi-gigabyte
+// 1080p cuts never abort mid-remux.
+func mediaRemuxTimeout(paths ...string) time.Duration {
+	const (
+		minTimeout        = 60 * time.Second
+		maxTimeout        = 10 * time.Minute
+		bytesPerSecondRef = 10 * 1024 * 1024 // 10 MiB/s
+	)
+	var totalBytes int64
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			totalBytes += info.Size()
+		}
+	}
+	scaled := time.Duration(totalBytes/bytesPerSecondRef) * time.Second
+	if scaled < minTimeout {
+		return minTimeout
+	}
+	if scaled > maxTimeout {
+		return maxTimeout
+	}
+	return scaled
+}
+
 func stitchVideoSegments(segPaths []string, outPath string) error {
 	return stitchVideoSegmentsCtx(context.Background(), segPaths, outPath)
 }
@@ -1713,7 +2086,7 @@ func stitchVideoSegmentsCtx(parentCtx context.Context, segPaths []string, outPat
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, mediaRemuxTimeout(segPaths...))
 	defer cancel()
 
 	if len(segPaths) == 1 {
@@ -1777,7 +2150,7 @@ func muxAudioIntoMP4Ctx(parentCtx context.Context, videoPath, wavPath string) er
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(parentCtx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, mediaRemuxTimeout(videoPath, wavPath))
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegPath,
 		"-nostdin", "-loglevel", "error",
@@ -1807,6 +2180,18 @@ func muxAudioIntoMP4Ctx(parentCtx context.Context, videoPath, wavPath string) er
 	return os.Rename(tmpPath, videoPath)
 }
 
+func isTier1PrunableMP4(relPath string) bool {
+	base := strings.ToLower(filepath.Base(relPath))
+	if !strings.HasSuffix(base, ".mp4") {
+		return false
+	}
+	// Always preserve compact generated timelapses in Tier 1.
+	if strings.HasPrefix(base, "timelapse_") {
+		return false
+	}
+	return true
+}
+
 func pruneOldMediaDirs(baseDir string, maxStorageMB int, keepJobID string) {
 	if baseDir == "" || maxStorageMB <= 0 {
 		return
@@ -1820,6 +2205,7 @@ func pruneOldMediaDirs(baseDir string, maxStorageMB int, keepJobID string) {
 		path    string
 		size    int64
 		modTime time.Time
+		removed bool
 	}
 	var dirs []dirInfo
 	var totalBytes int64
@@ -1864,15 +2250,80 @@ func pruneOldMediaDirs(baseDir string, maxStorageMB int, keepJobID string) {
 		}
 		return strings.Compare(a.name, b.name)
 	})
-	for _, d := range dirs {
+
+	// Tier 1: drop bulky raw MP4 files (segment, stitched, and cached spindle
+	// remuxes) from oldest jobs first while preserving lossless WAVs and
+	// compact timelapse_*.mp4 artifacts. Remove empty job directories afterward.
+	for i := range dirs {
+		if totalBytes <= limitBytes {
+			return
+		}
+		d := &dirs[i]
+		if d.name == keepJobID {
+			continue
+		}
+		var prunable []struct {
+			path string
+			size int64
+		}
+		remainingFiles := 0
+		_ = filepath.WalkDir(d.path, func(p string, entry os.DirEntry, walkErr error) error {
+			if walkErr != nil || entry.IsDir() {
+				return nil
+			}
+			rel, relErr := filepath.Rel(d.path, p)
+			if relErr != nil {
+				rel = entry.Name()
+			}
+			if isTier1PrunableMP4(rel) {
+				var sz int64
+				if fi, fiErr := entry.Info(); fiErr == nil {
+					sz = fi.Size()
+				}
+				prunable = append(prunable, struct {
+					path string
+					size int64
+				}{path: p, size: sz})
+			} else {
+				remainingFiles++
+			}
+			return nil
+		})
+		for _, f := range prunable {
+			if os.Remove(f.path) == nil {
+				totalBytes -= f.size
+				d.size -= f.size
+			} else {
+				remainingFiles++
+			}
+		}
+		// Clean up empty ops/ directory and remove the job directory if nothing remains.
+		opsDir := filepath.Join(d.path, "ops")
+		if opsEntries, err := os.ReadDir(opsDir); err == nil && len(opsEntries) == 0 {
+			_ = os.Remove(opsDir)
+		}
+		if remainingFiles == 0 {
+			if os.RemoveAll(d.path) == nil {
+				d.removed = true
+				d.size = 0
+			}
+		}
+	}
+
+	// Tier 2: if still over the storage cap after raw MP4 pruning, remove whole
+	// oldest job directories (WAVs + timelapses included).
+	for i := range dirs {
 		if totalBytes <= limitBytes {
 			break
 		}
-		if d.name == keepJobID {
+		d := &dirs[i]
+		if d.removed || d.name == keepJobID {
 			continue
 		}
 		if os.RemoveAll(d.path) == nil {
 			totalBytes -= d.size
+			d.removed = true
+			d.size = 0
 		}
 	}
 }

@@ -15,7 +15,7 @@ import (
 
 var ErrDisconnected = errors.New("connection lost; transmitted operations may have an unknown outcome")
 var ErrForbidden = errors.New("operation is disabled by the stationary hardware capability")
-var ErrBusy = errors.New("machine is not freshly idle or an operation owns the machine")
+var ErrBusy = errors.New("Machine is busy with another operation; wait for it to return to Idle.")
 var ErrHalted = errors.New("halt interrupted sequence; outcome requires observation")
 
 type Snapshot struct {

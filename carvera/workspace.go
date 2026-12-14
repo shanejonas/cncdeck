@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"reflect"
 	"time"
@@ -41,6 +42,9 @@ func (c *Controller) SaveWorkspace(s workspace.Setup) (workspace.Setup, error) {
 	return saved, err
 }
 func (c *Controller) saveWorkspaceLocked(s workspace.Setup, allowReport, allowIntended bool) (workspace.Setup, error) {
+	return c.saveWorkspaceLockedOpts(s, allowReport, allowIntended, false)
+}
+func (c *Controller) saveWorkspaceLockedOpts(s workspace.Setup, allowReport, allowIntended, allowInPlaceHeightEdit bool) (workspace.Setup, error) {
 	if c.jawRunning || c.toolChangeRunning || c.machiningJob {
 		return s, fmt.Errorf("%w: machine operation in progress", ErrBusy)
 	}
@@ -57,8 +61,10 @@ func (c *Controller) saveWorkspaceLocked(s workspace.Setup, allowReport, allowIn
 	if old.Revision != s.Revision {
 		return old, fmt.Errorf("%w: workspace changed; reload before saving", ErrBusy)
 	}
-	if err = workspace.CheckPhysicalLock(old, s, allowReport); err != nil {
-		return old, err
+	if !allowInPlaceHeightEdit {
+		if err = workspace.CheckPhysicalLock(old, s, allowReport); err != nil {
+			return old, err
+		}
 	}
 	if !allowIntended && !reflect.DeepEqual(old.Intended, s.Intended) {
 		var expected *workspace.IntendedSetup
@@ -168,6 +174,89 @@ func (c *Controller) CommitWorkspaceCandidate(revision int, candidate workspace.
 	syncWP := err == nil && c.sim != nil && c.simWorkpieceSync
 	c.mu.Unlock()
 	if syncWP {
+		c.syncSimulatorWorkpiece()
+	}
+	return saved, err
+}
+
+// UpdateWorkspaceStock updates stock dimensions, optional parallel/support height,
+// and optional physically measured vise step height. When only stock height (Z)
+// changes on already-seated stock and reseat is false, SeatState ("planned") is
+// preserved (even while ClampState is "operator-reported" for multi-stage cuts).
+// When reseat is true, stock is re-seated against the active mounted fixed jaw.
+func (c *Controller) UpdateWorkspaceStock(size workspace.Vec3, supportHeight *float64, measuredStep *float64, reseat bool) (workspace.Setup, error) {
+	for _, dim := range size {
+		if !finite(dim) || dim <= 0 || dim > 1000 {
+			return workspace.Setup{}, errors.New("stock dimensions must be positive finite values up to 1000 mm")
+		}
+	}
+	if supportHeight != nil && (!finite(*supportHeight) || *supportHeight < 0 || *supportHeight > 500) {
+		return workspace.Setup{}, errors.New("support height must be between 0 and 500 mm")
+	}
+	if measuredStep != nil && (!finite(*measuredStep) || *measuredStep <= 0 || *measuredStep > 20) {
+		return workspace.Setup{}, errors.New("measured step height must be greater than 0 and at most 20 mm")
+	}
+
+	c.mu.Lock()
+	s, err := c.workspace()
+	if err != nil {
+		c.mu.Unlock()
+		return s, err
+	}
+
+	viseIdx := -1
+	if s.Stock.Holding.ViseID != "" {
+		for i := range s.Vises {
+			if s.Vises[i].ID == s.Stock.Holding.ViseID {
+				viseIdx = i
+				break
+			}
+		}
+	}
+	if viseIdx < 0 {
+		for i := range s.Vises {
+			if s.Vises[i].Jaws != nil && s.Vises[i].Jaws.Fixed.Mounted {
+				viseIdx = i
+				break
+			}
+		}
+	}
+	if viseIdx < 0 && len(s.Vises) > 0 {
+		viseIdx = 0
+	}
+
+	inPlaceHeightOnly := s.Stock.Holding.ClampState == "operator-reported" &&
+		!reseat &&
+		math.Abs(size[0]-s.Stock.Size[0]) <= 1e-9 &&
+		math.Abs(size[1]-s.Stock.Size[1]) <= 1e-9 &&
+		(supportHeight == nil || math.Abs(*supportHeight-s.Stock.Holding.SupportHeight) <= 1e-9)
+
+	s.Stock.Size = size
+	if measuredStep != nil {
+		if viseIdx < 0 || s.Vises[viseIdx].Jaws == nil {
+			c.mu.Unlock()
+			return s, errors.New("no vise with jaws configured for measured step height")
+		}
+		step := *measuredStep
+		s.Vises[viseIdx].Jaws.MeasuredStepHeightMM = &step
+	}
+	if supportHeight != nil {
+		s.Stock.Holding.SupportHeight = *supportHeight
+	}
+	if reseat {
+		if viseIdx < 0 || s.Vises[viseIdx].Jaws == nil || !s.Vises[viseIdx].Jaws.Fixed.Mounted {
+			c.mu.Unlock()
+			return s, errors.New("mount the fixed jaw before re-seating stock")
+		}
+		if err := workspace.PlaceStock(&s, s.Vises[viseIdx].ID); err != nil {
+			c.mu.Unlock()
+			return s, err
+		}
+	}
+
+	saved, err := c.saveWorkspaceLockedOpts(s, false, false, inPlaceHeightOnly)
+	c.mu.Unlock()
+	if err == nil && c.shouldSyncSimulatorWorkpiece() {
 		c.syncSimulatorWorkpiece()
 	}
 	return saved, err

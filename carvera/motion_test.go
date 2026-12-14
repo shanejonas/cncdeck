@@ -88,11 +88,15 @@ func TestMotionPlansAndReadinessFailures(t *testing.T) {
 			t.Fatal(v)
 		}
 	}
-	for _, fault := range []simulator.Faults{{OpenCover: true}, {EmergencyStop: true}, {SpindleRPM: 1000}, {Version: "unknown"}} {
+	for _, fault := range []simulator.Faults{{EmergencyStop: true}, {SpindleRPM: 1000}, {Version: "unknown"}} {
 		c := machine(t, fault)
 		if _, err := c.ArmMotion(context.Background()); err == nil {
 			t.Fatal("armed with failed inspection", fault)
 		}
+	}
+	cOpen := machine(t, simulator.Faults{OpenCover: true})
+	if r, err := cOpen.ArmMotion(context.Background()); err != nil || !r.MotionAllowed || r.CuttingAllowed {
+		t.Fatalf("expected OpenCover to allow spindle-off motion but block cutting, got %+v err=%v", r, err)
 	}
 	c := machine(t, simulator.Faults{})
 	if _, err := c.ArmMotion(context.Background()); err != nil {

@@ -502,8 +502,62 @@ func TestFilterVacuumFFTRoundTripAccuracy(t *testing.T) {
 	plan.forward(re, im)
 	plan.inverse(re, im)
 	for i := 0; i < N; i++ {
-		if math.Abs(re[i]-orig[i]) > 1e-12 || math.Abs(im[i]) > 1e-12 {
+		if math.Abs(re[i]-orig[i]) > 1e-12 || math.Abs(im[i]-0) > 1e-12 {
 			t.Fatalf("FFT/IFFT mismatch at %d: got (%g, %g), want (%g, 0)", i, re[i], im[i], orig[i])
+		}
+	}
+}
+
+func TestFilterVacuumOffTelemetryBypassesAggressiveSubtraction(t *testing.T) {
+	const sampleRate = 16000
+	base := time.Date(2026, 12, 13, 23, 0, 0, 0, time.UTC)
+	extOff := false
+	rec := FlightRecording{
+		JobID:     "job-vac-off",
+		StartedAt: base,
+		EndedAt:   base.Add(4 * time.Second),
+		Samples: []TelemetrySample{
+			{At: base.Add(0 * time.Second), State: "Run", SpindleRPM: 0, FeedMMMin: 0, EXTOn: &extOff},
+			{At: base.Add(1 * time.Second), State: "Run", SpindleRPM: 11000, FeedMMMin: 500, EXTOn: &extOff},
+			{At: base.Add(3 * time.Second), State: "Run", SpindleRPM: 11000, FeedMMMin: 500, EXTOn: &extOff},
+		},
+	}
+
+	opts := ExtractVacuumRefHints(rec, base, base.Add(4*time.Second))
+	if !opts.VacuumOff {
+		t.Fatalf("expected VacuumOff=true when EXTOn telemetry is consistently false, got %+v", opts)
+	}
+	if len(opts.VacuumRefIntervals) != 0 {
+		t.Fatalf("expected no vacuum reference intervals when EXTOn=false, got %+v", opts.VacuumRefIntervals)
+	}
+
+	// Clean spindle audio without vacuum noise must pass through intact with a clear warning.
+	clean := make([]float64, sampleRate*2)
+	for i := range clean {
+		sec := float64(i) / float64(sampleRate)
+		clean[i] = 0.25 * math.Sin(2.0*math.Pi*183.33*sec)
+	}
+	inWAV := encodePCM16WAV([][]float64{clean}, sampleRate)
+	outWAV, stats, err := FilterVacuumNoiseWAV(inWAV, opts)
+	if err != nil {
+		t.Fatalf("FilterVacuumNoiseWAV(VacuumOff): %v", err)
+	}
+	if stats.Method != denoiseMethodVacuumOff {
+		t.Fatalf("expected method %q, got %q", denoiseMethodVacuumOff, stats.Method)
+	}
+	if stats.Warning == "" {
+		t.Fatal("expected clear warning when vacuum was off throughout recording")
+	}
+	if stats.NoiseFloorReductionDB != 0 || stats.PeakNormalized {
+		t.Fatalf("expected passthrough stats (0 dB, PeakNormalized=false), got %+v", stats)
+	}
+	outCh, _, err := parsePCM16WAV(outWAV)
+	if err != nil || len(outCh[0]) != len(clean) {
+		t.Fatalf("parse passthrough WAV failed: err=%v len=%d", err, len(outCh))
+	}
+	for i := 0; i < len(clean); i += 97 {
+		if math.Abs(outCh[0][i]-clean[i]) > 1e-3 {
+			t.Fatalf("expected clean spindle audio preserved untouched at sample %d: got %.5f want %.5f", i, outCh[0][i], clean[i])
 		}
 	}
 }

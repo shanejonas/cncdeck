@@ -1,8 +1,10 @@
-import {toolName,toolProgress,toolShortLabel,xyz} from './machining.js';
+import {sentenceCase,toolName,toolProgress,toolShortLabel,xyz} from './machining.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
 }[c]));
+const isPendingAction = (pa, action, id = '') =>
+  !!pa && pa.action === action && (!id || !pa.id || String(pa.id) === String(id));
 
 const transfers = ['created','uploading'];
 const running = ['starting','running','tool_change_wait','paused','cancel_requested'];
@@ -152,14 +154,17 @@ function verifyStageLabel(vp) {
   return 'Verifying program on SD card…';
 }
 
-function jobActions(job, waitingToolLabel, confirmingCutter = false) {
+function jobActions(job, waitingToolLabel, confirmingCutter = false, pendingAction = null) {
   const id=esc(job.id);
+  const pausing = isPendingAction(pendingAction, 'pause-job', job.id);
+  const resuming = isPendingAction(pendingAction, 'resume-job', job.id);
+  const canceling = isPendingAction(pendingAction, 'cancel-job', job.id);
   const confirmLabel = confirmingCutter ? 'Confirming & probing TLO…' : `Confirm ${waitingToolLabel || 'tool'} installed`;
-  const primary=job.state==='running'?`<button class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`:
-    job.state==='paused'?`<button data-action="resume-job" data-id="${id}">Resume</button>`:
+  const primary=job.state==='running'?`<button class="secondary" data-action="pause-job" data-id="${id}" ${pausing ? 'disabled' : ''}>${pausing ? esc(pendingAction.label || 'Pausing…') : 'Pause'}</button>`:
+    job.state==='paused'?`<button data-action="resume-job" data-id="${id}" ${resuming ? 'disabled' : ''}>${resuming ? esc(pendingAction.label || 'Resuming…') : 'Resume'}</button>`:
     job.state==='tool_change_wait'?`<button data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${esc(confirmLabel)}</button>`:'';
   const cancel=['running','paused','tool_change_wait'].includes(job.state)?
-    `<button class="quiet" data-action="cancel-job" data-id="${id}">Cancel job</button>`:'';
+    `<button class="quiet" data-action="cancel-job" data-id="${id}" ${canceling ? 'disabled' : ''}>${canceling ? esc(pendingAction.label || 'Canceling…') : 'Cancel job'}</button>`:'';
   return `<div class="actions">${primary}<button class="danger" data-action="halt-machining">Halt</button>${cancel}</div>`;
 }
 
@@ -271,7 +276,7 @@ export function updateJobProgress(status, jobs = null) {
   }
 }
 
-export function untrackedSDJobCard(status, toolLibrary = null) {
+export function untrackedSDJobCard(status, toolLibrary = null, confirmingCutter = false, pendingAction = null) {
   const r = status?.report;
   const active = status?.connected && !status?.stale &&
     ['Run', 'Tool', 'Pause', 'Hold'].includes(r?.state) &&
@@ -287,11 +292,16 @@ export function untrackedSDJobCard(status, toolLibrary = null) {
   const metaParts = [];
   if (line != null) metaParts.push(`Line ${formatCount(line)}`);
   if (elapsed != null && elapsed > 0) metaParts.push(`Elapsed ${formatRuntime(elapsed)}`);
+  const confirmLabel = confirmingCutter
+    ? 'Confirming & probing TLO…'
+    : `Confirm ${targetTool != null ? `T${targetTool}` : 'tool'} installed`;
+  const resuming = isPendingAction(pendingAction, 'pendant-resume');
+  const holding = isPendingAction(pendingAction, 'pendant-hold');
   const flowAction = isToolWait
-    ? `<button data-action="finish-cutter">Confirm ${esc(targetTool != null ? `T${targetTool}` : 'tool')} installed</button>`
+    ? `<button data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${esc(confirmLabel)}</button>`
     : isHeld
-      ? `<button data-action="pendant-resume">Resume</button>`
-      : `<button class="secondary" data-action="pendant-hold">Feed Hold</button>`;
+      ? `<button data-action="pendant-resume" ${resuming ? 'disabled' : ''}>${resuming ? esc(pendingAction.label || 'Resuming…') : 'Resume'}</button>`
+      : `<button class="secondary" data-action="pendant-hold" ${holding ? 'disabled' : ''}>${holding ? esc(pendingAction.label || 'Holding…') : 'Feed Hold'}</button>`;
   return `<section class="panel job-active" data-current-job="sd_active" data-job-id="">
     <header class="job-panel-heading"><div><h2>Controller SD program</h2><p>Active on machine controller</p></div><span class="job-state">${esc(isToolWait ? 'Waiting for tool change' : r.state)}</span></header>
     ${isToolWait ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then confirm below or press the button on the mill to probe TLO and continue.</p>` : ''}
@@ -301,7 +311,7 @@ export function untrackedSDJobCard(status, toolLibrary = null) {
   </section>`;
 }
 
-export function activeJobCard(job, setup = null, status = null, toolLibrary = null, confirmingCutter = false) {
+export function activeJobCard(job, setup = null, status = null, toolLibrary = null, confirmingCutter = false, pendingAction = null) {
   const waitingTool = job.state === 'tool_change_wait' ? resolveWaitingTool(job, setup, status) : null;
   const waitingLabel = waitingTool != null ? toolName(waitingTool, toolLibrary) : 'the requested tool';
   const toolWaitNote = job.state === 'tool_change_wait'
@@ -317,7 +327,7 @@ export function activeJobCard(job, setup = null, status = null, toolLibrary = nu
     ${toolWaitNote}
     <div class="job-progress"${showInitBar ? '' : ' hidden'}><progress max="100" value="${showInitBar ? Math.round(initPct) : 0}" aria-label="${isStarting ? 'Pre-start verification progress' : 'Program progress'}"></progress><span>${showInitBar ? Math.round(initPct) + '%' : ''}</span></div>
     <p class="job-progress-meta mono fine"${initMeta ? '' : ' hidden'}>${esc(initMeta)}</p>
-    ${jobActions(job, waitingTool != null ? `T${waitingTool}` : '', confirmingCutter)}
+    ${jobActions(job, waitingTool != null ? `T${waitingTool}` : '', confirmingCutter, pendingAction)}
   </section>`;
 }
 
@@ -326,6 +336,16 @@ function currentOrigin(setup) {
   const measurement=setup?.measurement;
   return origin?.state==='completed' && origin.result.revision===setup.workspace_revision &&
     measurement?.state==='completed' && origin.result.measurement_id===measurement.id ? origin : null;
+}
+
+function initialProgramTool(program) {
+  const schedFirst = Array.isArray(program?.tool_schedule) && program.tool_schedule.length
+    ? Number(program.tool_schedule[0]?.tool)
+    : NaN;
+  if (Number.isInteger(schedFirst) && schedFirst > 0) return schedFirst;
+  const reqTools = Array.isArray(program?.required_tools) ? program.required_tools : [];
+  const reqFirst = reqTools.length ? Number(reqTools[0]) : NaN;
+  return Number.isInteger(reqFirst) && reqFirst > 0 ? reqFirst : null;
 }
 
 function probedOriginInfo(setup) {
@@ -341,21 +361,63 @@ function probedOriginInfo(setup) {
   return null;
 }
 
+function otherProbedWcsList(setup) {
+  const active = setup?.active_wcs || 'G54';
+  const origins = setup?.probed_origins || {};
+  const others = [];
+  for (const [wcs, info] of Object.entries(origins)) {
+    if (wcs === active) continue;
+    const vec = info?.origin_machine_mm || info?.offset_mm;
+    if (info && info.current_session !== false && Array.isArray(vec) && vec.length >= 3) {
+      others.push(wcs);
+    }
+  }
+  return others.sort();
+}
+
 function formatCutterError(msg) {
   const text = String(msg || '').trim();
   if (!text) return '';
   if (/^(?:the )?tool length(?: offset)? (?:was )?not verified\.?$/i.test(text)) {
     return 'Tool length offset not verified';
   }
-  return text[0].toUpperCase() + text.slice(1);
+  return sentenceCase(text);
 }
 
-function activeCutterError(cutter, status) {
+function latestSuccessfulOpMs(setup, jobs) {
+  let latest = 0;
+  const bump = raw => {
+    const ms = Date.parse(raw || '');
+    if (Number.isFinite(ms) && ms > latest) latest = ms;
+  };
+  if (Array.isArray(jobs)) {
+    for (const j of jobs) {
+      if (j?.state === 'completed') bump(j.updated_at || j.created_at);
+    }
+  }
+  if (setup?.origin?.state === 'completed') bump(setup.origin.updated_at || setup.origin.created_at);
+  if (setup?.measurement?.state === 'completed') bump(setup.measurement.updated_at || setup.measurement.created_at);
+  if (setup?.stock_angle?.measured_at) bump(setup.stock_angle.measured_at);
+  for (const info of Object.values(setup?.probed_origins || {})) {
+    if (info && info.current_session !== false) bump(info.updated_at || info.at);
+  }
+  return latest;
+}
+
+function cutterErrorKey(cutter) {
+  if (!cutter) return '';
+  return String(cutter.updated_at || cutter.id || formatCutterError(cutter.error) || '');
+}
+
+function activeCutterError(cutter, status, setup = null, jobs = null, dismissedAt = '') {
   const text = formatCutterError(cutter?.error);
   if (!text) return '';
   if (cutter?.state === 'completed') return '';
+  const errKey = cutterErrorKey(cutter);
+  if (dismissedAt && errKey && errKey === String(dismissedAt)) return '';
   const updatedMs = Date.parse(cutter?.updated_at || '');
   if (Number.isFinite(updatedMs) && Date.now() - updatedMs > 10 * 60 * 1000) return '';
+  if (Number.isFinite(updatedMs) && latestSuccessfulOpMs(setup, jobs) > updatedMs) return '';
   const r = status?.report;
   const liveTool = r?.tool?.[0];
   const hasValidTlo = Number.isFinite(r?.tool?.[1]);
@@ -367,20 +429,22 @@ function activeCutterError(cutter, status) {
   return text;
 }
 
-export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null, confirmingCutter = false) {
+export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibrary = null, confirmingCutter = false, pendingAction = null, jobs = null, dismissedCutterErrorAt = '') {
   const measurement=setup?.measurement;
+  const activeWcs = setup?.active_wcs || 'G54';
   const probed = !origin ? probedOriginInfo(setup) : null;
+  const otherProbed = !origin && !probed ? otherProbedWcsList(setup) : [];
   const saved=!!origin || !!probed;
   const connected = !!status?.connected && !status?.stale;
   const tool=status?.report?.tool?.[0];
   const liveState = status?.report?.state;
   const liveTargetTool = status?.report?.tool?.[2];
-  const reqTools=Array.isArray(prepared?.required_tools)?prepared.required_tools:[];
-  const schedFirst=Array.isArray(prepared?.tool_schedule)&&prepared.tool_schedule.length?prepared.tool_schedule[0]?.tool:null;
-  const needs=Number.isFinite(Number(schedFirst))&&Number(schedFirst)>0?Number(schedFirst):(reqTools.length?reqTools[0]:null);
+  const needs = initialProgramTool(prepared);
   const cutterReady=tool>=1 && tool<=99 && Number.isFinite(status?.report?.tool?.[1]);
-  const shouldPrepare=needs>=1 && needs<=99 && needs!==tool && (reqTools.length===1 || !cutterReady || !reqTools.includes(tool));
-  const toolAction=shouldPrepare?`Prepare T${needs}`:'Change tool';
+  const shouldPrepare = needs != null && needs >= 1 && needs <= 99 && needs !== tool;
+  const preparingToolBusy = isPendingAction(pendingAction, 'prepare-machine-tool');
+  const calibratingToolBusy = isPendingAction(pendingAction, 'calibrate-machine-tool');
+  const toolAction = preparingToolBusy ? (pendingAction.label || 'Preparing tool…') : (shouldPrepare ? `Prepare T${needs}` : 'Change tool');
   const toolAttr=shouldPrepare?`data-tool-number="${needs}"`:'';
   // If an agent or external client put the mill into Tool state before /machining/setup caught up,
   // synthesize a live tool_change_wait state from controller tool[2] so #run shows Confirm immediately.
@@ -389,21 +453,22 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
     : setup?.cutter;
   const toolState=toolProgress(effectiveCutter, false, toolLibrary, confirmingCutter);
   const measuring=['running','tool_change_wait'].includes(effectiveCutter?.state);
-  const cutterActions=toolState ? '' : `<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy?'disabled':''}>${toolAction}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy?'disabled':''}>Measure TLO</button>`:''}</div>`;
+  const cutterActions=toolState ? '' : `<div class="actions"><button class="${saved&&prepared&&(!cutterReady||shouldPrepare)?'':'secondary'}" data-action="select-machine-tool" ${toolAttr} ${busy || preparingToolBusy?'disabled':''}>${esc(toolAction)}</button>${cutterReady?`<button class="quiet" data-action="calibrate-machine-tool" ${busy || calibratingToolBusy?'disabled':''}>${calibratingToolBusy ? esc(pendingAction.label || 'Measuring TLO…') : 'Measure TLO'}</button>`:''}</div>`;
   const frame=origin
     ? `<strong>${esc(xyz(origin.result.g54))}</strong><span class="job-subline">Source: SMW ModVise stock probe (G54)</span>`
     : probed
       ? `<strong>${esc(xyz(probed.offset))}</strong><span class="job-subline">Source: 3D Probe (${esc(probed.wcs)} · ${esc(probed.routine)})</span>`
-      : '<span class="job-unset">Not set for this setup</span>';
+      : `<span class="job-unset">Not set for this setup</span>${otherProbed.length ? `<span class="job-subline">${esc(activeWcs)} active · ${esc(otherProbed.join(', '))} probed</span>` : ''}`;
   const reading=measurement?.result;
   const spans=[Number.isFinite(reading?.x_span_mm)?'X '+fmt(reading.x_span_mm)+(reading.right_x_from_fixed_jaw_mm!=null?' (jaw)':''):'',
     Number.isFinite(reading?.y_span_mm)?'Y '+fmt(reading.y_span_mm):''].filter(Boolean);
   const stock=origin&&spans.length?`<span class="job-subline">Stock ${spans.join(' · ')} mm</span>`:'';
   const skewBadge = setup?.stock_angle?.angle_degrees != null
     ? `<span class="job-subline">Skew: ${Number(setup.stock_angle.angle_degrees).toFixed(3)}°</span>` : '';
-  const cutterErr = activeCutterError(setup?.cutter, status);
+  const cutterErr = activeCutterError(setup?.cutter, status, setup, jobs, dismissedCutterErrorAt);
+  const cutterErrStamp = cutterErrorKey(setup?.cutter);
   return `<section class="panel job-setup"><h2>Setup readiness</h2>
-    <div class="job-setup-row"><div><h3>Work origin (${esc(probed?.wcs || 'G54')})</h3>${frame}${stock}${skewBadge}</div>
+    <div class="job-setup-row"><div><h3>Work origin (${esc(probed?.wcs || activeWcs)})</h3>${frame}${stock}${skewBadge}</div>
       <a class="button ${saved?'secondary':''}" href="${saved?'#setup':'#setup?tab=probe'}">${saved?'Setup &amp; stock':'Locate stock'}</a>
     </div>
     <div class="job-setup-row job-setup-tool">
@@ -412,7 +477,7 @@ export function setupPanel(setup, status, prepared, busy, origin, fmt, toolLibra
       ${cutterActions}
     </div>
     ${toolState?`<div class="job-setup-tool-progress">${toolState}</div>`:''}
-    ${cutterErr?`<p class="job-error" role="alert">${esc(cutterErr)}</p>`:''}
+    ${cutterErr?`<div class="job-error-row"><p class="job-error" role="alert">${esc(cutterErr)}</p><button type="button" class="quiet btn-inline-dismiss" data-action="dismiss-cutter-error" data-updated-at="${esc(cutterErrStamp)}" aria-label="Dismiss tool error">Dismiss</button></div>`:''}
     <div class="job-setup-halt">
       <button type="button" class="danger run-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>Halt</button>
     </div>
@@ -547,7 +612,7 @@ export function restartPlanSummary(plan, fmt) {
   return `<dl class="job-review-summary">${rows.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>${warnings}${leadIn}`;
 }
 
-export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null, selectedJobId = '', confirmingCutter = false) {
+export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary = null, selectedJobId = '', confirmingCutter = false, pendingAction = null, dismissedCutterErrorAt = '') {
   const recent=[...(Array.isArray(jobs) ? jobs : [])].sort((a, b) => jobTimestampMs(b) - jobTimestampMs(a));
   const active=recent.find(job=>running.includes(job.state));
   const transferring=recent.some(job=>transfers.includes(job.state));
@@ -558,7 +623,8 @@ export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary 
   const origin=currentOrigin(setup);
   const probed=!origin ? probedOriginInfo(setup) : null;
   const originReady=!!origin || !!probed;
-  const reviewReady=originReady && tool>=1 && tool<=99 && (!displayedProgram?.required_tools?.length || displayedProgram.required_tools.length===1 && displayedProgram.required_tools[0]===tool);
+  const firstTool = initialProgramTool(displayedProgram);
+  const reviewReady=originReady && tool>=1 && tool<=99 && (firstTool == null || firstTool === tool);
   const unavailable=!status?.connected || status.stale || status.report?.state!=='Idle' ||
     active || transferring || ['running','tool_change_wait'].includes(setup?.cutter?.state);
   const queuePicker = programs.length > 1
@@ -575,12 +641,12 @@ export function machiningJobs(jobs, setup, status, file, fmt, date, toolLibrary 
     ? (queuePicker ? `<div class="actions">${queuePicker}</div>` : '')
     : `<div class="actions"><a class="button quiet" href="#prepare">Open Prepare &amp; simulate</a><button type="button" class="quiet" data-action="open-restart-program">Restart from line…</button></div>`;
   return `<div class="jobs-console">
-    ${active?activeJobCard(active, setup, status, toolLibrary, confirmingCutter):''}
+    ${active?activeJobCard(active, setup, status, toolLibrary, confirmingCutter, pendingAction):''}
     ${!active||programs.length?`<section class="panel jobs-programs"><div class="panel-head"><h2>Programs</h2>${headerActions}</div>
       ${active?'':uploadForm(file,!!active||transferring,displayedProgram||!originReady)}
       ${displayedProgram?`<div class="table-wrap"><table aria-label="Programs" class="jobs-queue-table"><tbody>${programRow(displayedProgram,reviewReady&&!file,unavailable,toolLibrary)}</tbody></table></div>`:'<p class="fine">Upload a G-code file here or send a prepared program from Prepare &amp; simulate. Stored locally in CNCdeck; staged to the mill SD card when started.</p>'}
     </section>`:''}
-    ${setupPanel(setup,status,displayedProgram,unavailable,origin,fmt,toolLibrary,confirmingCutter)}
+    ${setupPanel(setup,status,displayedProgram,unavailable,origin,fmt,toolLibrary,confirmingCutter,pendingAction,jobs,dismissedCutterErrorAt)}
   </div>`;
 }
 

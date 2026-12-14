@@ -20,11 +20,14 @@ type InsertCatalog struct {
 	SourceMax     Vec3           `json:"source_max"`
 	FixedOffset   Vec3           `json:"fixed_offset_mm"`
 	Inset         float64        `json:"contact_inset_mm"`
-	SupportHeight float64        `json:"support_height_mm"`
-	TopHeight     float64        `json:"top_height_mm"`
-	ContactHeight float64        `json:"contact_height_mm"`
-	MountCenters  []float64      `json:"mount_centers_x_mm"`
-	Notes         []string       `json:"notes"`
+	SupportHeight float64 `json:"support_height_mm"`
+	TopHeight     float64 `json:"top_height_mm"`
+	// ContactHeight is the nominal clamping height above the 25.4 mm built-in
+	// parallels (4.1275 mm for SMW S1822 smooth inserts). By contrast,
+	// ReferenceFace.Height (28.4 mm) is the plate-relative side-probe contact Z.
+	ContactHeight float64   `json:"contact_height_mm"`
+	MountCenters  []float64 `json:"mount_centers_x_mm"`
+	Notes         []string  `json:"notes"`
 }
 
 var readSmoothInsert = sync.OnceValue(func() InsertCatalog {
@@ -38,12 +41,13 @@ var readSmoothInsert = sync.OnceValue(func() InsertCatalog {
 func SmoothInsert() InsertCatalog { return readSmoothInsert() }
 func useSmoothInserts(v *Vise) {
 	c := SmoothInsert()
+	v.JawHeight = c.ContactHeight
 	v.Jaws.Inserts = c.ID
 	f, a := c.Inset, c.Inset
 	v.Jaws.Reference.Inset = &f
 	v.Jaws.AdjustableInset = &a
 	v.Jaws.Reference.Height = 28.4
-	v.Jaws.Reference.Description = "SMW S1822 smooth insert; nominal CAD assembly, installation unverified"
+	v.Jaws.Reference.Description = "SMW S1822 smooth insert; side-probe contact Z 28.4 mm above vise base (4.1275 mm nominal clamping step above 25.4 mm parallels)"
 }
 func insertBox(v Vise, kind string) Box {
 	c := SmoothInsert()

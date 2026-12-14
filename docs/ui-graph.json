@@ -273,7 +273,12 @@
       "temporal_order": [
         "#machine-telemetry-panel",
         "#machine-chatter-panel",
+        "#machine-vision-panel",
+        "#machine-vacuum-panel",
         "#job-history-panel"
+      ],
+      "optional_temporal_panels": [
+        "#machine-camera-panel"
       ],
       "capabilities": [
         "upload_job_file",
@@ -285,6 +290,7 @@
         "monitor_live_shadow_twin",
         "replay_flight_recording",
         "replay_vacuum_filtered_spindle_audio",
+        "generate_flight_timelapse",
         "analyze_flight_recording",
         "apply_learned_cutting_calibrations",
         "download_job_debug_bundle",
@@ -434,6 +440,22 @@
           "kind": "config",
           "clicks": 1,
           "confirmations": 0
+        },
+        {
+          "id": "approve_proposal",
+          "label": "Approve & execute",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "approve-proposal"
+        },
+        {
+          "id": "reject_proposal",
+          "label": "Reject",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "reject-proposal"
         }
       ],
       "edges": ["pendant"]
@@ -576,12 +598,16 @@
     "download-flight-mp4": "api/web/telemetry.js",
     "download-flight-wav": "api/web/telemetry.js",
     "set-replay-audio-filter": "api/web/telemetry.js",
+    "generate-flight-timelapse": "api/web/telemetry.js",
+    "preview-flight-timelapse": "api/web/telemetry.js",
+    "download-flight-timelapse": "api/web/telemetry.js",
     "close-flight-recording": "api/web/telemetry.js",
     "calibrate-fingerprint": "api/web/app.js",
     "sim-set-fault": "api/web/app.js",
     "sim-inject": "api/web/app.js",
     "sim-power-cycle": "api/web/app.js",
-    "delete-job": "api/web/jobs.js"
+    "delete-job": "api/web/jobs.js",
+    "dismiss-cutter-error": "api/web/jobs.js"
   },
   "global_shared_actions": [
     "halt-machining",

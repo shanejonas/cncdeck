@@ -642,3 +642,51 @@ func TestAnalyzePostRunFiltersIdleToolAcousticSpikesAndEmptyOpDiagnostic(t *test
 		t.Fatalf("expected empty_operation diagnostic warning on Op2, got %+v", rep.Operations[1].Warnings)
 	}
 }
+
+func TestParseGCodeOperationsIgnoresTopHeaderCommentsBeforeMotion(t *testing.T) {
+	// Top-of-file program title comment containing "Op2" / "Face" plus safe Z rapid
+	// before the first real operation must NOT split into a bogus seg[0] clip.
+	prog := strings.Join([]string{
+		"(Op2 Stage 2A HatFace - 6061-T6 aluminum)",
+		"(Roughing 2 layers)",
+		"G21 G90 G17 G55",
+		"M6 T11",
+		"M3 S12000",
+		"G0 Z15",
+		"(Rough_Layer_1_2)",
+		"G0 X-20 Y0",
+		"G1 Z-1.0 F120",
+		"G1 X20 Y0 F600",
+		"(Rough_Layer_2_2)",
+		"G1 Z-2.0 F120",
+		"G1 X-20 Y0 F600",
+		"G0 Z15",
+		"M5",
+		"M30",
+	}, "\n")
+
+	ops := ParseGCodeOperations([]byte(prog))
+	if len(ops) != 2 {
+		t.Fatalf("expected exactly 2 operations (no bogus seg[0] header split), got %d: %+v", len(ops), ops)
+	}
+	if ops[0].Name != "Rough_Layer_1_2" || ops[0].StartLine != 1 {
+		t.Fatalf("expected ops[0] = Rough_Layer_1_2 starting at line 1, got %+v", ops[0])
+	}
+	if ops[1].Name != "Rough_Layer_2_2" {
+		t.Fatalf("expected ops[1] = Rough_Layer_2_2, got %+v", ops[1])
+	}
+
+	// Explicit "(OPERATION: ...)" at top of file IS still honored.
+	explicitProg := strings.Join([]string{
+		"(OPERATION: Op2_WetMirror - FACE - G55)",
+		"G21 G90 G17 G55",
+		"M6 T11",
+		"M3 S11000",
+		"G1 X20 Y0 Z-0.035 F500",
+		"M30",
+	}, "\n")
+	explicitOps := ParseGCodeOperations([]byte(explicitProg))
+	if len(explicitOps) != 1 || explicitOps[0].Name != "Op2_WetMirror" {
+		t.Fatalf("expected explicit top-of-file OPERATION honored, got %+v", explicitOps)
+	}
+}

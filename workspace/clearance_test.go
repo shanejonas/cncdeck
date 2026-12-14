@@ -500,3 +500,68 @@ func TestMoveClearanceSimulatedStockRemoval(t *testing.T) {
 		t.Fatalf("expected T2 with 25 mm stickout to clear stock cleanly, got %+v", resLong.MoveClearance.Issues)
 	}
 }
+
+func TestMoveClearanceProbedStockTopLowersDexelHeight(t *testing.T) {
+	s := Default()
+	s.Vises = nil
+	// Pre-facing modeled stock: Z [40, 68] (size 28 mm).
+	s.Stock.Pose = Pose{Position: Vec3{130, 110, 40}}
+	s.Stock.Size = Vec3{60, 60, 28}
+	s.Stock.Uncertainty = 2.0
+	// After Stage 2A facing, z_surface probed the new top at plate Z = 58.0 (10 mm lower).
+	s.WorkOrigin = Pose{Position: Vec3{130, 110, 58.0}}
+
+	tool := ToolEnvelope{Diameter: 6.0, Stickout: 25.0, HolderDiameter: 16.0, HolderLength: 25.0}
+	start := Vec3{0, 0, 15}
+	opts := ClearanceOptions{
+		Tool:                 &tool,
+		ToolEnvelopes:        map[int]ToolEnvelope{1: tool},
+		InitialPosition:      &start,
+		SimulateStockRemoval: true,
+		ProbedStockTop:       true,
+	}
+
+	// Rapid to Z=+2.0 (plate Z=60.0, below pre-facing 68.0 but above probed top 58.0) must clear.
+	clearProg := "G21 G90 G54 G17\nT1\nG0 X0 Y0 Z15\nG0 X0 Y0 Z2.0\nM30\n"
+	resClear, err := InspectProgramWithClearance(s, []byte(clearProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resClear.MoveClearance.Issues) != 0 {
+		t.Fatalf("expected 0 issues for rapid above lowered probed stock top, got %+v", resClear.MoveClearance.Issues)
+	}
+
+	// Rapid into the lowered stock (Z=-1.0, plate Z=57.0) must still flag rapid_into_stock.
+	hitProg := "G21 G90 G54 G17\nT1\nG0 X0 Y0 Z15\nG0 X0 Y0 Z-1.0\nM30\n"
+	resHit, err := InspectProgramWithClearance(s, []byte(hitProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRapid := false
+	for _, iss := range resHit.MoveClearance.Issues {
+		if iss.Code == "rapid_into_stock" {
+			foundRapid = true
+		}
+	}
+	if !foundRapid {
+		t.Fatalf("expected rapid_into_stock below lowered probed stock top, got %+v", resHit.MoveClearance.Issues)
+	}
+
+	// Bottom-of-stock Z datum (probedTopLocalZ == 0 <= 0.5) must NOT collapse dexel height to 0.
+	sBottom := s
+	sBottom.WorkOrigin = Pose{Position: Vec3{130, 110, 40.0}}
+	bottomHitProg := "G21 G90 G54 G17\nT1\nG0 X0 Y0 Z40\nG0 X0 Y0 Z10.0\nM30\n"
+	resBot, err := InspectProgramWithClearance(sBottom, []byte(bottomHitProg), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundBottomRapid := false
+	for _, iss := range resBot.MoveClearance.Issues {
+		if iss.Code == "rapid_into_stock" {
+			foundBottomRapid = true
+		}
+	}
+	if !foundBottomRapid {
+		t.Fatalf("expected bottom-of-stock datum to retain full stock height, got %+v", resBot.MoveClearance.Issues)
+	}
+}

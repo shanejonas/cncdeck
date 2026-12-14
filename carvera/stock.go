@@ -251,7 +251,9 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 	}
 	plate.Position[0] += shift * nx
 	plate.Position[1] += shift * ny
-	plate.Position[2] = (*jaw.TopContact)[2] + (p.ProbeTLO - jaw.Plan.TLO) - p.Radius - v.Jaws.Fixed.Pose.Position[2] - workspace.SmoothInsert().TopHeight
+	// Carvera Air T999990 Z-touch MPos Z measures bottom-of-ball directly
+	// (matching probing_routines.go and stock_stage.go).
+	plate.Position[2] = (*jaw.TopContact)[2] + (p.ProbeTLO - jaw.Plan.TLO) - v.Jaws.Fixed.Pose.Position[2] - workspace.SmoothInsert().TopHeight
 	p.Plate = plate
 	p.fixture = s
 	p.sides, p.alongAxis, p.fixedSign = stockSidesForFixedYaw(fixedYaw)
@@ -259,7 +261,7 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 	box := workspace.StockBox(s.Stock)
 	box.Pose = workspace.Pose{Position: plate.Apply(box.Pose.Position), Yaw: yaw}
 	lo, hi := box.Bounds()
-	p.ExpectedTop = hi[2] + p.Radius
+	p.ExpectedTop = hi[2]
 	zTolerance := p.Uncertainty + 1
 	clearanceZ := p.Start[2]
 	if clearanceZ < position.Overhead[2]-jawPositionTolerance {
@@ -292,8 +294,8 @@ func (c *Controller) inspectStock(ctx context.Context, revision int, yBuffer flo
 		}
 	}
 	zBottom := p.ExpectedTop - zTolerance
-	if clearanceZ-(zBottom-p.Radius-stockSideDepth) >= 90 ||
-		clearanceZ-p.ExpectedTop-zTolerance < 2 || t.CurrentMeasurement == nil || zBottom-p.Radius-stockSideDepth < *t.CurrentMeasurement {
+	if clearanceZ-(zBottom-stockSideDepth) >= 90 ||
+		clearanceZ-p.ExpectedTop-zTolerance < 2 || t.CurrentMeasurement == nil || zBottom-stockSideDepth < *t.CurrentMeasurement {
 		return p, errors.New("stock search falls outside the probe's Z travel window")
 	}
 	for i, station := range p.Stations {
@@ -348,7 +350,7 @@ func (p StockReview) stationPath(i int, top float64) (bottom, end workspace.Vec3
 		return bottom, bottom
 	}
 	side := p.sides[i]
-	bottom[2] -= p.Radius + stockSideDepth
+	bottom[2] -= stockSideDepth
 	end = bottom
 	end[side.axis] += p.sideTravel(side)
 	return bottom, end

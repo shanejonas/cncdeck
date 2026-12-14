@@ -178,7 +178,8 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 snap("05-prepare-sim-1440.png", "Prepare & simulate · Active Program Bar + 3D Cut Sim")
 
                 # 6. Run & monitor — load T1 (swapping out 3D probe), run multi-tool M6 T1->T11 job -> tool_change_wait for T11
-                page.request.post(f"{base}/machining/cutter", data={"tool": 1, "confirmed": True})
+                c_op = page.request.post(f"{base}/machining/cutter", data={"tool": 1, "confirmed": True}).json()
+                c_op_id = c_op.get("id")
                 deadline_t1 = time.time() + 10.0
                 while time.time() < deadline_t1:
                     st_t1 = page.request.get(f"{base}/status").json()
@@ -186,11 +187,15 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                         page.request.post(f"{base}/machining/cutter/continue", data={"confirmed": True})
                         break
                     time.sleep(0.15)
-                deadline_idle = time.time() + 10.0
+                deadline_idle = time.time() + 12.0
                 while time.time() < deadline_idle:
                     st_idle = page.request.get(f"{base}/status").json()
                     rep_idle = st_idle.get("report") or {}
-                    if rep_idle.get("state") == "Idle" and (rep_idle.get("tool") or [None])[0] == 1:
+                    op_done = True
+                    if c_op_id:
+                        op_rec = page.request.get(f"{base}/operations/{c_op_id}").json()
+                        op_done = op_rec.get("state") in ("completed", "failed")
+                    if op_done and rep_idle.get("state") == "Idle" and (rep_idle.get("tool") or [None])[0] == 1:
                         break
                     time.sleep(0.15)
 

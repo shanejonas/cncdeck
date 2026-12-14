@@ -1,4 +1,4 @@
-import {findLibraryTool,isProbeTool,toolName,toolShortLabel} from './machining.js';
+import {findLibraryTool,isProbeTool,sentenceCase,toolName,toolShortLabel} from './machining.js';
 import {activeJobCard,clearanceIssuesList,isActiveJobState,jobHistory,jobName,jobReviewSummary,jobStateLabel,machiningJobs,resolveWaitingTool,restartPlanSummary,untrackedSDJobCard,updateJobProgress} from './jobs.js';
 import {agenticView,approvalDrawerBody,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
@@ -9,15 +9,15 @@ import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
 import {attachHeatmapInteractions,blankFaiFeature,buildFaiProbeSpecFromRow,metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
 import {createGamepadController,pendantView} from './pendant.js';
 const $ = (selector, root = document) => root.querySelector(selector);
-const esc = value => String(value ?? 'Unknown').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = (value, digits = 3) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
-const time = value => value ? new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : 'Unknown';
-const date = value => value ? new Date(value).toLocaleString() : 'Unknown';
-const bool = (value, yes = 'Yes', no = 'No') => value == null ? 'Unknown' : value ? yes : no;
+const time = value => value ? new Date(value).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit', second:'2-digit'}) : '—';
+const date = value => value ? new Date(value).toLocaleString() : '—';
+const bool = (value, yes = 'Yes', no = 'No') => value == null ? '—' : value ? yes : no;
 const badge = (text, style = '') => `<span class="badge ${style}">${esc(text)}</span>`;
 const list = items => `<ul class="bullet-list">${(items || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
 const details = value => `<details><summary>View report data</summary><pre>${esc(JSON.stringify(value, null, 2))}</pre></details>`;
-const kv = pairs => `<dl class="kv">${pairs.map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value ?? 'Unknown')}</dd>`).join('')}</dl>`;
+const kv = pairs => `<dl class="kv">${pairs.map(([key,value])=>`<dt>${esc(key)}</dt><dd>${esc(value ?? '—')}</dd>`).join('')}</dl>`;
 const table = (head, rows) => `<div class="table-wrap"><table><thead><tr>${head.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.map(row=>`<tr>${row.map(x=>`<td>${x}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 const panel = (title, body, actions = '') => `<section class="panel"><div class="panel-head"><h2>${esc(title)}</h2>${actions}</div>${body}</section>`;
 const empty = (title, message) => `<div class="empty"><strong>${esc(title)}</strong>${esc(message)}</div>`;
@@ -57,7 +57,21 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const isPendingAction = (action, id = '') =>
+  !!state.pendingAction && state.pendingAction.action === action && (!id || !state.pendingAction.id || String(state.pendingAction.id) === String(id));
+async function withPendingAction(action, id, label, fn) {
+  const token = { action, id: id ? String(id) : '', label };
+  state.pendingAction = token;
+  try {
+    updateGlobalRunBar();
+    if (typeof approvalDrawer !== 'undefined' && approvalDrawer?.open) renderApprovalDrawer();
+    if (['run', 'pendant', 'agent'].includes(state.page) && !editingFormInsideContent()) render();
+    return await fn();
+  } finally {
+    if (state.pendingAction === token) state.pendingAction = null;
+  }
+}
 let authRequired = false, eventsAbort = null, lastEventID = '', lastEventStatus = '', lastMachineState = '', pageLoad = 0, cameraTimer = null, cameraLoading = false;
 const drafts = new Map();
 let workspaceUI=null, workspaceLoading=false, workspaceMode='', replayFFTDispose=null, lastReplayMediaKey='';
@@ -100,7 +114,7 @@ function trackManualCompletion(rec, command = '') {
         state.status = await api('/status');
         if (command === 'clear-alarm' || command === 'home') {
           await readMachine(true).catch(() => {});
-          if (state.readiness?.homed === true) state.postAlarmNeedsHome = false;
+          if (state.readiness?.homed === true || state.status?.report?.homed === true) state.postAlarmNeedsHome = false;
         }
         if ((state.page === 'pendant' || command === 'clear-alarm' || command === 'home') && !state.busy && !editingFormInsideContent()) {
           render();
@@ -232,7 +246,7 @@ function syncGamepad() {
 function rememberFields() {
   for(const field of document.querySelectorAll('#content input[id],#content select[id]')) {
     if(field.type === 'file' || field.type === 'range' || field.type === 'checkbox' || field.type === 'radio') continue;
-    if(field.id === 'job-queue-select' || field.id === 'flight-media-op-select') continue;
+    if(field.id === 'job-queue-select' || field.id === 'flight-media-op-select' || field.id === 'flight-timelapse-mode') continue;
     if(field.closest('#autonomy-form,#tool-library-form,#setup-sheet-form,#vacuum-policy-form,#watchdog-policy-form,#media-policy-form,#probe-cal-form,#fai-run-form,#vision-capture-form,#machine-chatter-panel')) continue;
     drafts.set(field.id,field.value);
   }
@@ -248,7 +262,7 @@ function restoreFields() {
 function headers() { return {'X-CNCdeck-Client':'web', ...(state.token ? {Authorization:`Bearer ${state.token}`} : {})}; }
 const newRequestKey=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
 async function api(path, method = 'GET', body = undefined, raw = false) {
-  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run' || path === '/metrology/fai/run') ? 370000 : 145000;
+  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run' || path === '/metrology/fai/run') ? 370000 : path.endsWith('/timelapse') ? 210000 : 145000;
   const res = await fetch(path, {method, credentials:'omit', redirect:'error', headers:{...headers(), ...(body !== undefined ? {'Content-Type':raw ? 'application/octet-stream' : 'application/json'} : {}), ...(method==='POST' && (path.startsWith('/jobs?') || path.startsWith('/machining/manual/') || path === '/machining/restart/prepare' || /^\/machining\/jobs\/[^/]+\/start$/.test(path)) ? {'Idempotency-Key':newRequestKey()} : {})}, body:body === undefined ? undefined : raw ? body : JSON.stringify(body), signal:AbortSignal.timeout(timeoutMs)});
   if (res.status === 401) { showLogin(); throw new Error('The API token was not accepted. Enter the token configured on the daemon.'); }
   const text = await res.text();
@@ -256,18 +270,46 @@ async function api(path, method = 'GET', body = undefined, raw = false) {
   if (!res.ok) { const error = new Error(data?.error || text.trim() || `Request failed (${res.status})`); error.status=res.status; error.result=data?.result; throw error; }
   return data;
 }
-async function optionalProfile() { try { return await api('/profile'); } catch(e) { if(e.status===404) return null; throw e; } }
+async function optionalProfile() { try { return await api('/profile?optional=1'); } catch(e) { if(e.status===404) return null; throw e; } }
+function revokeBlobURL(url) {
+  if (typeof url === 'string' && url.startsWith('blob:')) {
+    try { URL.revokeObjectURL(url); } catch {}
+  }
+}
+function clearCameraObjectURL() {
+  revokeBlobURL(state.cameraDataURL);
+  state.cameraDataURL = '';
+}
+function clearCheckpointObjectURLs() {
+  for (const u of Object.values(state.checkpointImages || {})) revokeBlobURL(u);
+  state.checkpointImages = {};
+}
 function stopCameraTimer() { if(cameraTimer) { clearInterval(cameraTimer); cameraTimer = null; } }
 function syncCameraTimer() {
-  const shouldRun = state.authenticated && state.page === 'run' && !!state.cameraStatus?.configured && state.cameraAutoRefresh;
+  const shouldRun = !document.hidden && state.authenticated && state.page === 'run' && !!state.cameraStatus?.configured && state.cameraAutoRefresh;
   if(!shouldRun) { stopCameraTimer(); return; }
   if(!cameraTimer) cameraTimer = setInterval(() => { refreshCameraSnapshot(); }, 3000);
+}
+document.addEventListener('visibilitychange', () => {
+  syncCameraTimer();
+  if (!document.hidden && state.authenticated && state.page === 'run' && state.cameraStatus?.configured && state.cameraAutoRefresh) {
+    refreshCameraSnapshot();
+  }
+});
+function syncCameraRefreshButton() {
+  const btn = $('#camera-refresh-btn');
+  if (!btn) return;
+  btn.disabled = !!state.cameraLoading;
+  btn.textContent = state.cameraLoading ? 'Refreshing…' : 'Refresh snapshot';
 }
 async function refreshCameraSnapshot() {
   if(cameraLoading || !state.authenticated || !state.cameraStatus?.configured) return;
   cameraLoading = true;
+  state.cameraLoading = true;
+  syncCameraRefreshButton();
   try {
     const url = await fetchCameraDataURL(headers);
+    const prevUrl = state.cameraDataURL;
     state.cameraDataURL = url;
     state.cameraCapturedAt = new Date().toISOString();
     state.cameraError = '';
@@ -275,12 +317,15 @@ async function refreshCameraSnapshot() {
     if(img) { img.src = url; img.hidden = false; }
     if(ph) ph.hidden = true;
     if(ts) ts.textContent = 'Captured ' + time(state.cameraCapturedAt);
+    if (prevUrl && prevUrl !== url) setTimeout(() => revokeBlobURL(prevUrl), 250);
   } catch(e) {
-    state.cameraError = e.message || 'Camera snapshot unavailable';
+    state.cameraError = sentenceCase(e.message || 'Camera snapshot unavailable');
     const ph = $('#camera-placeholder');
     if(ph && !state.cameraDataURL) { ph.textContent = state.cameraError; ph.hidden = false; }
   } finally {
     cameraLoading = false;
+    state.cameraLoading = false;
+    syncCameraRefreshButton();
   }
 }
 async function ensureCameraStatus() {
@@ -394,10 +439,7 @@ async function readPendant(includeReadiness = true) {
   await Promise.all(tasks);
 }
 function sentenceCaseError(raw) {
-  const txt = String(raw || '').trim();
-  if (!txt) return '';
-  if (/^[a-z]/.test(txt)) return txt[0].toUpperCase() + txt.slice(1);
-  return txt;
+  return sentenceCase(raw);
 }
 function showError(error) { $('#error').textContent = sentenceCaseError(error?.message || error); $('#error').hidden=false; }
 function notify(message) { $('#notice').textContent=message; $('#notice').hidden=false; }
@@ -405,6 +447,8 @@ function clearMessages() { $('#error').hidden=true; $('#notice').hidden=true; }
 function showLogin() {
   workspaceUI?.dispose();workspaceUI=null;workspaceMode='';
   stopCameraTimer();
+  clearCameraObjectURL();
+  clearCheckpointObjectURLs();
   chatterMonitor.stop();
   gamepadController.stop();
   state.authenticated=false; state.token=''; state.autonomy=null; state.approvals=[]; state.cameraChecked=false; state.cameraStatus=null; eventsAbort?.abort();
@@ -421,8 +465,11 @@ function updateGlobalRunBar() {
   const r = s?.report;
   const connected = !!s?.connected && !s?.stale;
   const isAlarm = connected && r?.state === 'Alarm';
-  if (state.readiness?.homed === true) state.postAlarmNeedsHome = false;
-  const showPostAlarmHome = !isAlarm && state.postAlarmNeedsHome && connected && r?.state === 'Idle' && state.readiness?.homed !== true;
+  if (state.readiness?.homed === true || r?.homed === true) state.postAlarmNeedsHome = false;
+  const showPostAlarmHome = !isAlarm && state.postAlarmNeedsHome && connected && r?.state === 'Idle' && state.readiness?.homed !== true && r?.homed !== true;
+  const confirmingCutter = !!state.confirmingCutter;
+  const homingBusy = isPendingAction('manual-home') || state.manual?.requested_action === 'home';
+  const clearingAlarmBusy = isPendingAction('manual-clear-alarm') || state.manual?.requested_action === 'clear-alarm';
 
   const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
   const untrackedSDActive = !activeJob && connected && ['Run', 'Tool', 'Pause', 'Hold'].includes(r?.state) && Number(r?.progress?.[3]) === 1;
@@ -453,7 +500,7 @@ function updateGlobalRunBar() {
         <span class="fine">${esc(alarmDetail)}</span>
       </div>
       <div class="actions">
-        <button type="button" class="danger" data-action="manual-clear-alarm" ${state.manual ? 'disabled' : ''}>Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}</button>
+        <button type="button" class="danger" data-action="manual-clear-alarm" ${state.manual || clearingAlarmBusy ? 'disabled' : ''}>${clearingAlarmBusy ? 'Clearing alarm…' : `Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}`}</button>
       </div>
     </div>`);
   } else if (showPostAlarmHome) {
@@ -463,7 +510,7 @@ function updateGlobalRunBar() {
         <strong>Alarm cleared — home XYZ before cutting or probing</strong>
       </div>
       <div class="actions">
-        <button type="button" data-action="manual-home" ${state.manual ? 'disabled' : ''}>Home XYZ</button>
+        <button type="button" data-action="manual-home" ${state.manual || homingBusy ? 'disabled' : ''}>${homingBusy ? 'Homing…' : 'Home XYZ'}</button>
       </div>
     </div>`);
   }
@@ -473,12 +520,14 @@ function updateGlobalRunBar() {
     const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'the requested tool';
     if (activeJob) {
       const id = esc(activeJob.id);
+      const pausing = isPendingAction('pause-job', activeJob.id);
+      const resuming = isPendingAction('resume-job', activeJob.id);
       const primary = activeJob.state === 'running'
-        ? `<button type="button" class="secondary" data-action="pause-job" data-id="${id}">Pause</button>`
+        ? `<button type="button" class="secondary" data-action="pause-job" data-id="${id}" ${pausing ? 'disabled' : ''}>${pausing ? esc(state.pendingAction.label || 'Pausing…') : 'Pause'}</button>`
         : activeJob.state === 'paused'
-          ? `<button type="button" data-action="resume-job" data-id="${id}">Resume</button>`
+          ? `<button type="button" data-action="resume-job" data-id="${id}" ${resuming ? 'disabled' : ''}>${resuming ? esc(state.pendingAction.label || 'Resuming…') : 'Resume'}</button>`
           : activeJob.state === 'tool_change_wait'
-            ? `<button type="button" data-action="finish-cutter">Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}</button>`
+            ? `<button type="button" data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${confirmingCutter ? 'Confirming &amp; probing TLO…' : `Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}`}</button>`
             : '';
       parts.push(`<div class="global-run-main" data-current-job="${esc(activeJob.state)}" data-job-id="${id}">
         <div class="global-run-meta">
@@ -497,11 +546,13 @@ function updateGlobalRunBar() {
       const isToolWait = r?.state === 'Tool';
       const isHeld = ['Pause', 'Hold'].includes(r?.state);
       const pct = Number.isFinite(r?.progress?.[1]) ? Math.max(0, Math.min(100, Math.round(r.progress[1]))) : 0;
+      const resuming = isPendingAction('pendant-resume');
+      const holding = isPendingAction('pendant-hold');
       const primary = isToolWait
-        ? `<button type="button" data-action="finish-cutter">Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}</button>`
+        ? `<button type="button" data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${confirmingCutter ? 'Confirming &amp; probing TLO…' : `Confirm ${waitingTool != null ? 'T' + esc(waitingTool) : 'tool'}`}</button>`
         : isHeld
-          ? `<button type="button" data-action="pendant-resume">Resume</button>`
-          : `<button type="button" class="secondary" data-action="pendant-hold">Feed Hold</button>`;
+          ? `<button type="button" data-action="pendant-resume" ${resuming ? 'disabled' : ''}>${resuming ? esc(state.pendingAction.label || 'Resuming…') : 'Resume'}</button>`
+          : `<button type="button" class="secondary" data-action="pendant-hold" ${holding ? 'disabled' : ''}>${holding ? esc(state.pendingAction.label || 'Holding…') : 'Feed Hold'}</button>`;
       parts.push(`<div class="global-run-main" data-current-job="sd_active" data-job-id="">
         <div class="global-run-meta">
           <span class="badge ${isToolWait || isHeld ? 'warn' : ''}">${esc(isToolWait ? 'Waiting for tool' : r.state)}</span>
@@ -523,7 +574,7 @@ function updateGlobalRunBar() {
           <span class="fine">Confirm below or press the button on the mill</span>
         </div>
         <div class="actions">
-          <button type="button" data-action="finish-cutter">Confirm installed</button>
+          <button type="button" data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${confirmingCutter ? 'Confirming &amp; probing TLO…' : 'Confirm installed'}</button>
           <button type="button" class="danger" data-action="halt-machining">Halt</button>
         </div>
       </div>`);
@@ -532,7 +583,7 @@ function updateGlobalRunBar() {
       parts.push(`<a class="badge bad global-alert-pill" href="#run">Chatter detected · open Run &amp; monitor</a>`);
     }
     if (recentAlert) {
-      parts.push(`<a class="badge warn global-alert-pill" href="#run">Watchdog: ${esc(recentAlert.message || recentAlert.code)}</a>`);
+      parts.push(`<a class="badge warn global-alert-pill" href="#run">Watchdog: ${esc(sentenceCase(recentAlert.message || recentAlert.code))}</a>`);
     }
   }
 
@@ -578,7 +629,7 @@ function updateLive() {
   $('#connection-label').textContent=daemonDown ? 'Daemon unreachable' : identityErr ? 'Profile mismatch' : machineOffline ? 'Daemon ready · waiting for machine' : s?.stale ? 'Status is stale' : isSim ? 'Simulator connected' : 'Machine connected';
   $('#connection-target').textContent=identityErr || s?.target || 'Waiting for the daemon';
   $('#observed').textContent=machineOffline && !s?.last_observed_at ? 'Machine powered off · local library, workspace & sim ready' : `${stale ? 'Last observation' : 'Observed'} ${date(s?.last_observed_at)}${stale ? ' · values may be outdated' : ''}`;
-  $('#footer-mode').textContent=isSim ? 'simulator connection' : s?.capability==='machining'?'Machine controls enabled':s?.capability==='fixed-jaw-indication' ? 'fixed-jaw indication only' : 'physical motion disabled';
+  $('#footer-mode').textContent=isSim ? 'Simulator connection' : s?.capability==='machining'?'Machine controls enabled':s?.capability==='fixed-jaw-indication' ? 'Fixed-jaw indication only' : 'Physical motion disabled';
   for(const element of document.querySelectorAll('[data-axis]')) {
     const key=element.dataset.coordinate==='work' ? 'work_position' : 'machine_position';
     element.textContent=fmt(r?.[key]?.[Number(element.dataset.axis)]);
@@ -604,7 +655,7 @@ function activity() {
   if(!state.events.length) return '<p>Waiting for new machine events.</p>';
   return `<ul class="activity">${state.events.slice(0,6).map(e=>`<li><time>${esc(time(e.at))}</time><span>${esc(e.message)}</span></li>`).join('')}</ul>`;
 }
-function addEvent(message, at = new Date().toISOString()) { state.events.unshift({message,at}); state.events.length=Math.min(30,state.events.length); updateLive(); }
+function addEvent(message, at = new Date().toISOString()) { state.events.unshift({message: sentenceCase(message),at}); state.events.length=Math.min(30,state.events.length); updateLive(); }
 function subtabBar(group, tabs, active) {
   return `<div class="subtab-bar" role="tablist" aria-label="${esc(group)} sections">
     ${tabs.map(([id, label]) => `<button type="button" role="tab" aria-selected="${active === id ? 'true' : 'false'}" class="subtab-btn${active === id ? ' active' : ''}" data-action="set-subtab" data-group="${esc(group)}" data-tab="${esc(id)}">${esc(label)}</button>`).join('')}
@@ -620,16 +671,16 @@ function runView() {
     ${vacuumPolicyView(state, {time})}
   </div>`;
   const historyJobs=(state.jobs||[]).toReversed().filter(j=>!isActiveJobState(j.state)&&j.state!=='ready'&&!['created','uploading','verifying','deleting'].includes(j.state));
-  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary, appliedCalibrations: state.appliedCalibrations, savedCalCount: state.savedCalibrationsCount, audioFilter: state.replayAudioFilter, audioNoiseReductionDB: state.replayAudioNoiseReductionDB});
+  const replay=flightReplayMarkup(state.selectedRecording, state.telemetry?.watchdog, {date, time, postRunReport: state.postRunReport, selectedMediaSeg: state.selectedMediaSeg, useAuthBlob: authRequired, toolLibrary: state.toolLibrary, appliedCalibrations: state.appliedCalibrations, savedCalCount: state.savedCalibrationsCount, audioFilter: state.replayAudioFilter, audioNoiseReductionDB: state.replayAudioNoiseReductionDB, timelapseMode: state.timelapseMode, generatingTimelapse: !!(state.selectedRecording?.job_id && state.generatingTimelapseJobId === state.selectedRecording.job_id), generatingTimelapseOther: !!(state.generatingTimelapseJobId && state.generatingTimelapseJobId !== state.selectedRecording?.job_id), activeTimelapseFile: state.activeTimelapseFile, timelapseVersion: state.timelapseVersion});
   const mergedHistory=jobHistory(historyJobs, date, state.recordings, replay);
   if (activeJob) {
     return `<div class="run-cockpit is-cutting">
-      ${activeJobCard(activeJob, state.machining, s, state.toolLibrary)}
+      ${activeJobCard(activeJob, state.machining, s, state.toolLibrary, state.confirmingCutter, state.pendingAction)}
       ${monitoringPanels}
       ${mergedHistory}
     </div>`;
   }
-  const sdCard = untrackedSDJobCard(s, state.toolLibrary);
+  const sdCard = untrackedSDJobCard(s, state.toolLibrary, state.confirmingCutter, state.pendingAction);
   if (sdCard) {
     return `<div class="run-cockpit is-cutting">
       ${sdCard}
@@ -653,7 +704,7 @@ function inputView() {
     body+=`<div class="section-space"><h3>${esc(v.input)} · ${esc(r.state)}</h3><ol class="step-list">${(v.steps||[]).map((step,i)=>`<li class="${i<index?'done':i===index?'current':''}">${i+1}. ${esc(step)}${i<index?' ✓':''}</li>`).join('')}</ol>`;
     if(r.state==='sampling' && next) body+=`<p>Place <strong>${esc(v.input)}</strong> in state <strong>${esc(next)}</strong> and hold it there.</p>${button('input-sample',`Confirm ${next==='pressed'?'pressed':next==='released'?'released':next} — take readings`,`data-state="${esc(next)}"`,'')}`;
     if(r.state==='completed') body+='<div class="result">Input changed and returned as expected. Verification saved.</div>';
-    if(r.error) body+=`<div class="result failed">${esc(r.error)}</div>`;
+    if(r.error) body+=`<div class="result failed">${esc(sentenceCase(r.error))}</div>`;
     if(v.input==='estop') body+='<p class="fine">Pressing E-Stop may leave the machine in Alarm. This interface does not unlock it.</p>';
     body+=`<p class="fine">Check ${esc(r.id)}</p></div>`;
   }
@@ -667,7 +718,7 @@ function toolsView() {
   }
   const t=state.tools, c=state.toolCheck;
   const summary=t ? kv([['Active tool',toolName(t.active_tool, state.toolLibrary)],['Target tool',toolName(t.target_tool, state.toolLibrary)],['Status TLO',`${fmt(t.status_tlo_mm,4)} mm`],['Coordinate TLO',`${fmt(t.coordinate_tlo_mm,4)} mm`],['Reports agree',bool(t.tlo_reports_consistent)],['Work coordinates',t.coordinate_system],['Current measurement',`${fmt(t.current_tool_measurement_mm)} mm`],['Reference measurement',`${fmt(t.reference_tool_measurement_mm)} mm`],['Setter position',(t.setter_position_machine_mm||[]).map(v=>fmt(v)).join(', ')+' mm'],['Probe input',bool(t.diagnostic?.probe_triggered,'Contact','Clear')],['Tool setter input',bool(t.diagnostic?.calibration_triggered,'Contact','Clear')],['Observed',date(t.status?.last_observed_at)]])+`<p class="fine">Offset agreement does not establish physical calibration. Last probe data may predate this session.</p>${details(t)}` : !state.status?.connected ? empty('Machine offline','Power on the machine to query live TLO and probe inputs. Tool Crib management works offline.') : empty('Tool report unavailable','Refresh to query tool offsets and inputs.');
-  const form=`<form id="tool-form"><p>Compare the installed setup with the tool and offset you expect. These values are never written to the machine.</p><div class="form-grid"><div><label for="expected-tool">Expected tool</label><input id="expected-tool" name="tool" type="number" min="0" max="999999" step="1" placeholder="e.g. 11" required></div><div><label for="expected-tlo">Expected TLO (mm, optional)</label><input id="expected-tlo" name="tlo" type="number" step="any" placeholder="e.g. −20.734"></div><div><label for="tolerance">Tolerance (mm)</label><input id="tolerance" name="tolerance" type="number" min="0.0001" max="1" step="any" value="0.002" required></div><div><label for="probe-type">Probe check</label><select id="probe-type" name="probe"><option value="">Tool and TLO only</option><option value="wired-touchplate">Wired Z probe (T0)</option><option value="wireless-probe">3D Touch Probe (T999990)</option></select></div></div><button type="submit" ${state.status?.connected?'':'disabled'}>Check expected setup</button></form>${c?`<div class="result ${c.passed?'':'failed'}"><strong>${c.passed?'Check passed':'Setup needs attention'}</strong>${list(c.problems)}</div>`:''}`;
+  const form=`<form id="tool-form"><p>Compare the installed setup with the tool and offset you expect. These values are never written to the machine.</p><div class="form-grid"><div><label for="expected-tool">Expected tool</label><input id="expected-tool" name="tool" type="number" min="0" max="999999" step="1" placeholder="e.g. 11" required></div><div><label for="expected-tlo">Expected TLO (mm, optional)</label><input id="expected-tlo" name="tlo" type="number" step="any" placeholder="e.g. −20.734"></div><div><label for="tolerance">Tolerance (mm)</label><input id="tolerance" name="tolerance" type="number" min="0.0001" max="1" step="any" value="0.002" required></div><div><label for="probe-type">Probe check</label><select id="probe-type" name="probe"><option value="">Tool and TLO only</option><option value="wired-touchplate">Wired Z probe (T0)</option><option value="wireless-probe">3D Touch Probe (T999990)</option></select></div></div><button type="submit" ${state.status?.connected?'':'disabled'}>Check expected setup</button></form>${c?`<div class="result ${c.passed?'':'failed'}"><strong>${c.passed?'Check passed':'Setup needs attention'}</strong>${list((c.problems||[]).map(sentenceCase))}</div>`:''}`;
   return `${tabs}<div class="grid equal"><div>${panel('Reported tool setup',summary)}</div><div>${panel('Compare expected setup',form)}</div></div>`;
 }
 function formatBacklashSummary(raw) {
@@ -813,7 +864,7 @@ function simulatorChaosPanel() {
 }
 function configurationView() {
   const p=state.profile, configs=state.configurations, connected=!!state.status?.connected;
-  const rows=['X','Y','Z'].map(axis=>{const l=p?.axes?.[axis];return [esc(axis),esc(l?.minimum_mm ?? 'Unknown'),esc(l?.maximum_mm ?? 'Unknown'),esc(l?.max_feed_mm_min ?? 'Unknown')];});
+  const rows=['X','Y','Z'].map(axis=>{const l=p?.axes?.[axis];return [esc(axis),esc(l?.minimum_mm ?? '—'),esc(l?.maximum_mm ?? '—'),esc(l?.max_feed_mm_min ?? '—')];});
   const profile=p ? kv([['Machine',p.model],['Firmware',p.firmware],['Protocol',p.protocol],['Backup',p.configuration_id],['Saved',date(p.saved_at)]])+table(['Axis','Min · mm','Max · mm','Feed · mm/min'],rows)+`<p class="fine">Only explicit settings are included. Missing limits remain unknown. Input checks are invalidated when a new backup detects a changed configuration.</p><div class="actions">${button('export-profile','Export connection profile')}</div>` : empty('No machine profile','Take a configuration backup, then save a profile from it.');
   const options=configs.map(c=>`<option value="${esc(c.id)}">${esc(date(c.captured_at))} · ${esc(c.id.slice(0,8))}</option>`).join('');
   const backups=table(['Captured','Firmware','Files','Actions'],[...configs].reverse().map(c=>[esc(date(c.captured_at)),esc(c.identity?.version),esc(c.files?.map(f=>f.local).join(', ')),`<div class="actions">${button('save-profile','Save profile',`data-id="${esc(c.id)}"`)}${button('show-config','Settings',`data-id="${esc(c.id)}"`)}</div>`]));
@@ -839,7 +890,7 @@ function programResult(result) {
   const p=result.program || result;
   const extents=Object.entries(p.machine_bounds_mm||{}).map(([a,v])=>[esc(a),fmt(v.min),fmt(v.max)]);
   const toolsSummary = (p.requested_tools||[]).length ? (p.requested_tools||[]).map(t => toolShortLabel(t, state.toolLibrary)).join(', ') : 'None';
-  return `<div class="panel-head"><h2>Inspection result</h2>${badge(p.geometry_complete?'Geometry covered':'Partial geometry',p.geometry_complete?'neutral':'warn')}</div>${kv([['Program',state.programName || 'Pasted program'],['Motion blocks',p.motion_blocks],['Units',(p.units_used||[]).join(', ')||'Unknown'],['Coordinates',(p.coordinate_systems||[]).join(', ')||'Unknown'],['Requested tools',toolsSummary],['Feed range',p.feed_mm_min?`${fmt(p.feed_mm_min.min,1)} – ${fmt(p.feed_mm_min.max,1)} mm/min`:'Not established'],['Spindle commands',p.spindle_rpm_commands?`${fmt(p.spindle_rpm_commands.min,0)} – ${fmt(p.spindle_rpm_commands.max,0)} RPM`:'None']])}${extents.length?`<h3>Machine extents</h3>${table(['Axis','Minimum · mm','Maximum · mm'],extents)}`:''}${result.setup_problems?.length?`<div class="result failed"><strong>Machine setup needs attention</strong>${list(result.setup_problems)}</div>`:''}<h3 class="section-space">Program issues</h3>${p.issues?.length?`<ol class="issues">${p.issues.map(i=>`<li><strong>Line ${esc(i.line)}</strong> · ${esc(i.message)}</li>`).join('')}</ol>`:'<p>No issues reported by the supported checks.</p>'}${p.details_truncated?'<p>Additional details were omitted after the report limit.</p>':''}<p class="fine">Geometry coverage is not a collision check or permission to run. Unknown commands, offsets and limits must be reviewed separately.</p><div class="actions">${button('export-program','Export report')}</div>${details(result)}`;
+  return `<div class="panel-head"><h2>Inspection result</h2>${badge(p.geometry_complete?'Geometry covered':'Partial geometry',p.geometry_complete?'neutral':'warn')}</div>${kv([['Program',state.programName || 'Pasted program'],['Motion blocks',p.motion_blocks],['Units',(p.units_used||[]).join(', ')||'—'],['Coordinates',(p.coordinate_systems||[]).join(', ')||'—'],['Requested tools',toolsSummary],['Feed range',p.feed_mm_min?`${fmt(p.feed_mm_min.min,1)} – ${fmt(p.feed_mm_min.max,1)} mm/min`:'Not established'],['Spindle commands',p.spindle_rpm_commands?`${fmt(p.spindle_rpm_commands.min,0)} – ${fmt(p.spindle_rpm_commands.max,0)} RPM`:'None']])}${extents.length?`<h3>Machine extents</h3>${table(['Axis','Minimum · mm','Maximum · mm'],extents)}`:''}${result.setup_problems?.length?`<div class="result failed"><strong>Machine setup needs attention</strong>${list(result.setup_problems.map(sentenceCase))}</div>`:''}<h3 class="section-space">Program issues</h3>${p.issues?.length?`<ol class="issues">${p.issues.map(i=>`<li><strong>Line ${esc(i.line)}</strong> · ${esc(sentenceCase(i.message))}</li>`).join('')}</ol>`:'<p>No issues reported by the supported checks.</p>'}${p.details_truncated?'<p>Additional details were omitted after the report limit.</p>':''}<p class="fine">Geometry coverage is not a collision check or permission to run. Unknown commands, offsets and limits must be reviewed separately.</p><div class="actions">${button('export-program','Export report')}</div>${details(result)}`;
 }
 function programView() {
   const connected = !!state.status?.connected;
@@ -852,7 +903,7 @@ async function readJobs(){
   if(machiningEnabled())state.machining=await api('/machining/setup');
 }
 function filesView() {
-  if(machiningEnabled())return machiningJobs(state.jobs,state.machining,state.status,state.jobFile,fmt,date,state.toolLibrary,state.selectedJobId,state.confirmingCutter);
+  if(machiningEnabled())return machiningJobs(state.jobs,state.machining,state.status,state.jobFile,fmt,date,state.toolLibrary,state.selectedJobId,state.confirmingCutter,state.pendingAction,state.dismissedCutterErrorAt);
   const enabled=storageAllowed();
   const rows=state.files.map(f=>[esc(f.name),esc(f.size),esc(f.modified || '—')]);
   const uploaded=state.upload?`<div class="result"><strong>${esc(state.upload.path.split('/').pop())}</strong>
@@ -980,7 +1031,7 @@ function render() {
   workspaceUI?.dispose();workspaceUI=null;workspaceMode='';
   rememberFields();
   const nextReplayKey = (state.page === 'run' && state.selectedRecording)
-    ? `${state.selectedRecording.job_id}:${state.selectedMediaSeg}`
+    ? `${state.selectedRecording.job_id}:${state.selectedMediaSeg}:${state.activeTimelapseFile || ''}`
     : '';
   if (nextReplayKey && nextReplayKey === lastReplayMediaKey && !state.pendingMediaSeek) {
     const existingPlayer = $('#flight-media-player');
@@ -1028,6 +1079,7 @@ function render() {
       onSelectSegment(segIdx, sec, autoplay) {
         state.selectedMediaSeg = segIdx;
         state.replayAudioNoiseReductionDB = null;
+        state.activeTimelapseFile = '';
         state.pendingMediaSeek = { sec, autoplay };
         render();
       },
@@ -1102,20 +1154,21 @@ function hydrateAuthMediaPlayers() {
   for (const el of document.querySelectorAll('#tele-replay-panel [data-auth-src]')) {
     let path = el.dataset.authSrc;
     if (!path) continue;
-    if (state.replayAudioFilter === 'spindle' && !path.includes('filter=spindle')) {
+    const isTimelapse = path.includes('/timelapse/');
+    if (!isTimelapse && state.replayAudioFilter === 'spindle' && !path.includes('filter=spindle')) {
       path += (path.includes('?') ? '&' : '?') + 'filter=spindle';
       el.dataset.authSrc = path;
     }
     if (authMediaURLs.has(path)) {
       const cached = authMediaURLs.get(path);
-      if (state.replayAudioFilter === 'spindle') {
+      if (!isTimelapse && state.replayAudioFilter === 'spindle') {
         state.replayAudioNoiseReductionDB = cached?.noiseReductionDB ?? null;
         updateReplayNoiseReductionBadge(false);
       }
       applyMediaSourcePreservingPlayback(el, cached?.url || cached);
       continue;
     }
-    if (state.replayAudioFilter === 'spindle') updateReplayNoiseReductionBadge(true);
+    if (!isTimelapse && state.replayAudioFilter === 'spindle') updateReplayNoiseReductionBadge(true);
     const reqPath = path;
     fetch(reqPath, { headers: headers(), credentials: 'omit', redirect: 'error' })
       .then(async r => {
@@ -1129,7 +1182,7 @@ function hydrateAuthMediaPlayers() {
       })
       .then(res => {
         if (!res?.blob) {
-          if (state.replayAudioFilter === 'spindle') {
+          if (!isTimelapse && state.replayAudioFilter === 'spindle') {
             state.replayAudioNoiseReductionDB = 'error';
             updateReplayNoiseReductionBadge(false);
           }
@@ -1138,14 +1191,14 @@ function hydrateAuthMediaPlayers() {
         const url = URL.createObjectURL(res.blob);
         authMediaURLs.set(reqPath, { url, noiseReductionDB: res.noiseReductionDB });
         if (!el.isConnected || el.dataset.authSrc !== reqPath) return;
-        if (state.replayAudioFilter === 'spindle') {
+        if (!isTimelapse && state.replayAudioFilter === 'spindle') {
           state.replayAudioNoiseReductionDB = res.noiseReductionDB;
           updateReplayNoiseReductionBadge(false);
         }
         applyMediaSourcePreservingPlayback(el, url);
       })
       .catch(() => {
-        if (state.replayAudioFilter === 'spindle') {
+        if (!isTimelapse && state.replayAudioFilter === 'spindle') {
           state.replayAudioNoiseReductionDB = 'error';
           updateReplayNoiseReductionBadge(false);
         }
@@ -1210,8 +1263,12 @@ async function loadPage() {
 }
 async function readMachine(includeReadiness = true) {
   if(machiningEnabled())state.machining=await api('/machining/setup');
+  if(!state.status?.connected){
+    state.readiness=null;
+    return;
+  }
   if(!includeReadiness)return;
-  if(!state.status?.connected || state.status.stale || !['Idle','Alarm'].includes(state.status.report?.state))return;
+  if(state.status.stale || !['Idle','Alarm'].includes(state.status.report?.state))return;
   try {
     state.readiness=await api('/readiness');
   } catch(e) {
@@ -1228,8 +1285,8 @@ function machineDisplayState() {
 }
 async function runAction(action) {
   if(state.busy) return; clearMessages(); state.busy=true;
-  const disabled=[]; for(const b of document.querySelectorAll('#content button,#refresh')) { if(b.dataset.action==='halt-machining')continue; disabled.push([b,b.disabled]); b.disabled=true; }
-  try { await action(); } catch(e) { showError(e); } finally { state.busy=false; for(const [b,wasDisabled] of disabled) b.disabled=wasDisabled; render(); }
+  const disabled=[]; for(const b of document.querySelectorAll('#content button,#refresh,#global-run-bar button,#approval-drawer button')) { if(b.dataset.action==='halt-machining')continue; disabled.push([b,b.disabled]); b.disabled=true; }
+  try { await action(); } catch(e) { showError(e); } finally { state.busy=false; for(const [b,wasDisabled] of disabled) b.disabled=wasDisabled; render(); if(approvalDrawer.open) renderApprovalDrawer(); }
 }
 function saveFile(name, data, type='application/json') {
   const blob=data instanceof Blob?data:new Blob([typeof data==='string'?data:JSON.stringify(data,null,2)+'\n'],{type});
@@ -1303,6 +1360,7 @@ async function openJobReview(id, opts = null) {
   jobReviewJobId=id;
   jobReviewStart.hidden=true;
   jobReviewStart.disabled=true;
+  jobReviewStart.textContent='Start job';
   if (jobReviewFix) jobReviewFix.hidden=true;
   if (jobReviewOverride) { jobReviewOverride.hidden=true; jobReviewOverride.disabled=true; }
   if (jobReviewRecheck) jobReviewRecheck.hidden=true;
@@ -1405,15 +1463,19 @@ jobReviewStart.addEventListener('click',()=>runAction(async()=>{
   if(!jobReview)return;
   const review=jobReview;
   jobReviewStart.disabled=true;
+  jobReviewStart.textContent='Starting…';
   let op=null;
   try{
-    op = await api('/machining/jobs/'+encodeURIComponent(review.job_id)+'/start','POST',{review_id:review.id,confirmed:true});
+    op = await withPendingAction('job-review-start', review.job_id, 'Starting…', () =>
+      api('/machining/jobs/'+encodeURIComponent(review.job_id)+'/start','POST',{review_id:review.id,confirmed:true}));
   }catch(e){
     jobReviewError(e.message);
     jobReviewStart.disabled=false;
+    jobReviewStart.textContent='Start job';
     if (jobReviewRecheck) jobReviewRecheck.hidden=false;
     return;
   }
+  jobReviewStart.textContent='Start job';
   jobReviewDialog.close();
   try {
     await readJobs();
@@ -1449,12 +1511,25 @@ document.addEventListener('drop',event=>{
 });
 
 const approvalDrawer = $('#approval-drawer');
+function setApprovalDrawerError(message = '') {
+  const el = $('#approval-drawer-error');
+  if (!el) return;
+  const txt = sentenceCase(message);
+  el.textContent = txt;
+  el.hidden = !txt;
+}
 function renderApprovalDrawer() {
   const body = $('#approval-drawer-body');
   if (!body) return;
-  body.innerHTML = approvalDrawerBody(state.approvals, date);
+  body.innerHTML = approvalDrawerBody(state.approvals, date, state.pendingAction);
+  if (state.busy) {
+    for (const btn of body.querySelectorAll('button')) {
+      if (btn.dataset.action !== 'halt-machining') btn.disabled = true;
+    }
+  }
 }
 function openApprovalDrawer() {
+  setApprovalDrawerError('');
   renderApprovalDrawer();
   if (!approvalDrawer.open) approvalDrawer.showModal();
   $('#approval-drawer-title')?.focus();
@@ -1525,10 +1600,10 @@ $('#machine-tool-form').addEventListener('submit',event=>{
   if($('#machine-tool-submit').disabled)return;
   const tool=chosenMachineTool();
   toolDialog.close();
-  runAction(async()=>{
+  runAction(()=>withPendingAction('prepare-machine-tool', tool, 'Preparing tool…', async()=>{
     await api('/machining/cutter','POST',{tool,confirmed:true});
     await (state.page==='run'?Promise.all([readJobs(),readMachine()]):readMachine());
-  });
+  }));
 });
 const restartDialog = $('#job-restart-dialog');
 const restartForm = $('#job-restart-form');
@@ -1635,7 +1710,7 @@ restartForm.addEventListener('submit', async event => {
   } catch (e) {
     if (seq !== restartPlanSeq) return;
     prevEl.textContent = '';
-    errEl.textContent = e.message || String(e);
+    errEl.textContent = sentenceCase(e.message || String(e));
     errEl.hidden = false;
   }
 });
@@ -1669,7 +1744,7 @@ restartPrepareBtn.addEventListener('click', () => runAction(async () => {
     await readJobs();
     notify(`Prepared restart job ${cleanName}.`);
   } catch (e) {
-    errEl.textContent = e.message || String(e);
+    errEl.textContent = sentenceCase(e.message || String(e));
     errEl.hidden = false;
     restartPrepareBtn.disabled = false;
   }
@@ -1870,7 +1945,7 @@ document.addEventListener('submit',event=>{
       await readVisionCheckpoints();
       notify(`Captured ${stage.replaceAll('_',' ')} visual checkpoint.`);
     } catch(e) {
-      state.visionError=e.message||'Failed to capture visual checkpoint.';
+      state.visionError=sentenceCase(e.message||'Failed to capture visual checkpoint.');
     }
   });
 });
@@ -2030,7 +2105,86 @@ document.addEventListener('click',event=>{
   }
   if(action==='show-config') {state.selectedConfig=state.configurations.find(c=>c.id===b.dataset.id);render();return;}
   if(action==='copy-text') {copyText(b.dataset.copyValue||'');return;}
-  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;state.selectedMediaSeg=0;state.pendingMediaSeek=null;state.replayAudioFilter='raw';state.replayAudioNoiseReductionDB=null;revokeAuthMediaURLs();render();return;}
+  if(action==='close-flight-recording') {state.selectedRecording=null;state.postRunReport=null;state.selectedMediaSeg=0;state.pendingMediaSeek=null;state.replayAudioFilter='raw';state.replayAudioNoiseReductionDB=null;state.activeTimelapseFile='';revokeAuthMediaURLs();render();return;}
+  if(action==='dismiss-cutter-error') {
+    state.dismissedCutterErrorAt = b.dataset.updatedAt || state.machining?.cutter?.updated_at || String(Date.now());
+    render();
+    return;
+  }
+  if(action==='preview-flight-timelapse') {
+    const file = b.dataset.file || '';
+    if (!file) return;
+    state.activeTimelapseFile = state.activeTimelapseFile === file ? '' : file;
+    state.pendingMediaSeek = null;
+    render();
+    return;
+  }
+  if(action==='download-flight-timelapse') {
+    const jobId = b.dataset.jobId || state.selectedRecording?.job_id;
+    const file = b.dataset.file || '';
+    if (!jobId || !file || b.disabled) return;
+    const origText = b.textContent;
+    b.disabled = true;
+    b.textContent = 'Downloading…';
+    (async () => {
+      try {
+        const res = await fetch(`/flights/${encodeURIComponent(jobId)}/media/timelapse/${encodeURIComponent(file)}`, { headers: headers(), credentials: 'omit', redirect: 'error' });
+        if (!res.ok) {
+          const text = await res.text();
+          let data = null; try { data = JSON.parse(text); } catch {}
+          throw new Error(data?.error || text.trim() || `Timelapse download failed (${res.status})`);
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob), a = document.createElement('a');
+        a.href = url; a.download = file; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        notify(`Downloaded ${file}.`);
+      } catch (e) {
+        showError(e);
+      } finally {
+        if (b.isConnected) { b.disabled = false; b.textContent = origText; }
+      }
+    })();
+    return;
+  }
+  if(action==='generate-flight-timelapse') {
+    const jobId = b.dataset.jobId || state.selectedRecording?.job_id;
+    if (!jobId || state.generatingTimelapseJobId) return;
+    const modeSelect = $('#flight-timelapse-mode');
+    const mode = (modeSelect?.value || state.timelapseMode || 'stepdowns') === 'passes' ? 'passes' : 'stepdowns';
+    state.timelapseMode = mode;
+    state.generatingTimelapseJobId = jobId;
+    clearMessages();
+    render();
+    (async () => {
+      try {
+        const tl = await api(`/flights/${encodeURIComponent(jobId)}/timelapse`, 'POST', { mode });
+        const tlPrefix = `/flights/${encodeURIComponent(jobId)}/media/timelapse/`;
+        for (const [k, entry] of [...authMediaURLs.entries()]) {
+          if (k.startsWith(tlPrefix)) {
+            const u = typeof entry === 'string' ? entry : entry?.url;
+            if (u) URL.revokeObjectURL(u);
+            authMediaURLs.delete(k);
+          }
+        }
+        state.timelapseVersion = (state.timelapseVersion || 0) + 1;
+        const refreshed = await api(`/telemetry/recordings/${encodeURIComponent(jobId)}`).catch(() => null);
+        if (refreshed && state.selectedRecording?.job_id === jobId) {
+          state.selectedRecording = refreshed;
+        }
+        if (refreshed && Array.isArray(state.recordings)) {
+          state.recordings = state.recordings.map(r => r.job_id === jobId ? { ...r, media: refreshed.media } : r);
+        }
+        notify(`Generated ${tl?.name || (mode === 'passes' ? 'passes timelapse' : 'stepdowns timelapse')}${tl?.frame_count ? ` (${tl.frame_count} frames)` : ''}.`);
+      } catch (e) {
+        showError(e);
+      } finally {
+        state.generatingTimelapseJobId = '';
+        if (state.page === 'run' && !state.busy && !editingFormInsideContent()) render();
+      }
+    })();
+    return;
+  }
   if(action==='export-fai-csv'||action==='export-fai-md') {
     const rep=(state.faiReports||[]).find(r=>r.id===b.dataset.reportId);
     if(!rep) return;
@@ -2169,8 +2323,11 @@ document.addEventListener('click',event=>{
     if(action==='pause-job'||action==='resume-job'||action==='cancel-job'){
       const command=action.split('-')[0];
       if(command==='pause'||await confirmAction(command==='resume'?'Resume job?':'Cancel job?',command==='resume'?'Check that the path is clear and the lid is closed.':'The firmware will abort the program.')){
-        await api(`/jobs/${b.dataset.id}/${command}`,'POST');
-        await readJobs();
+        const lbl = command==='pause' ? 'Pausing…' : command==='resume' ? 'Resuming…' : 'Canceling…';
+        await withPendingAction(action, b.dataset.id, lbl, async()=>{
+          await api(`/jobs/${b.dataset.id}/${command}`,'POST');
+          await readJobs();
+        });
       }
     }
     if(action==='finish-cutter'){
@@ -2188,8 +2345,10 @@ document.addEventListener('click',event=>{
       const tool=state.status?.report?.tool?.[0];
       const title=isProbeTool(tool)?`Calibrate ${toolName(tool, state.toolLibrary)}?`:`Measure TLO for ${toolName(tool, state.toolLibrary)}?`;
       if(await confirmAction(title,'Check that the path to the tool setter is clear.')){
-        await api('/machining/tools/calibrate','POST',{tool,confirmed:true});
-        await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
+        await withPendingAction('calibrate-machine-tool', tool, 'Measuring TLO…', async()=>{
+          await api('/machining/tools/calibrate','POST',{tool,confirmed:true});
+          await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
+        });
       }
     }
     if(action.startsWith('manual-')){
@@ -2201,33 +2360,64 @@ document.addEventListener('click',event=>{
         q.distance_mm=state.jogStep*Number(b.dataset.direction);
       }
       if(command==='ext')q.enabled=b.dataset.enabled==='true';
-      state.manual=await api('/machining/manual/'+command,'POST',q);
-      if (command==='clear-alarm') state.postAlarmNeedsHome=true;
-      if (command==='home') state.postAlarmNeedsHome=false;
-      if (manualDone(state.manual)) {
-        const done=state.manual;
-        state.manual=null;
-        if (done.state!=='completed') showError(new Error(done.error||done.state));
-        state.status=await api('/status');
-        if (command==='clear-alarm'||command==='home') {
-          await readMachine(true).catch(()=>{});
-          if (state.readiness?.homed===true) state.postAlarmNeedsHome=false;
+      const pendingLabel = command==='home' ? 'Homing…' : command==='clear-alarm' ? 'Clearing alarm…' : '';
+      const execManual = async () => {
+        state.manual=await api('/machining/manual/'+command,'POST',q);
+        if (command==='clear-alarm') state.postAlarmNeedsHome=true;
+        if (command==='home') state.postAlarmNeedsHome=false;
+        if (manualDone(state.manual)) {
+          const done=state.manual;
+          state.manual=null;
+          if (done.state!=='completed') showError(new Error(done.error||done.state));
+          state.status=await api('/status');
+          if (command==='clear-alarm'||command==='home') {
+            await readMachine(true).catch(()=>{});
+            if (state.readiness?.homed===true || state.status?.report?.homed===true) state.postAlarmNeedsHome=false;
+          }
+        } else {
+          trackManualCompletion(state.manual, command);
         }
+      };
+      if (pendingLabel) {
+        await withPendingAction(action, '', pendingLabel, execManual);
       } else {
-        trackManualCompletion(state.manual, command);
+        await execManual();
       }
     }
     if(action==='download-firmware') {state.artifact=await api('/firmware/downloads','POST',{source:state.source,version:state.firmware.latest.version});}
     if(action==='approve-proposal'||action==='reject-proposal'){
-      const id=b.dataset.id, noteInput=document.querySelector(`[data-approval-note="${CSS.escape(id)}"]`);
+      const id=b.dataset.id, noteSel=`[data-approval-note="${CSS.escape(id)}"]`;
+      const noteInput=b.closest('.approval-card')?.querySelector(noteSel) || document.querySelector(noteSel);
       const note=noteInput?.value?.trim()||'';
       const verb=action==='approve-proposal'?'approve':'reject';
-      await api(`/approvals/${encodeURIComponent(id)}/${verb}`,'POST',{decided_by:'operator',note});
-      await readAgentPage();
-      if(approvalDrawer.open) renderApprovalDrawer();
-      notify(verb==='approve'?'Proposal approved and dispatched.':'Proposal rejected.');
+      const lbl=verb==='approve'?'Approving…':'Rejecting…';
+      setApprovalDrawerError('');
+      let drawerErr = false;
+      try {
+        await withPendingAction(action, id, lbl, () =>
+          api(`/approvals/${encodeURIComponent(id)}/${verb}`,'POST',{decided_by:'operator',note}));
+        notify(verb==='approve'?'Proposal approved and dispatched.':'Proposal rejected.');
+      } catch(e) {
+        if (approvalDrawer.open) {
+          drawerErr = true;
+          setApprovalDrawerError(e?.message || String(e));
+        } else {
+          throw e;
+        }
+      } finally {
+        await Promise.all([
+          readAgentPage().catch(()=>{}),
+          readMachine().catch(()=>{}),
+          readJobs().catch(()=>{}),
+        ]);
+        if (approvalDrawer.open) {
+          renderApprovalDrawer();
+          const pendingCount = (state.approvals || []).filter(p => p.state === 'pending').length;
+          if (!drawerErr && pendingCount === 0) approvalDrawer.close();
+        }
+      }
     }
-    if(action==='refresh-approvals') { await readAgentPage(); if(approvalDrawer.open) renderApprovalDrawer(); }
+    if(action==='refresh-approvals') { setApprovalDrawerError(''); await readAgentPage(); if(approvalDrawer.open) renderApprovalDrawer(); }
     if(action==='delete-tool-def'){
       const num=Number(b.dataset.toolNumber);
       if(await confirmAction(`Delete T${num}?`,'Remove this cutter definition from the CNCdeck tool library?')){
@@ -2333,8 +2523,10 @@ document.addEventListener('click',event=>{
     }
     if(action==='toggle-vacuum-ext'){
       const enabled=b.dataset.enabled==='true';
-      state.vacuum=await api('/vacuum/ext','POST',{enabled});
-      state.status=await api('/status');
+      await withPendingAction('toggle-vacuum-ext', '', 'Switching EXT vacuum…', async()=>{
+        state.vacuum=await api('/vacuum/ext','POST',{enabled});
+        state.status=await api('/status');
+      });
       notify(`EXT vacuum turned ${enabled?'on':'off'}.`);
     }
     if(action==='push-op-stock'){
@@ -2360,6 +2552,7 @@ document.addEventListener('click',event=>{
       state.pendingMediaSeek=null;
       state.replayAudioFilter='raw';
       state.replayAudioNoiseReductionDB=null;
+      state.activeTimelapseFile='';
       state.scrollToReplay=true;
       if(state.postRunReport?.job_id!==jobId) state.postRunReport=null;
     }
@@ -2407,8 +2600,10 @@ document.addEventListener('click',event=>{
       notify(`Updated T${toolNum} effective diameter to ${nextDia.toFixed(4)} mm.`);
     }
     if(action==='pendant-hold'){
-      await api('/control/hold','POST');
-      state.status=await api('/status');
+      await withPendingAction('pendant-hold', '', 'Holding…', async()=>{
+        await api('/control/hold','POST');
+        state.status=await api('/status');
+      });
       notify('Feed hold (!) sent.');
     }
     if(action==='calibrate-fingerprint'){
@@ -2447,8 +2642,10 @@ document.addEventListener('click',event=>{
       notify('Power-cycled virtual mill.');
     }
     if(action==='pendant-resume'){
-      await api('/control/resume','POST');
-      state.status=await api('/status');
+      await withPendingAction('pendant-resume', '', 'Resuming…', async()=>{
+        await api('/control/resume','POST');
+        state.status=await api('/status');
+      });
       notify('Cycle resume (~) sent.');
     }
   });
@@ -2491,7 +2688,11 @@ document.addEventListener('change',event=>{
   }
   if(t.id==='flight-media-op-select'){
     const idx=Number(t.value);
-    if(Number.isInteger(idx) && idx>=0) { state.selectedMediaSeg=idx; state.replayAudioNoiseReductionDB=null; state.pendingMediaSeek=null; render(); }
+    if(Number.isInteger(idx) && idx>=0) { state.selectedMediaSeg=idx; state.replayAudioNoiseReductionDB=null; state.pendingMediaSeek=null; state.activeTimelapseFile=''; render(); }
+    return;
+  }
+  if(t.id==='flight-timelapse-mode'){
+    state.timelapseMode = t.value === 'passes' ? 'passes' : 'stepdowns';
     return;
   }
   if(t.id==='chatter-flutes') t.dataset.userEdited='1';
@@ -2651,20 +2852,21 @@ async function followEvents(signal) {
             }
           }
           else if(['connected','disconnected','job','operation','tool-change','input-check','configuration','file_verified','firmware'].includes(e.kind)){
-            addEvent(`${e.kind.replaceAll('-',' ')}${e.data?.state?' · '+e.data.state:''}${e.data?.error?' · '+e.data.error:''}`,e.at);
+            addEvent(`${e.kind.replaceAll('-',' ')}${e.data?.state?' · '+e.data.state:''}${e.data?.error?' · '+sentenceCase(e.data.error):''}`,e.at);
             if(e.kind==='tool-change' && machiningEnabled()){
               Promise.all([
                 api('/machining/setup').catch(()=>null),
                 api('/status').catch(()=>null),
               ]).then(([m, st])=>{
                 if(m) state.machining=m;
-                if(st){state.status=st;state.offline=false;}
+                if(st){state.status=st;state.offline=false;if(!st.connected)state.readiness=null;}
                 updateLive();
                 if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
               }).catch(()=>{});
             }
             if(e.kind==='connected'||e.kind==='disconnected'){
-              api('/status').then(st=>{state.status=st;state.offline=false;updateLive();if(!state.busy&&['run','pendant','tools','system'].includes(state.page))loadPage();}).catch(()=>{});
+              if(e.kind==='disconnected') state.readiness=null;
+              api('/status').then(st=>{state.status=st;state.offline=false;if(!st?.connected)state.readiness=null;updateLive();if(!state.busy&&['run','pendant','tools','system'].includes(state.page))loadPage();}).catch(()=>{});
             }
             if(e.kind==='job'){
               const prevFilesKey=filesDisplayState();
@@ -2699,14 +2901,14 @@ async function followEvents(signal) {
               if(!Array.isArray(list))return;
               state.approvals=list;
               updateApprovalBadge(list);
-              if(approvalDrawer.open) renderApprovalDrawer();
-              if((state.page==='agent'||state.page==='pendant')&&!state.busy)render();
+              if(approvalDrawer.open && !isTypingInApprovalDrawer()) renderApprovalDrawer();
+              if((state.page==='agent'||state.page==='pendant')&&!state.busy&&!editingFormInsideContent())render();
             }).catch(()=>{});
           }
           else if(e.kind==='autonomy'){
             if(e.data){state.autonomy=e.data;updateAutonomyPill(e.data);}
             addEvent(`autonomy · ${e.data?.level||'updated'}`,e.at);
-            if(state.page==='agent'&&!state.busy)render();
+            if(state.page==='agent'&&!state.busy&&!editingFormInsideContent())render();
           }
           else if(e.kind==='tool_library'){
             addEvent('tool library updated',e.at);
@@ -2738,12 +2940,16 @@ function filesDisplayState() {
   // Exclude volatile verify_progress and active-job updated_at ticks so live SD-verification bars update in place without clobbering focus or clicks.
   const stableJobs=(state.jobs||[]).map(j=>j ? {id:j.id,state:j.state,name:j.name,file:j.file,error:j.error,updated_at:isActiveJobState(j.state)?'':j.updated_at,required_tools:j.required_tools} : j);
   const recSummary=(state.recordings||[]).map(r=>`${r.job_id}:${r.sample_count||0}:${Array.isArray(r.alerts)?r.alerts.length:(r.alerts||0)}`);
-  return JSON.stringify([stableJobs,recSummary,state.machining,status?.connected,status?.stale,status?.report?.state,status?.report?.tool,Number(status?.report?.progress?.[3])===1]);
+  return JSON.stringify([stableJobs,recSummary,state.machining,state.generatingTimelapseJobId,state.timelapseVersion,status?.connected,status?.stale,status?.report?.state,status?.report?.tool,Number(status?.report?.progress?.[3])===1]);
 }
 function editingFormInsideContent() {
   const active = document.activeElement;
   if (!active || !$('#content')?.contains(active)) return false;
   return ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+}
+function isTypingInApprovalDrawer() {
+  const active = document.activeElement;
+  return !!(approvalDrawer?.open && active && approvalDrawer.contains(active) && /^(INPUT|TEXTAREA)$/.test(active.tagName));
 }
 function pendantDisplayState() {
   const s = state.status;
@@ -2764,12 +2970,30 @@ async function poll() {
     const prevReadinessKey=JSON.stringify([state.status?.connected,state.status?.generation,state.status?.report?.state]);
     const oldLiveKey=JSON.stringify([state.status?.connected,state.status?.stale,state.status?.report?.state,state.status?.report?.tool?.[0],state.machining?.cutter?.state]);
     state.status=await api('/status');
+    if(!state.status?.connected) state.readiness=null;
     const nextReadinessKey=JSON.stringify([state.status?.connected,state.status?.generation,state.status?.report?.state]);
     const stateOrConnectionChanged=prevReadinessKey!==nextReadinessKey;
     state.offline=false;
     updateLive();
     workspaceUI?.observeStatus?.(state.status);
     if(toolDialog.open)refreshMachineToolDialog();
+    const hasExpiredPending = (state.approvals || []).some(p => {
+      if (p?.state !== 'pending' || !p.expires_at) return false;
+      const ms = Date.parse(p.expires_at);
+      return Number.isFinite(ms) && ms <= Date.now();
+    });
+    if (hasExpiredPending && !state.busy) {
+      api('/approvals').then(list => {
+        if (!Array.isArray(list)) return;
+        const prevPendingIds = (state.approvals || []).filter(p => p.state === 'pending').map(p => p.id).join(',');
+        const nextPending = list.filter(p => p.state === 'pending');
+        const nextPendingIds = nextPending.map(p => p.id).join(',');
+        state.approvals = list;
+        updateApprovalBadge(nextPending);
+        if (approvalDrawer.open && prevPendingIds !== nextPendingIds && !isTypingInApprovalDrawer()) renderApprovalDrawer();
+        if ((state.page === 'agent' || state.page === 'pendant') && prevPendingIds !== nextPendingIds && !state.busy && !editingFormInsideContent()) render();
+      }).catch(() => {});
+    }
     let manualJustCompleted=false;
     if(state.manual && !state.busy){
       const latest=await api('/operations/'+state.manual.id);
@@ -2838,7 +3062,7 @@ async function poll() {
   }catch(e){state.offline=true;if(state.authenticated)updateLive();}
   setTimeout(poll,2000);
 }
-window.addEventListener('pagehide',()=>{stopCameraTimer();chatterMonitor.stop();gamepadController.stop();eventsAbort?.abort();});
+window.addEventListener('pagehide',()=>{stopCameraTimer();clearCameraObjectURL();clearCheckpointObjectURLs();revokeAuthMediaURLs();chatterMonitor.stop();gamepadController.stop();eventsAbort?.abort();});
 applyHashRoute();render();
 try {const config=await api('/ui/config');authRequired=config.authentication_required;if(authRequired)showLogin();else await connect();}catch(e){showError(e);}
 poll();

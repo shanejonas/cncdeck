@@ -401,10 +401,7 @@ func (s *Server) registerTools() {
 			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
 				return res
 			}
-			if s.cameraURL == "" {
-				return toolErrMsg("camera snapshot URL is not configured")
-			}
-			data, mediaType, err := FetchCameraSnapshot(ctx, s.cameraURL)
+			data, mediaType, err := s.ctrl.LiveCameraSnapshot(ctx, s.cameraURL)
 			if err != nil {
 				return toolErrMsg(err.Error())
 			}
@@ -691,8 +688,28 @@ func (s *Server) registerTools() {
 				"type": "string",
 				"enum": []string{"z_surface", "xy_corner", "bore_center", "boss_center", "web_pocket"},
 			},
-			"wcs":                  map[string]any{"type": "string", "enum": []string{"G54", "G55", "G56", "G57", "G58", "G59"}},
-			"set_origin":           map[string]any{"type": "boolean"},
+			"wcs":        map[string]any{"type": "string", "enum": []string{"G54", "G55", "G56", "G57", "G58", "G59"}},
+			"set_origin": map[string]any{"type": "boolean"},
+			"auto_stage": map[string]any{
+				"type":        "boolean",
+				"description": "Automatically transit at safe clearance Z to the planned stage position before probing (zero-jog workflow).",
+			},
+			"stage_target": map[string]any{
+				"type":        "string",
+				"enum":        []string{"stock_top", "fixed_jaw_top", "vise_deck", "wcs_xyz"},
+				"description": "Target surface or coordinate frame for auto_stage positioning.",
+			},
+			"target_wcs_xyz_mm": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "number"},
+				"minItems":    3,
+				"maxItems":    3,
+				"description": "Target [X, Y, Z] coordinates in active WCS millimeters when stage_target is wcs_xyz.",
+			},
+			"park_after": map[string]any{
+				"type":        "boolean",
+				"description": "Retract to safe Z clearance (G53 G0 Z-2) after the probing routine completes.",
+			},
 			"corner":               map[string]any{"type": "string", "enum": []string{"front_left", "front_right", "back_left", "back_right"}},
 			"axis":                 map[string]any{"type": "string", "enum": []string{"X", "Y"}},
 			"feature":              map[string]any{"type": "string", "enum": []string{"web", "pocket"}},
@@ -727,18 +744,85 @@ func (s *Server) registerTools() {
 		"Review a prepared job against live machine state, active tool, G54 origin, and workspace clearance before starting.",
 		objSchema(map[string]any{
 			"job_id": map[string]any{"type": "string", "description": "Prepared job record ID."},
+			"allow_stock_rapid_override": map[string]any{
+				"type":        "boolean",
+				"description": "Allow rapid moves over stock already cleared by an earlier operation when verified safe.",
+			},
+			"prior_job_ids": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"description": "Optional prior completed job IDs whose material removal is applied to the stock model before clearance checking.",
+			},
 		}, "job_id"),
 		func(ctx context.Context, raw json.RawMessage) toolCallResult {
 			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
 				return res
 			}
 			var args struct {
-				JobID string `json:"job_id"`
+				JobID                   string   `json:"job_id"`
+				AllowStockRapidOverride bool     `json:"allow_stock_rapid_override"`
+				PriorJobIDs             []string `json:"prior_job_ids"`
 			}
 			if err := decodeArgs(raw, &args); err != nil {
 				return toolErrMsg(err.Error())
 			}
-			v, err := s.ctrl.ReviewJob(ctx, args.JobID)
+			v, err := s.ctrl.ReviewJob(ctx, args.JobID, carvera.JobReviewOptions{
+				AllowStockRapidOverride: args.AllowStockRapidOverride,
+				PriorJobIDs:             args.PriorJobIDs,
+			})
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(v)
+		},
+	)
+
+	s.addTool(
+		"update_workspace_stock",
+		"Update workspace stock dimensions, optional parallel/support height, and optional measured vise jaw step height without moving the machine.",
+		objSchema(map[string]any{
+			"size_mm": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "number"},
+				"minItems":    3,
+				"maxItems":    3,
+				"description": "Stock dimensions [X, Y, Z] in millimeters (each > 0 and <= 1000).",
+			},
+			"support_height_mm": map[string]any{
+				"type":        "number",
+				"minimum":     0,
+				"maximum":     500,
+				"description": "Optional parallel or support height in millimeters (0–500).",
+			},
+			"measured_step_height_mm": map[string]any{
+				"type":             "number",
+				"exclusiveMinimum": 0,
+				"maximum":          20,
+				"description":      "Optional physically measured vise jaw step height in millimeters (> 0 and <= 20).",
+			},
+			"reseat": map[string]any{
+				"type":        "boolean",
+				"description": "When true, re-seat stock against the active mounted fixed jaw; when false and only Z changes on clamped stock, seating and clamp state are preserved.",
+			},
+		}, "size_mm"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			var args struct {
+				SizeMM               []float64 `json:"size_mm"`
+				SupportHeightMM      *float64  `json:"support_height_mm"`
+				MeasuredStepHeightMM *float64  `json:"measured_step_height_mm"`
+				Reseat               bool      `json:"reseat"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if len(args.SizeMM) != 3 {
+				return toolErrMsg("size_mm must be an array of 3 numbers [x, y, z]")
+			}
+			size := workspace.Vec3{args.SizeMM[0], args.SizeMM[1], args.SizeMM[2]}
+			v, err := s.ctrl.UpdateWorkspaceStock(size, args.SupportHeightMM, args.MeasuredStepHeightMM, args.Reseat)
 			if err != nil {
 				return toolErrMsg(err.Error())
 			}

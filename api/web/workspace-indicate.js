@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const distance = x => x.toFixed(3);
 const xyz = p => p.map(distance).join(', ');
 const esc = text => String(text).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -10,7 +12,7 @@ export function liveIndication(vise, latest, released, supportHeight, machineYaw
     const label = latest.matches_fixed_setup ? 'Measured fixed jaw' : record.state === 'completed' ? 'Previous fixed-jaw measurement' : 'Last sweep · ' + record.state;
     result = '<h3>'+esc(label)+'</h3>';
     if (line) result += `<p>Alignment ${distance(line.alignment_degrees)}° · ${distance(line.error_across_span_mm)} mm across ${record.result.plan.span_mm} mm. Fit RMS ${distance(line.rms_mm)} mm.</p><p>Estimated face midpoint in machine XY: ${xyz(line.estimated_face_midpoint_machine_xy_mm)} mm, using the configured ball diameter. Plate origin and support Z still need separate datums.</p>`;
-    if (record.error) result += '<p class="ws-problem">'+esc(record.error)+'</p>';
+    if (record.error) result += '<p class="ws-problem">'+esc(sentenceCase(record.error))+'</p>';
   }
   const quarter=((Math.round((vise.jaws.fixed.pose.yaw_degrees+machineYaw)/90)%4)+4)%4;
   const firstSide=['−X','−Y','+X','+Y'][quarter], approach=['+Y','−X','−Y','+X'][quarter];
@@ -49,7 +51,7 @@ export function jawReviewContents(plan) {
     confirmation='The holes and directions match the setup. The ball is about 1 mm clear of the smooth face at contact height, the sweep clears both jaws and hardware, and the machine is safe for motion.';
     command='Begin jaw probe';
   }
-  if(plan.problems.length)return path+plan.problems.map(s=>'<p class="ws-problem">'+esc(s)+'</p>').join('');
+  if(plan.problems.length)return path+plan.problems.map(s=>'<p class="ws-problem">'+esc(sentenceCase(s))+'</p>').join('');
   if(plan.mode==='overhead' && plan.approach.at_overhead)return path+'<p>Already at the overhead position. Proceed directly to Begin jaw probe.</p>';
   if(!plan.id)throw new Error('CNCdeck could not issue a motion review.');
   return path+`<label class="ws-clearance-confirm"><input type="checkbox" id="ws-confirm-sweep"> <span>${confirmation}</span></label><button id="ws-run-sweep" disabled>${command}</button>`;

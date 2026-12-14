@@ -179,7 +179,7 @@ func inspectMoves(s Setup, report gcode.Report, options ClearanceOptions) MoveCl
 				initZ := s.Stock.Size[2]
 				if options.ProbedStockTop {
 					probedTopLocalZ := s.Stock.Pose.Inverse(s.WorkOrigin.Apply(Vec3{0, 0, 0}))[2]
-					if finite(probedTopLocalZ) && probedTopLocalZ > initZ {
+					if finite(probedTopLocalZ) && probedTopLocalZ > 0.5 {
 						initZ = probedTopLocalZ
 					}
 				} else {

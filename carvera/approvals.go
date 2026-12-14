@@ -20,13 +20,14 @@ const (
 
 // Proposal lifecycle states.
 const (
-	ProposalPending   = "pending"
-	ProposalApproved  = "approved"
-	ProposalRejected  = "rejected"
-	ProposalExpired   = "expired"
-	ProposalExecuting = "executing"
-	ProposalCompleted = "completed"
-	ProposalFailed    = "failed"
+	ProposalPending    = "pending"
+	ProposalApproved   = "approved"
+	ProposalRejected   = "rejected"
+	ProposalExpired    = "expired"
+	ProposalExecuting  = "executing"
+	ProposalCompleted  = "completed"
+	ProposalFailed     = "failed"
+	ProposalSuperseded = "superseded"
 )
 
 var (
@@ -78,7 +79,7 @@ func recordStateForProposal(state string) string {
 		return "completed"
 	case ProposalRejected:
 		return "canceled"
-	case ProposalExpired:
+	case ProposalExpired, ProposalSuperseded:
 		return "superseded"
 	case ProposalFailed:
 		return "failed"
@@ -202,6 +203,54 @@ func (c *Controller) CreateProposal(req ProposalRequest) (Proposal, error) {
 	}
 
 	now := time.Now().UTC()
+	wantPayload := canonicalProposalPayload(req.Payload)
+
+	c.mu.Lock()
+	rows, listErr := c.store.list(approvalRecordKind)
+	if listErr != nil {
+		c.mu.Unlock()
+		return Proposal{}, listErr
+	}
+	expiredEvents := make([]Proposal, 0)
+	for _, rec := range rows {
+		existing, decErr := decodeProposalRecord(rec)
+		if decErr != nil {
+			continue
+		}
+		if existing.State != ProposalPending {
+			continue
+		}
+		if !now.Before(existing.ExpiresAt) {
+			existing.State = ProposalExpired
+			if saveErr := c.saveProposalLocked(existing, &rec); saveErr != nil {
+				c.mu.Unlock()
+				return Proposal{}, saveErr
+			}
+			expiredEvents = append(expiredEvents, cloneProposal(existing))
+			continue
+		}
+		if existing.Kind == kind && canonicalProposalPayload(existing.Payload) == wantPayload {
+			existing.Actor = actor
+			existing.Action = req.Action
+			existing.Title = title
+			existing.Summary = summary
+			if len(req.ReviewSummary) > 0 {
+				existing.ReviewSummary = append(json.RawMessage(nil), req.ReviewSummary...)
+			}
+			existing.ExpiresAt = now.Add(ttl)
+			if saveErr := c.saveProposalLocked(existing, &rec); saveErr != nil {
+				c.mu.Unlock()
+				return Proposal{}, saveErr
+			}
+			c.mu.Unlock()
+			for _, exp := range expiredEvents {
+				c.Events.Publish("approval_updated", exp)
+			}
+			c.Events.Publish("approval_updated", existing)
+			return cloneProposal(existing), nil
+		}
+	}
+
 	prop := Proposal{
 		ID:            newID(),
 		State:         ProposalPending,
@@ -216,14 +265,126 @@ func (c *Controller) CreateProposal(req ProposalRequest) (Proposal, error) {
 		ExpiresAt:     now.Add(ttl),
 	}
 
-	c.mu.Lock()
 	err = c.saveProposalLocked(prop, nil)
 	c.mu.Unlock()
 	if err != nil {
 		return Proposal{}, err
 	}
+	for _, exp := range expiredEvents {
+		c.Events.Publish("approval_updated", exp)
+	}
 	c.Events.Publish("approval_created", prop)
 	return cloneProposal(prop), nil
+}
+
+func canonicalProposalPayload(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+func proposalToolNumber(p Proposal) (int, bool) {
+	if len(p.Payload) == 0 {
+		return 0, false
+	}
+	var req struct {
+		Tool *int `json:"tool"`
+	}
+	if err := json.Unmarshal(p.Payload, &req); err != nil || req.Tool == nil {
+		return 0, false
+	}
+	return *req.Tool, true
+}
+
+func proposalJobID(p Proposal) string {
+	if len(p.Payload) == 0 {
+		return ""
+	}
+	var req struct {
+		JobID string `json:"job_id"`
+	}
+	if err := json.Unmarshal(p.Payload, &req); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(req.JobID)
+}
+
+func mergeDecisionNote(base, extra string) string {
+	base = strings.TrimSpace(base)
+	extra = strings.TrimSpace(extra)
+	if base == "" {
+		return extra
+	}
+	if extra == "" {
+		return base
+	}
+	return base + " — " + extra
+}
+
+// SupersedePendingProposals transitions any pending proposals matching match to
+// ProposalSuperseded and publishes approval_updated events.
+func (c *Controller) SupersedePendingProposals(match func(Proposal) bool, note, execRecordID string) {
+	c.supersedePendingProposals(match, note, execRecordID)
+}
+
+func (c *Controller) supersedePendingProposals(match func(Proposal) bool, note, execRecordID string) {
+	if c == nil || c.store == nil || match == nil {
+		return
+	}
+	now := time.Now().UTC()
+	trimmedNote := strings.TrimSpace(note)
+	updated := make([]Proposal, 0)
+
+	c.mu.Lock()
+	rows, err := c.store.list(approvalRecordKind)
+	if err != nil {
+		c.mu.Unlock()
+		return
+	}
+	for _, rec := range rows {
+		prop, decErr := decodeProposalRecord(rec)
+		if decErr != nil || prop.State != ProposalPending {
+			continue
+		}
+		if !now.Before(prop.ExpiresAt) {
+			prop.State = ProposalExpired
+			if c.saveProposalLocked(prop, &rec) == nil {
+				updated = append(updated, cloneProposal(prop))
+			}
+			continue
+		}
+		if !match(cloneProposal(prop)) {
+			continue
+		}
+		prop.State = ProposalSuperseded
+		prop.DecidedAt = &now
+		prop.DecidedBy = "operator"
+		prop.DecisionNote = trimmedNote
+		if execRecordID != "" {
+			prop.ExecutionRecordID = execRecordID
+		}
+		prop.Error = ""
+		if c.saveProposalLocked(prop, &rec) == nil {
+			updated = append(updated, cloneProposal(prop))
+		}
+	}
+	c.mu.Unlock()
+
+	if c.Events != nil {
+		for _, p := range updated {
+			c.Events.Publish("approval_updated", p)
+		}
+	}
 }
 
 // ListProposals returns stored proposals ordered newest first.
@@ -401,6 +562,93 @@ func (c *Controller) ApproveProposal(ctx context.Context, id, decidedBy, note st
 	if decider == "" {
 		decider = "operator"
 	}
+
+	// Reconcile prepare_tool proposals when the requested tool is already being
+	// prepared or is already loaded and Idle with a verified, consistent TLO.
+	if executor == nil && prop.Kind == "prepare_tool" {
+		if tool, ok := proposalToolNumber(prop); ok {
+			if c.toolChangeRunning && c.toolChangeTarget == tool {
+				prop.State = ProposalSuperseded
+				prop.DecidedAt = &now
+				prop.DecidedBy = decider
+				prop.DecisionNote = mergeDecisionNote(note, fmt.Sprintf("Tool T%d preparation is already in progress.", tool))
+				prop.Error = ""
+				if err := c.saveProposalLocked(prop, &rec); err != nil {
+					c.mu.Unlock()
+					return Proposal{}, err
+				}
+				c.mu.Unlock()
+				c.Events.Publish("approval_updated", prop)
+				return cloneProposal(prop), nil
+			}
+			if !c.toolChangeRunning && c.session != nil {
+				snap := c.session.snapshot()
+				if snap.Connected && snap.Report != nil && snap.Report.State == "Idle" &&
+					len(snap.Report.Tool) >= 3 && int(snap.Report.Tool[0]) == tool {
+					c.mu.Unlock()
+					insp, inspErr := c.InspectTools(ctx)
+					c.mu.Lock()
+					latestRec, getErr := c.store.get(id)
+					if getErr != nil {
+						c.mu.Unlock()
+						return Proposal{}, getErr
+					}
+					rec = latestRec
+					prop, err = decodeProposalRecord(rec)
+					if err != nil {
+						c.mu.Unlock()
+						return Proposal{}, err
+					}
+					now = time.Now().UTC()
+					if prop.State == ProposalPending && !now.Before(prop.ExpiresAt) {
+						prop.State = ProposalExpired
+						_ = c.saveProposalLocked(prop, &rec)
+						c.mu.Unlock()
+						c.Events.Publish("approval_updated", prop)
+						return cloneProposal(prop), ErrProposalExpired
+					}
+					if prop.State != ProposalPending {
+						c.mu.Unlock()
+						return cloneProposal(prop), ErrProposalDecided
+					}
+					if c.toolChangeRunning && c.toolChangeTarget == tool {
+						prop.State = ProposalSuperseded
+						prop.DecidedAt = &now
+						prop.DecidedBy = decider
+						prop.DecisionNote = mergeDecisionNote(note, fmt.Sprintf("Tool T%d preparation is already in progress.", tool))
+						prop.Error = ""
+						if err := c.saveProposalLocked(prop, &rec); err != nil {
+							c.mu.Unlock()
+							return Proposal{}, err
+						}
+						c.mu.Unlock()
+						c.Events.Publish("approval_updated", prop)
+						return cloneProposal(prop), nil
+					}
+					if inspErr == nil && insp.Status.Report != nil && insp.Status.Report.State == "Idle" &&
+						insp.ActiveTool != nil && *insp.ActiveTool == tool &&
+						insp.TLOConsistent != nil && *insp.TLOConsistent && insp.CoordinateTLO != nil &&
+						insp.CurrentMeasurement != nil && insp.ReferenceMeasurement != nil &&
+						*insp.CurrentMeasurement < 0 && *insp.ReferenceMeasurement < 0 &&
+						nearFloat(*insp.CurrentMeasurement-*insp.ReferenceMeasurement, *insp.CoordinateTLO, 0.003) {
+						prop.State = ProposalCompleted
+						prop.DecidedAt = &now
+						prop.DecidedBy = decider
+						prop.DecisionNote = mergeDecisionNote(note, fmt.Sprintf("Tool T%d is already loaded with verified TLO (%.3f mm); skipped redundant re-probe.", tool, *insp.CoordinateTLO))
+						prop.Error = ""
+						if err := c.saveProposalLocked(prop, &rec); err != nil {
+							c.mu.Unlock()
+							return Proposal{}, err
+						}
+						c.mu.Unlock()
+						c.Events.Publish("approval_updated", prop)
+						return cloneProposal(prop), nil
+					}
+				}
+			}
+		}
+	}
+
 	prop.DecidedAt = &now
 	prop.DecidedBy = decider
 	prop.DecisionNote = strings.TrimSpace(note)
@@ -427,10 +675,20 @@ func (c *Controller) ApproveProposal(ctx context.Context, id, decidedBy, note st
 		rec = latest
 	}
 	if execErr != nil {
-		prop.State = ProposalFailed
-		prop.Error = execErr.Error()
-		if execRecordID != "" {
-			prop.ExecutionRecordID = execRecordID
+		if errors.Is(execErr, ErrBusy) && execRecordID == "" {
+			// Machine was busy before the action was dispatched; keep the proposal
+			// pending so the operator can retry once the machine returns to Idle.
+			prop.State = ProposalPending
+			prop.DecidedAt = nil
+			prop.DecidedBy = ""
+			prop.DecisionNote = ""
+			prop.Error = ""
+		} else {
+			prop.State = ProposalFailed
+			prop.Error = execErr.Error()
+			if execRecordID != "" {
+				prop.ExecutionRecordID = execRecordID
+			}
 		}
 	} else {
 		prop.State = ProposalCompleted

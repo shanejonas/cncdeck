@@ -119,6 +119,85 @@ type word struct {
 type point [3]*float64
 
 func ptr(v float64) *float64 { return &v }
+
+func checkAxisFeedLimits(p *inspector, line int, start, end point, arcParams *ArcParams) {
+	axes := [3]string{"X", "Y", "Z"}
+	feed := *p.feed
+	if arcParams != nil {
+		arcLen := arcParams.Radius * arcParams.Sweep
+		hIdx := 2
+		switch arcParams.Plane {
+		case "G18":
+			hIdx = 1
+		case "G19":
+			hIdx = 0
+		}
+		var dh float64
+		if start[hIdx] != nil && end[hIdx] != nil {
+			dh = math.Abs(*end[hIdx] - *start[hIdx])
+		}
+		totalLen := math.Hypot(arcLen, dh)
+		if totalLen > 0 {
+			for i, axis := range axes {
+				l := p.setup.Limits[axis]
+				if l.MaxFeed == nil {
+					continue
+				}
+				var axisFeed float64
+				if i == hIdx {
+					if dh == 0 {
+						continue
+					}
+					axisFeed = (dh / totalLen) * feed
+				} else {
+					if arcLen == 0 {
+						continue
+					}
+					axisFeed = (arcLen / totalLen) * feed
+				}
+				if axisFeed > *l.MaxFeed+1e-6 {
+					p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
+				}
+			}
+			return
+		}
+	}
+
+	allKnown := true
+	var d [3]float64
+	for i := 0; i < 3; i++ {
+		if end[i] != nil {
+			if start[i] == nil {
+				allKnown = false
+				break
+			}
+			d[i] = *end[i] - *start[i]
+		}
+	}
+	if allKnown {
+		dist := math.Sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2])
+		if dist > 0 {
+			for i, axis := range axes {
+				l := p.setup.Limits[axis]
+				if l.MaxFeed == nil || d[i] == 0 {
+					continue
+				}
+				axisFeed := (math.Abs(d[i]) / dist) * feed
+				if axisFeed > *l.MaxFeed+1e-6 {
+					p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
+				}
+			}
+			return
+		}
+	}
+
+	for i, axis := range axes {
+		l := p.setup.Limits[axis]
+		if l.MaxFeed != nil && feed > *l.MaxFeed && end[i] != nil && (start[i] == nil || *start[i] != *end[i]) {
+			p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
+		}
+	}
+}
 func finite(v float64) bool  { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 func wcs(s string) bool {
 	switch s {
@@ -719,14 +798,6 @@ func (p *inspector) block(line int, ws []word) {
 	if p.motion != "G0" && p.feedMode == "G94" && p.feed == nil {
 		p.issue(line, "unknown_feed", "Cutting feed is not established by the program or setup", false)
 	}
-	if p.feed != nil && p.motion != "G0" {
-		for i, axis := range []string{"X", "Y", "Z"} {
-			l := p.setup.Limits[axis]
-			if l.MaxFeed != nil && *p.feed > *l.MaxFeed && end[i] != nil && (start[i] == nil || *start[i] != *end[i]) {
-				p.issue(line, "feed_limit", axis+" commanded feed exceeds its configured maximum; firmware may limit it", false)
-			}
-		}
-	}
 	points := []point{start, end}
 	var arcParams *ArcParams
 	if p.motion == "G2" || p.motion == "G3" {
@@ -737,6 +808,9 @@ func (p *inspector) block(line int, ws []word) {
 			p.geometry = false
 			return
 		}
+	}
+	if p.feed != nil && p.motion != "G0" {
+		checkAxisFeedLimits(p, line, start, end, arcParams)
 	}
 	prevWork := p.work
 	_, zCommanded := values['Z']

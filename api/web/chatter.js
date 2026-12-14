@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -716,7 +718,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
     } catch (e) {
       pendingAction = false;
       state.running = false;
-      state.lastError = e.message || String(e);
+      state.lastError = sentenceCase(e.message || String(e));
       state.statusText = `Audio capture unavailable: ${state.lastError}`;
       syncControls();
       drawIdleCanvas();
@@ -741,7 +743,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
       applyStatus(res);
     } catch (e) {
       pendingAction = false;
-      state.lastError = e.message || String(e);
+      state.lastError = sentenceCase(e.message || String(e));
       state.statusText = `Stop capture failed: ${state.lastError}`;
       syncControls();
     }
@@ -767,7 +769,7 @@ export function createChatterMonitor({ api, headers, getStatus, onFeedNudge, onU
         applyStatus(res);
       } catch (e) {
         lastConfigKey = '';
-        state.statusText = `Audio config update failed: ${e.message || e}`;
+        state.statusText = `Audio config update failed: ${sentenceCase(e.message || e)}`;
         syncControls();
       }
     };

@@ -592,3 +592,93 @@ func TestAudioAutoNudgeSkippedWhenMachineNotCutting(t *testing.T) {
 		t.Fatalf("expected skipped status text, got %q", st.StatusText)
 	}
 }
+
+func TestAudioOneFluteHigherHarmonicsAndAcousticRPMLock(t *testing.T) {
+	// 1. 1-flute tool at 11,000 RPM (f_tooth = 183.33 Hz):
+	//    1x (183.3 Hz) sits below 400 Hz, and higher tooth harmonics (6x=1100, 7x=1283,
+	//    9x=1650, 14x=2567 Hz) must be notched so clean 1F cuts do not score as chatter.
+	clean1F := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 183.33, amp: 0.25},
+		{hz: 366.67, amp: 0.14},
+		{hz: 1100.0, amp: 0.06},
+		{hz: 1283.33, amp: 0.05},
+		{hz: 1650.0, amp: 0.04},
+		{hz: 2566.67, amp: 0.03},
+	})
+	mags1F := computeFFT2048(clean1F)
+	idxClean, _, ft := analyzeChatterSpectrum(mags1F[:], 11000, 1)
+	if math.Abs(ft-183.33) > 0.05 {
+		t.Fatalf("expected 1F tooth frequency ~183.33 Hz, got %.2f Hz", ft)
+	}
+	if idxClean >= 35.0 {
+		t.Fatalf("expected clean 1F higher harmonics to score low chatter (<35, well below 62 threshold), got %.2f", idxClean)
+	}
+
+	// Non-harmonic chatter tone at 1740 Hz (well clear of 9x=1650 and 10x=1833 Hz) must still trip high chatter.
+	chatter1F := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 183.33, amp: 0.20},
+		{hz: 1283.33, amp: 0.12},
+		{hz: 1740.0, amp: 0.40},
+	})
+	magsChatter1F := computeFFT2048(chatter1F)
+	idxChatter, peakHz, _ := analyzeChatterSpectrum(magsChatter1F[:], 11000, 1)
+	if idxChatter <= 62.0 {
+		t.Fatalf("expected real 1740 Hz non-harmonic chatter on 1F tool > 62, got %.2f", idxChatter)
+	}
+	if math.Abs(peakHz-1740.0) > 16.0 {
+		t.Fatalf("expected peak chatter near 1740 Hz, got %.2f Hz", peakHz)
+	}
+
+	// 2. Target-frequency lock: quiet 11,000 RPM spindle (183.3 Hz) with a louder
+	//    135 Hz room/stepper tone (no 2f harmonic) must stay locked on 11,000 RPM.
+	withRoomTone := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 135.0, amp: 0.18},  // room/stepper tone
+		{hz: 183.33, amp: 0.12}, // actual 11,000 RPM spindle fundamental
+		{hz: 366.67, amp: 0.08}, // 2f spindle harmonic
+	})
+	magsRoom := computeFFT2048(withRoomTone)
+	estRPM, _, highConf, ok := estimateAcousticRPMDetailed(magsRoom[:], 11000)
+	if !ok || !highConf {
+		t.Fatalf("expected high-confidence target lock, got ok=%v highConf=%v rpm=%.0f", ok, highConf, estRPM)
+	}
+	if math.Abs(estRPM-11000) > 150 {
+		t.Fatalf("expected target lock near 11,000 RPM despite 135 Hz room tone, got %.0f RPM", estRPM)
+	}
+
+	// 3. Harmonic product scoring: when spindle genuinely bogs to 160 Hz (9,600 RPM)
+	//    with a 2f=320 Hz harmonic while a non-harmonic 135 Hz tone is slightly louder,
+	//    harmonic product mag(f)*mag(2f) picks 160 Hz (9,600 RPM), not 135 Hz.
+	bogHarmonic := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{
+		{hz: 135.0, amp: 0.14}, // non-harmonic room tone (no 270 Hz 2f)
+		{hz: 160.0, amp: 0.12}, // bogging spindle fundamental
+		{hz: 320.0, amp: 0.10}, // 2f bogging spindle harmonic
+	})
+	magsBog := computeFFT2048(bogHarmonic)
+	bogRPM, _, bogConf, bogOK := estimateAcousticRPMDetailed(magsBog[:], 12000)
+	if !bogOK || !bogConf || math.Abs(bogRPM-9600) > 150 {
+		t.Fatalf("expected harmonic product to pick ~9600 RPM bogging spindle, got rpm=%.0f ok=%v conf=%v", bogRPM, bogOK, bogConf)
+	}
+
+	// 4. Baseline resets on job start / target RPM change / prolonged idle (>10 s).
+	c := openAudioTestController(t, Config{})
+	c.audio.mu.Lock()
+	c.audio.backend = "file"
+	c.audio.rpm = 12000
+	c.audio.mu.Unlock()
+	var wg sync.WaitGroup
+	dsp := &dspState{am: c.audio, nudgeWG: &wg}
+	t0 := time.Now().UTC()
+	tone200 := synthSignal(audioSampleRateHz, audioFFTSize, []struct{ hz, amp float64 }{{hz: 200.0, amp: 0.25}})
+	dsp.processWindow(context.Background(), tone200, t0)
+	if !dsp.hasFundBandBaseline {
+		t.Fatal("expected fundamental baseline initialized")
+	}
+	// Reset triggered by BeginFlightRecordingWithContext / resetDSPBaseline.
+	c.audio.resetDSPBaseline()
+	dsp.fundBandBaselineDB = -10.0 // sentinel value
+	dsp.processWindow(context.Background(), tone200, t0.Add(64*time.Millisecond))
+	if math.Abs(dsp.fundBandBaselineDB-(-10.0)) < 1.0 {
+		t.Fatalf("expected resetDSPBaseline to clear prior job baseline, still %.2f dB", dsp.fundBandBaselineDB)
+	}
+	wg.Wait()
+}

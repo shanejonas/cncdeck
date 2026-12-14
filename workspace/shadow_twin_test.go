@@ -50,10 +50,30 @@ func TestLiveShadowTwinInSyncAndMonotonicIPS(t *testing.T) {
 
 	t0 := time.Now().UTC()
 	var st ShadowStatus
+	// First 2 settled samples within ±3% of target RPM warm up speed settling;
+	// the 3rd consecutive settled sample latches reachedSpeed and begins scoring.
+	for i := 0; i < 2; i++ {
+		exp := twin.ExpectedLoadPct(5, 12000, 100)
+		st = twin.Observe(ShadowObservation{
+			At:              t0.Add(time.Duration(i) * 500 * time.Millisecond),
+			State:           "Run",
+			LineNumber:      5,
+			ActiveTool:      1,
+			SpindleRPM:      12000,
+			TargetRPM:       12000,
+			SpindleLoadPct:  f64Ptr(exp),
+			AcousticRPM:     11990,
+			FeedMMMin:       700,
+			FeedOverridePct: 100,
+		})
+		if st.SamplesObserved != 0 {
+			t.Fatalf("expected 0 scored samples before 3 consecutive settled samples (i=%d), got %+v", i, st)
+		}
+	}
 	for i, ln := range []int{5, 6, 7} {
 		exp := twin.ExpectedLoadPct(ln, 12000, 100)
 		st = twin.Observe(ShadowObservation{
-			At:              t0.Add(time.Duration(i) * time.Second),
+			At:              t0.Add(time.Duration(i+2) * time.Second),
 			State:           "Run",
 			LineNumber:      ln,
 			ActiveTool:      1,
@@ -143,7 +163,8 @@ func TestLiveShadowTwinDetectsAllThreeAnomalyCauses(t *testing.T) {
 	t.Run("unexpected_air_cut", func(t *testing.T) {
 		twin, cutLine := shadowTestProgramAndTwin(t)
 		var st ShadowStatus
-		for i := 0; i < 3; i++ {
+		// 2 warm-up settled samples + 3 scored divergent air-cut samples.
+		for i := 0; i < 5; i++ {
 			st = twin.Observe(ShadowObservation{
 				At: t0.Add(time.Duration(i) * time.Second), State: "Run", LineNumber: cutLine,
 				SpindleRPM: 12000, TargetRPM: 12000, SpindleLoadPct: f64Ptr(0.0), FeedOverridePct: 100,
@@ -159,7 +180,8 @@ func TestLiveShadowTwinDetectsAllThreeAnomalyCauses(t *testing.T) {
 		twin, cutLine := shadowTestProgramAndTwin(t)
 		exp := twin.ExpectedLoadPct(cutLine, 12000, 100)
 		var st ShadowStatus
-		for i := 0; i < 3; i++ {
+		// 2 warm-up settled samples + 3 scored acoustic bogging samples.
+		for i := 0; i < 5; i++ {
 			st = twin.Observe(ShadowObservation{
 				At: t0.Add(time.Duration(i) * time.Second), State: "Run", LineNumber: cutLine,
 				SpindleRPM: 12000, TargetRPM: 12000, SpindleLoadPct: f64Ptr(exp),
@@ -219,7 +241,8 @@ func TestLiveShadowTwinIgnoresUnpoweredSpindleAndConcurrentSafe(t *testing.T) {
 	wg.Wait()
 
 	final := twin.Deactivate()
-	if final.Active || final.Status != "idle" || final.SamplesObserved != 400 {
+	// 400 samples total: first 2 settle reachedSpeed (3rd latches and scores), leaving 398 scored samples.
+	if final.Active || final.Status != "idle" || final.SamplesObserved != 398 {
 		t.Fatalf("unexpected final status after concurrent stress: %+v", final)
 	}
 }
@@ -244,10 +267,25 @@ func TestLiveShadowTwinIgnoresBLDCSpinupSurge(t *testing.T) {
 		}
 	}
 
-	// Once settled near 12000 RPM with real SpindleLoadPct, scoring activates cleanly.
+	// Require 3 consecutive settled samples within ±3% of target RPM before latching reachedSpeed.
 	expLoad := twin.ExpectedLoadPct(cutLine, 12000, 100)
+	for i := 0; i < 2; i++ {
+		st := twin.Observe(ShadowObservation{
+			At:              t0.Add(time.Duration(2+i) * time.Second),
+			State:           "Run",
+			LineNumber:      cutLine,
+			SpindleRPM:      12000,
+			TargetRPM:       12000,
+			SpindlePWM:      f64Ptr(0.71),
+			SpindleLoadPct:  f64Ptr(expLoad),
+			FeedOverridePct: 100,
+		})
+		if st.SamplesObserved != 0 {
+			t.Fatalf("expected 0 scored samples before 3rd consecutive settled sample (i=%d), got %+v", i, st)
+		}
+	}
 	st := twin.Observe(ShadowObservation{
-		At:              t0.Add(2 * time.Second),
+		At:              t0.Add(4 * time.Second),
 		State:           "Run",
 		LineNumber:      cutLine,
 		SpindleRPM:      12000,
@@ -257,7 +295,52 @@ func TestLiveShadowTwinIgnoresBLDCSpinupSurge(t *testing.T) {
 		FeedOverridePct: 100,
 	})
 	if st.Status != "in_sync" || st.SamplesObserved != 1 {
-		t.Fatalf("expected settled cutting sample to enter in_sync, got %+v", st)
+		t.Fatalf("expected 3rd consecutive settled sample to enter in_sync, got %+v", st)
+	}
+}
+
+func TestLiveShadowTwinSuppressesStaleStockOrNonG54AirCutAt100PctExpectedLoad(t *testing.T) {
+	setup := testSimSetup(80, 60, 20)
+	// Heavy G55 program whose CutSim expected load saturates at 100% against un-updated stock.
+	prog := []byte(`G21 G90 G17 G55
+T1 M6
+S12000 M3
+G0 X-15 Y0 Z5
+G1 Z-4.0 F200
+G1 X15 Y0 F900
+G0 Z5
+M5
+M30
+`)
+	tool := CutTool{Number: 1, Kind: "endmill", DiameterMM: 6.35, Flutes: 3, StickoutMM: 20.0, ToolMaterial: "carbide"}
+	twin, err := NewLiveShadowTwin("job-g55-skim", setup, prog, CutSimOptions{
+		Material: "aluminum_6061",
+		Tools:    map[int]CutTool{1: tool},
+	}, DefaultMachineFingerprint())
+	if err != nil {
+		t.Fatalf("NewLiveShadowTwin failed: %v", err)
+	}
+	if exp := twin.ExpectedLoadPct(6, 12000, 100); exp < 99.0 {
+		t.Fatalf("expected saturated >=99%% CutSim load on stale-stock test line, got %.1f%%", exp)
+	}
+
+	t0 := time.Now().UTC()
+	var st ShadowStatus
+	for i := 0; i < 8; i++ {
+		st = twin.Observe(ShadowObservation{
+			At:              t0.Add(time.Duration(i) * time.Second),
+			State:           "Run",
+			LineNumber:      6,
+			ActiveTool:      1,
+			SpindleRPM:      12000,
+			TargetRPM:       12000,
+			SpindleLoadPct:  f64Ptr(1.5),
+			FeedMMMin:       900,
+			FeedOverridePct: 100,
+		})
+	}
+	if st.Status == "divergent" || st.AnomalyCount != 0 {
+		t.Fatalf("expected G55 stale-stock 100%% expected load not to trigger false air-cut divergence, got %+v", st)
 	}
 }
 

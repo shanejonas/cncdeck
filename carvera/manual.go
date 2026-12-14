@@ -174,6 +174,16 @@ func (c *Controller) Manual(ctx context.Context, action string, q ManualRequest,
 		release()
 		_ = c.transition(record.ID, state, detail, nil)
 	}()
+	switch action {
+	case "home":
+		c.supersedePendingProposals(func(p Proposal) bool {
+			return p.Kind == "manual_home"
+		}, "Superseded by direct homing.", record.ID)
+	case "clear-alarm":
+		c.supersedePendingProposals(func(p Proposal) bool {
+			return p.Kind == "manual_clear_alarm"
+		}, "Superseded by direct alarm clear.", record.ID)
+	}
 	return record, nil
 }
 

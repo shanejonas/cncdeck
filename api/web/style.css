@@ -160,7 +160,7 @@ label{display:block;font-size:12px;color:#c4d7cb;margin-bottom:7px}input,select,
 
 .jobs-console {
   display: grid;
-  grid-template-columns: minmax(0,1.65fr) minmax(18rem,1fr);
+  grid-template-columns: minmax(0,1.35fr) minmax(22rem,1fr);
   gap: 16px;
   align-items: stretch;
 }
@@ -650,6 +650,9 @@ details.machine-probing { margin-top: 0; }
   font-size: 10px;
   line-height: 1;
   color: #8b8680;
+  background: rgba(16, 17, 20, 0.78);
+  padding: 1px 4px;
+  border-radius: 3px;
   pointer-events: none;
   font-variant-numeric: tabular-nums;
 }
@@ -873,7 +876,7 @@ details.machine-probing { margin-top: 0; }
 }
 .pendant-telemetry-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.8fr) repeat(3, minmax(0, 1fr));
   gap: 10px;
   margin-top: 14px;
   padding-top: 14px;
@@ -1309,6 +1312,33 @@ details.machine-chatter { margin-top: 0; }
 }
 .approval-drawer .panel-head {
   margin-bottom: 14px;
+}
+.error-banner {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 107, 107, 0.45);
+  background: rgba(255, 107, 107, 0.12);
+  color: var(--red);
+  font-size: 13px;
+  white-space: pre-wrap;
+}
+.job-error-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.job-error-row .job-error {
+  margin: 0;
+  flex: 1 1 200px;
+}
+.btn-inline-dismiss {
+  min-height: 26px;
+  padding: 2px 8px;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
 .tl-filter-bar {
@@ -1796,6 +1826,50 @@ details.machine-chatter { margin-top: 0; }
   justify-content: space-between;
   gap: 10px;
   margin-top: 10px;
+}
+.flight-timelapse-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.flight-timelapse-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.flight-timelapse-controls label {
+  margin: 0;
+  white-space: nowrap;
+  font-weight: 600;
+}
+#flight-timelapse-mode {
+  width: auto;
+  min-width: 120px;
+  min-height: 34px;
+  font-size: 13px;
+  padding: 5px 10px;
+}
+.flight-timelapse-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.flight-timelapse-item {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.flight-timelapse-item button.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .flight-media-op-picker {
   display: inline-flex;

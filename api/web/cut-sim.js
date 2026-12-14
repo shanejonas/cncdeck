@@ -1,3 +1,5 @@
+import { sentenceCase } from './machining.js';
+
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
 }[c]));
@@ -1420,7 +1422,7 @@ export function mountCutSimInspector(root, ctx) {
       const stage = ctx.stageEl || document.querySelector('.ws-stage');
       if (stage) stage.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     } catch (e) {
-      errEl.textContent = e.message || String(e);
+      errEl.textContent = sentenceCase(e.message || String(e));
       errEl.hidden = false;
     } finally {
       btn.disabled = false;
@@ -1474,7 +1476,7 @@ export function mountCutSimInspector(root, ctx) {
       setActiveTab('optipath');
       renderSimSummary();
     } catch (e) {
-      errEl.textContent = e.message || String(e);
+      errEl.textContent = sentenceCase(e.message || String(e));
       errEl.hidden = false;
     } finally {
       const pBtn = $('#ws-cutsim-optimize');
@@ -1509,7 +1511,7 @@ export function mountCutSimInspector(root, ctx) {
       renderGauntletCard();
     } catch (e) {
       if (!disposed) {
-        errEl.textContent = e.message || String(e);
+        errEl.textContent = sentenceCase(e.message || String(e));
         errEl.hidden = false;
       }
     } finally {
@@ -1552,7 +1554,7 @@ export function mountCutSimInspector(root, ctx) {
       renderParetoCard();
     } catch (e) {
       if (!disposed) {
-        errEl.textContent = e.message || String(e);
+        errEl.textContent = sentenceCase(e.message || String(e));
         errEl.hidden = false;
       }
     } finally {
@@ -1612,7 +1614,7 @@ export function mountCutSimInspector(root, ctx) {
         showOp2Stage('op2');
       });
     } catch (e) {
-      errEl.textContent = e.message || String(e);
+      errEl.textContent = sentenceCase(e.message || String(e));
       errEl.hidden = false;
     } finally {
       btn.disabled = false;
@@ -1635,7 +1637,7 @@ export function mountCutSimInspector(root, ctx) {
         default_tool: currentDefaultTool(),
       });
     } catch (e) {
-      errEl.textContent = e.message || String(e);
+      errEl.textContent = sentenceCase(e.message || String(e));
       errEl.hidden = false;
     }
   }
@@ -1943,7 +1945,7 @@ export function mountCutSimInspector(root, ctx) {
       return true;
     } catch (e) {
       if (!disposed) {
-        $('#ws-cutsim-error').textContent = e.message || String(e);
+        $('#ws-cutsim-error').textContent = sentenceCase(e.message || String(e));
         $('#ws-cutsim-error').hidden = false;
       }
       return false;
@@ -2063,7 +2065,7 @@ export function mountCutSimInspector(root, ctx) {
       await runSimulation();
     } catch (e) {
       if (!disposed) {
-        errEl.textContent = e.message || String(e);
+        errEl.textContent = sentenceCase(e.message || String(e));
         errEl.hidden = false;
       }
     } finally {
@@ -2098,7 +2100,7 @@ export function mountCutSimInspector(root, ctx) {
       if (location.hash !== '#run') location.hash = '#run';
     } catch (e) {
       if (!disposed) {
-        errEl.textContent = e.message || String(e);
+        errEl.textContent = sentenceCase(e.message || String(e));
         errEl.hidden = false;
       }
     } finally {
@@ -2154,7 +2156,7 @@ export function mountCutSimInspector(root, ctx) {
           }
         } catch (e) {
           if (statusEl) statusEl.textContent = '';
-          $('#ws-cutsim-error').textContent = e.message || String(e);
+          $('#ws-cutsim-error').textContent = sentenceCase(e.message || String(e));
           $('#ws-cutsim-error').hidden = false;
         }
       }
@@ -2169,7 +2171,7 @@ export function mountCutSimInspector(root, ctx) {
       try {
         await loadQueuedJobFile(target, name, { isJobId: !!jobId });
       } catch (e) {
-        $('#ws-cutsim-error').textContent = e.message || String(e);
+        $('#ws-cutsim-error').textContent = sentenceCase(e.message || String(e));
         $('#ws-cutsim-error').hidden = false;
       }
       return;
@@ -2188,7 +2190,7 @@ export function mountCutSimInspector(root, ctx) {
         }
       } catch (e) {
         if (statusEl) statusEl.textContent = '';
-        $('#ws-cutsim-error').textContent = e.message || String(e);
+        $('#ws-cutsim-error').textContent = sentenceCase(e.message || String(e));
         $('#ws-cutsim-error').hidden = false;
       }
       t.value = '';

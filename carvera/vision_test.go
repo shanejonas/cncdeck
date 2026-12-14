@@ -431,3 +431,28 @@ func TestParseCameraSourceAndUSBCameraValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestIsValidJPEGAndUSBCameraSourceHelpers(t *testing.T) {
+	full := makeTestJPEG(t)
+	if !isValidJPEG(full) {
+		t.Fatal("expected valid JPEG to pass isValidJPEG")
+	}
+	padded := append(append([]byte(nil), full...), 0x00, 0x00)
+	if !isValidJPEG(padded) {
+		t.Fatal("expected zero-padded JPEG to pass isValidJPEG")
+	}
+	truncated := full[:len(full)-4]
+	if isValidJPEG(truncated) {
+		t.Fatal("expected truncated JPEG missing EOI to fail isValidJPEG")
+	}
+	if isValidJPEG([]byte{0x00, 0x01, 0xFF, 0xD9}) {
+		t.Fatal("expected payload missing SOI to fail isValidJPEG")
+	}
+
+	if !isUSBCameraSource("avfoundation:0") || !isUSBCameraSource("v4l2:/dev/video0") {
+		t.Fatal("expected avfoundation and v4l2 sources to be recognized as USB cameras")
+	}
+	if isUSBCameraSource("http://cam.local/snap.jpg") || isUSBCameraSource("sim://") {
+		t.Fatal("expected http and sim:// sources not to be classified as USB cameras")
+	}
+}

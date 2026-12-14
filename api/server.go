@@ -294,6 +294,8 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrProposalDecided):
 			code = http.StatusConflict
 		case errors.Is(err, sql.ErrNoRows),
+			errors.Is(err, carvera.ErrJobNotFound),
+			errors.Is(err, carvera.ErrProfileNotFound),
 			errors.Is(err, carvera.ErrToolNotFound),
 			errors.Is(err, carvera.ErrProposalNotFound),
 			errors.Is(err, carvera.ErrSetupSheetNotFound),
@@ -311,7 +313,11 @@ func respond(w http.ResponseWriter, v any, err error) {
 		case errors.Is(err, context.DeadlineExceeded):
 			code = http.StatusGatewayTimeout
 		}
-		v = map[string]any{"error": err.Error(), "result": v}
+		msg := err.Error()
+		if errors.Is(err, sql.ErrNoRows) && msg == sql.ErrNoRows.Error() {
+			msg = "requested record not found"
+		}
+		v = map[string]any{"error": msg, "result": v}
 	}
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)

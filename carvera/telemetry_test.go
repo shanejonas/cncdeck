@@ -501,10 +501,23 @@ func TestWatchdogSpinupGraceAndDeltaPWM(t *testing.T) {
 			LineNumber:         10 + i,
 		})
 	}
+	// Settle at target RPM for >= 2.0 s with steady no-load PWM (0.32) before cutting load begins.
+	for _, sec := range []time.Duration{3500 * time.Millisecond, 4500 * time.Millisecond} {
+		settlePWM := 0.32
+		c.RecordTelemetrySample(TelemetrySample{
+			At:                 base.Add(sec),
+			State:              "Run",
+			TargetRPM:          12000,
+			SpindleRPM:         12000,
+			SpindleOverridePct: 100,
+			SpindlePWM:         &settlePWM,
+			LineNumber:         20,
+		})
+	}
 	// 3. Cutting load raises PWM from baseline 0.32 -> 0.50 (delta = 0.18).
 	loadPWM := 0.50
 	c.RecordTelemetrySample(TelemetrySample{
-		At:                 base.Add(4 * time.Second),
+		At:                 base.Add(5 * time.Second),
 		State:              "Run",
 		TargetRPM:          12000,
 		SpindleRPM:         11980,
@@ -768,4 +781,120 @@ func TestDeleteJobRemovesRecordAndOwnedFile(t *testing.T) {
 		t.Fatal("expected error deleting active running job")
 	}
 	until(t, c, op.ID, "completed")
+}
+
+func TestTelemetryQuantizedRingdownSpindleDrivenGraceAndUniformCompaction(t *testing.T) {
+	c := machine(t, simulator.Faults{})
+	c.BeginFlightRecording("job-stage2b-quirks", "holes_chamfers.nc")
+
+	t0 := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	zeroPWM := 0.0
+	// 1. Machine already in State=="Run" with M5 (PWM=0) during M6/retract, then
+	//    M3 energizes spindle (spindleDriven false -> true) with 3.2 s dead-stop spin-up
+	//    delay before RPM crosses 500 -> must NOT emit false rpm_droop!
+	for i := 0; i < 6; i++ {
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(time.Duration(i) * 500 * time.Millisecond), State: "Run",
+			TargetRPM: 12000, SpindleRPM: 0, SpindlePWM: &zeroPWM,
+		})
+	}
+	// Energize spindle at t=3.0s; RPM stays 0 for 3.0s (within 4 s spindleDeadStopGrace).
+	for i := 0; i < 6; i++ {
+		pwm := 0.90
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(3*time.Second + time.Duration(i)*500*time.Millisecond), State: "Run",
+			TargetRPM: 12000, SpindleRPM: 0, SpindlePWM: &pwm,
+		})
+	}
+	// Ramp + Stage 2B quantized 50 ms BLDC ring-down where adjacent polls repeat the same PWM
+	// (0.87, 0.87, 0.85, 0.85, 0.80, 0.80, ...) before settling at 0.68.
+	c.RecordTelemetrySample(TelemetrySample{
+		At: t0.Add(6200 * time.Millisecond), State: "Run",
+		TargetRPM: 12000, SpindleRPM: 9101, SpindlePWM: floatPtr(0.90), // must NOT pollute MinRPMUnderLoad
+	})
+	ringdownSteps := []struct {
+		ms  int
+		rpm float64
+		pwm float64
+	}{
+		{6500, 12200, 0.87},
+		{6550, 12180, 0.87}, // quantized plateau (identical to previous 50ms poll!)
+		{7000, 12120, 0.84},
+		{7050, 12110, 0.84}, // quantized plateau
+		{7500, 12060, 0.78},
+		{7550, 12050, 0.78},
+		{8000, 12020, 0.72},
+		{8500, 12000, 0.68},
+		{9500, 12000, 0.68}, // >= 2.0s in-band AND 1s rolling Δpwm < 0.005 -> settled!
+		{10000, 11960, 0.71}, // actual steady cutting load (delta = 0.03)
+	}
+	for _, pt := range ringdownSteps {
+		pwm := pt.pwm
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(time.Duration(pt.ms) * time.Millisecond), State: "Run",
+			TargetRPM: 12000, SpindleRPM: pt.rpm, SpindlePWM: &pwm, LineNumber: 42,
+		})
+	}
+
+	if alerts := c.RecentWatchdogAlerts(); len(alerts) != 0 {
+		t.Fatalf("expected 0 false alerts during spindleDriven dead-stop grace and ring-down, got %+v", alerts)
+	}
+	rec, err := c.FinishFlightRecording("job-stage2b-quirks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.PeakPWM > 0.72 {
+		t.Fatalf("expected quantized 50ms BLDC ring-down (0.87..0.78) excluded from PeakPWM, got %.3f", rec.PeakPWM)
+	}
+	if rec.MinRPMUnderLoad < 11900 {
+		t.Fatalf("expected spin-up crossing (9101 RPM) excluded from MinRPMUnderLoad, got %.0f", rec.MinRPMUnderLoad)
+	}
+
+	// 2. Per-job pwmBaselineByRPM reset: a new job with higher no-load baseline (0.72)
+	//    must not inherit the prior job's 0.68 baseline.
+	c.BeginFlightRecording("job-fresh-base", "fresh.nc")
+	t1 := t0.Add(10 * time.Minute)
+	c.RecordTelemetrySample(TelemetrySample{
+		At: t1, State: "Run", TargetRPM: 12000, SpindleRPM: 12000, SpindlePWM: floatPtr(0.72), LineNumber: 10,
+	})
+	rec2, err := c.FinishFlightRecording("job-fresh-base")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(rec2.BaselinePWM-0.72) > 1e-6 {
+		t.Fatalf("expected fresh per-job BaselinePWM=0.72, got %.3f", rec2.BaselinePWM)
+	}
+
+	// 3. Uniform power-of-2 stride compaction across 48,000 samples (no 2x tail skew).
+	c.BeginFlightRecording("job-long-48k", "long_rough.nc")
+	t2 := t0.Add(20 * time.Minute)
+	const totalSamples = 48000
+	for i := 0; i < totalSamples; i++ {
+		c.RecordTelemetrySample(TelemetrySample{
+			At:         t2.Add(time.Duration(i) * 50 * time.Millisecond),
+			State:      "Run",
+			TargetRPM:  12000,
+			SpindleRPM: 12000,
+			LineNumber: 1 + i/10,
+		})
+	}
+	recLong, err := c.FinishFlightRecording("job-long-48k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recLong.SampleCount != totalSamples || len(recLong.Samples) != flightRecordingMaxSamples {
+		t.Fatalf("unexpected sample counts: total=%d stored=%d", recLong.SampleCount, len(recLong.Samples))
+	}
+	midTime := t2.Add(time.Duration(totalSamples/2) * 50 * time.Millisecond)
+	firstHalf, secondHalf := 0, 0
+	for _, s := range recLong.Samples {
+		if s.At.Before(midTime) {
+			firstHalf++
+		} else {
+			secondHalf++
+		}
+	}
+	if math.Abs(float64(firstHalf-secondHalf)) > 20 {
+		t.Fatalf("expected uniform temporal density across 48k-sample compaction, got firstHalf=%d secondHalf=%d", firstHalf, secondHalf)
+	}
 }

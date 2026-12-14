@@ -1,4 +1,4 @@
-import { toolName } from './machining.js';
+import { sentenceCase, toolName } from './machining.js';
 import {
   buildProbeSpec,
   defaultProbeForm,
@@ -43,7 +43,9 @@ const ROUTINE_ACTION_LABELS = {
 };
 
 export function mountSetupProbeInspector(host, ctx) {
-  const initWcs = WCS_OPTIONS.includes(ctx.initialWcs) ? ctx.initialWcs : 'G54';
+  const hasExplicitInitialWcs = WCS_OPTIONS.includes(ctx.initialWcs);
+  const initWcs = hasExplicitInitialWcs ? ctx.initialWcs : 'G54';
+  let wcsUserTouched = hasExplicitInitialWcs;
   let probeForm = { ...defaultProbeForm(), wcs: initWcs };
   let probeAutoStageTouched = false;
   let bossDimsTouched = false;
@@ -68,6 +70,7 @@ export function mountSetupProbeInspector(host, ctx) {
   let gridAdvOpen = false;
   let status = ctx.getStatus?.() || null;
   let busy = false;
+  let busyAction = '';
   let busyLabel = '';
   const cardError = { probe: '', angle: '', surface: '' };
   let surfaceApplyNotice = '';
@@ -198,7 +201,7 @@ export function mountSetupProbeInspector(host, ctx) {
   function renderCardError(key) {
     const raw = String(cardError[key] || '').trim();
     if (!raw) return '';
-    const msg = /^[a-z]/.test(raw) ? raw[0].toUpperCase() + raw.slice(1) : raw;
+    const msg = sentenceCase(raw);
     const needsHome = /\bhom(?:e|ed|ing)\b/i.test(msg);
     const isIdle = !!status?.connected && !status?.stale && status?.report?.state === 'Idle';
     const homeBtn = needsHome
@@ -228,18 +231,18 @@ export function mountSetupProbeInspector(host, ctx) {
       </div>
       <div class="sp-jog-grid">
         <div class="sp-xy-pad">
-          <button type="button" class="secondary sp-yp" data-sp-jog="Y:1" ${isIdle ? '' : 'disabled'}>↑ Y+</button>
-          <button type="button" class="secondary sp-xm" data-sp-jog="X:-1" ${isIdle ? '' : 'disabled'}>← X−</button>
-          <button type="button" class="secondary sp-xp" data-sp-jog="X:1" ${isIdle ? '' : 'disabled'}>X+ →</button>
-          <button type="button" class="secondary sp-ym" data-sp-jog="Y:-1" ${isIdle ? '' : 'disabled'}>↓ Y−</button>
+          <button type="button" class="secondary sp-yp" data-sp-jog="Y:1" ${isIdle && !busy ? '' : 'disabled'}>↑ Y+</button>
+          <button type="button" class="secondary sp-xm" data-sp-jog="X:-1" ${isIdle && !busy ? '' : 'disabled'}>← X−</button>
+          <button type="button" class="secondary sp-xp" data-sp-jog="X:1" ${isIdle && !busy ? '' : 'disabled'}>X+ →</button>
+          <button type="button" class="secondary sp-ym" data-sp-jog="Y:-1" ${isIdle && !busy ? '' : 'disabled'}>↓ Y−</button>
         </div>
         <div class="sp-z-pad">
-          <button type="button" class="secondary" data-sp-jog="Z:1" ${isIdle ? '' : 'disabled'}>↑ Z+</button>
-          <button type="button" class="secondary" data-sp-jog="Z:-1" ${isIdle ? '' : 'disabled'}>↓ Z−</button>
+          <button type="button" class="secondary" data-sp-jog="Z:1" ${isIdle && !busy ? '' : 'disabled'}>↑ Z+</button>
+          <button type="button" class="secondary" data-sp-jog="Z:-1" ${isIdle && !busy ? '' : 'disabled'}>↓ Z−</button>
         </div>
       </div>
       <div class="actions">
-        <button type="button" class="secondary" data-action="manual-home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
+        <button type="button" class="secondary" data-action="manual-home" ${isIdle && !busy ? '' : 'disabled'}>Home XYZ</button>
         <button type="button" class="danger" data-sp-action="halt" ${connected ? '' : 'disabled'}>Halt</button>
         <a class="button quiet" href="#pendant">Full Pendant →</a>
       </div>
@@ -323,7 +326,7 @@ export function mountSetupProbeInspector(host, ctx) {
         </details>
         ${renderCardError('probe')}
         <div class="actions">
-          <button type="submit" id="sp-probe-submit" ${isIdle && !busy ? '' : 'disabled'}>${esc(actionLabel)}</button>
+          <button type="submit" id="sp-probe-submit" ${isIdle && !busy ? '' : 'disabled'}>${busy && busyAction === 'probe' ? esc(actionLabel.replace(/^Probe\b/, 'Probing').replace(/^Run\b/, 'Running') + '…') : esc(actionLabel)}</button>
         </div>
       </form>
       ${probeResultSection(probeResult, fmt)}
@@ -383,7 +386,7 @@ export function mountSetupProbeInspector(host, ctx) {
         </label>
         ${renderCardError('angle')}
         <div class="actions">
-          <button type="submit" class="secondary" ${isIdle && !busy ? '' : 'disabled'}>Probe stock angle</button>
+          <button type="submit" class="secondary" ${isIdle && !busy ? '' : 'disabled'}>${busy && busyAction === 'angle' ? 'Probing stock angle…' : 'Probe stock angle'}</button>
         </div>
       </form>
       ${angleSummary}
@@ -420,7 +423,7 @@ export function mountSetupProbeInspector(host, ctx) {
       ? `<div class="section-space">
           ${surfaceHeatmapSVG(cur, { idPrefix: 'setup-hm', programBounds: programXYBounds() })}
           <div class="actions section-space">
-            <button type="button" class="secondary" data-sp-action="apply-surface-max-z" ${!isIdle || busy ? 'disabled' : ''} title="Set ${esc(mapWcs)} Z=0 to the highest probed point (${esc(maxZLabel)}) so facing passes do not exceed planned depth of cut">Use Max Z as ${esc(mapWcs)} Z=0</button>
+            <button type="button" class="secondary" data-sp-action="apply-surface-max-z" ${!isIdle || busy ? 'disabled' : ''} title="Set ${esc(mapWcs)} Z=0 to the highest probed point (${esc(maxZLabel)}) so facing passes do not exceed planned depth of cut">${busy && busyAction === 'apply-max-z' ? 'Updating Z=0…' : `Use Max Z as ${esc(mapWcs)} Z=0`}</button>
             <button type="button" class="secondary" data-sp-action="carry-surface-map">Use for Z-Warp in Prepare →</button>
           </div>
           ${surfaceApplyNotice ? `<p class="ws-note good" role="status">${esc(surfaceApplyNotice)}</p>` : ''}
@@ -440,7 +443,7 @@ export function mountSetupProbeInspector(host, ctx) {
       </div>
       <form id="sp-surface-form" class="section-space">
         <div class="actions">
-          <button type="submit" id="sp-surface-submit" ${isIdle && !busy ? '' : 'disabled'}>Probe Z surface map</button>
+          <button type="submit" id="sp-surface-submit" ${isIdle && !busy ? '' : 'disabled'}>${busy && busyAction === 'surface' ? 'Probing Z surface map…' : 'Probe Z surface map'}</button>
           <button type="button" class="secondary" data-sp-action="fill-stock-bounds">Fill from stock</button>
         </div>
         ${staleWcsWarning}
@@ -503,7 +506,16 @@ export function mountSetupProbeInspector(host, ctx) {
     if (mSetup) {
       machiningSetup = mSetup;
       ctx.onMachiningSetupChanged?.(mSetup);
-      if (!mapBoundsDirty) {
+      const activeWcs = WCS_OPTIONS.includes(mSetup.active_wcs) ? mSetup.active_wcs : '';
+      if (!wcsUserTouched && activeWcs) {
+        probeForm.wcs = activeWcs;
+        angleForm.wcs = activeWcs;
+        if (!mapBoundsDirty) {
+          mapDraft = stockDefaults(activeWcs);
+        } else if (mapDraft) {
+          mapDraft.wcs = activeWcs;
+        }
+      } else if (!mapBoundsDirty) {
         mapDraft = stockDefaults(mapDraft?.wcs);
       }
     }
@@ -513,9 +525,10 @@ export function mountSetupProbeInspector(host, ctx) {
     else sync3DOverlays();
   }
 
-  async function runBusy(label, fn, cardKey = '') {
+  async function runBusy(label, fn, cardKey = '', actionKey = cardKey) {
     if (busy) return;
     busy = true;
+    busyAction = actionKey || '';
     busyLabel = label || '';
     if (cardKey) cardError[cardKey] = '';
     render();
@@ -526,6 +539,7 @@ export function mountSetupProbeInspector(host, ctx) {
       else ctx.showError?.(e);
     } finally {
       busy = false;
+      busyAction = '';
       busyLabel = '';
       if (!disposed) render();
     }
@@ -642,12 +656,14 @@ export function mountSetupProbeInspector(host, ctx) {
       return;
     }
     if (t.id === 'probe-corner' || t.id === 'probe-axis' || t.id === 'probe-feature' || t.id === 'sp-probe-wcs') {
+      if (t.id === 'sp-probe-wcs') wcsUserTouched = true;
       const form = host.querySelector('#sp-probe-form');
       if (form) probeForm = { ...probeForm, ...buildProbeSpec(form) };
       render();
       return;
     }
     if (t.closest('#sp-angle-form')) {
+      if (t.id === 'sp-angle-wcs') wcsUserTouched = true;
       const form = host.querySelector('#sp-angle-form');
       if (form) angleForm = readAngleFormFromDOM(form);
       if (t.id === 'sp-angle-edge') render();
@@ -659,6 +675,7 @@ export function mountSetupProbeInspector(host, ctx) {
       return;
     }
     if (t.closest('#sp-surface-form')) {
+      if (t.id === 'sp-surf-wcs') wcsUserTouched = true;
       mapBoundsDirty = true;
       mapDraft = readSurfaceDraftFromForm(host.querySelector('#sp-surface-form'));
       if (t.id === 'sp-surf-wcs') render();
@@ -798,7 +815,7 @@ export function mountSetupProbeInspector(host, ctx) {
         const deltaStr = Number.isFinite(res?.delta_z_mm) ? `${res.delta_z_mm >= 0 ? '+' : ''}${res.delta_z_mm.toFixed(3)} mm` : '';
         const newZStr = Number.isFinite(res?.new_origin_z_mm) ? `${res.new_origin_z_mm.toFixed(3)} mm` : '';
         surfaceApplyNotice = `${res?.wcs || targetWcs} Z=0 updated to highest probed point (Δ${deltaStr}, machine Z ${newZStr}).`;
-      }, 'surface');
+      }, 'surface', 'apply-max-z');
       return;
     }
     if (act === 'carry-surface-map') {
@@ -853,6 +870,7 @@ export function mountSetupProbeInspector(host, ctx) {
   return {
     setWcs(wcs) {
       if (!WCS_OPTIONS.includes(wcs)) return;
+      wcsUserTouched = true;
       probeForm.wcs = wcs;
       probeForm.set_origin = true;
       angleForm.wcs = wcs;

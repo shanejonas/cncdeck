@@ -47,9 +47,14 @@ const (
 	// (Var(mean of M frames) / Mean^2 ~= 1.916 / M).
 	denoiseHann75OverlapFactor = 1.916
 
+	// Maximum number of smoothed power snapshots retained for minimum-statistics
+	// 10th-percentile estimation so 20–60 minute WAV clips stay under ~5 MB RAM.
+	denoiseMaxMinStatsSnapshots = 1024
+
 	// Method labels reported in VacuumFilterStats.Method.
 	denoiseMethodTelemetryVacRef = "telemetry_vacuum_ref"
 	denoiseMethodMinStats        = "minimum_statistics"
+	denoiseMethodVacuumOff       = "vacuum_off_passthrough"
 )
 
 // VacuumFilterOptions configures STFT Wiener / spectral-subtraction filtering
@@ -61,6 +66,9 @@ type VacuumFilterOptions struct {
 	VacuumRefIntervals [][2]float64
 	// Optional time-indexed spindle RPM + flute count samples for gentle harmonic protection.
 	SpindleTrack []SpindleAudioHint
+	// VacuumOff is set when telemetry confirms EXT/vacuum was OFF throughout
+	// the segment, bypassing aggressive spectral subtraction to preserve clean audio.
+	VacuumOff bool
 	// Tuning knobs (with sensible defaults when 0):
 	Oversubtraction float64 // default 1.8 (1.0..3.0)
 	SpectralFloor   float64 // default 0.06 (0.01..0.25) — prevents underwater musical noise
@@ -82,8 +90,9 @@ type VacuumFilterStats struct {
 	DurationSec           float64 `json:"duration_sec"`
 	NoiseFloorReductionDB float64 `json:"noise_floor_reduction_db"`
 	VacuumRefSeconds      float64 `json:"vacuum_ref_seconds"`
-	Method                string  `json:"method"` // "telemetry_vacuum_ref" or "minimum_statistics"
+	Method                string  `json:"method"` // "telemetry_vacuum_ref", "minimum_statistics", or "vacuum_off_passthrough"
 	PeakNormalized        bool    `json:"peak_normalized"`
+	Warning               string  `json:"warning,omitempty"`
 }
 
 // ExtractVacuumRefHints inspects a FlightRecording over [segStartedAt, segEndedAt]
@@ -143,6 +152,9 @@ func ExtractVacuumRefHints(rec FlightRecording, segStartedAt, segEndedAt time.Ti
 	}
 
 	isNonCutting := func(s TelemetrySample) bool {
+		if s.EXTOn != nil && !*s.EXTOn {
+			return false
+		}
 		return s.SpindleRPM < 500.0 || s.FeedMMMin <= 0.0
 	}
 
@@ -150,6 +162,8 @@ func ExtractVacuumRefHints(rec FlightRecording, segStartedAt, segEndedAt time.Ti
 		prevBeforeSeg *TelemetrySample
 		nextAfterSeg  *TelemetrySample
 		inSeg         []TelemetrySample
+		extKnownCount int
+		extOnCount    int
 	)
 	for i := range samples {
 		s := samples[i]
@@ -166,10 +180,23 @@ func ExtractVacuumRefHints(rec FlightRecording, segStartedAt, segEndedAt time.Ti
 			continue
 		}
 		inSeg = append(inSeg, s)
+		if s.EXTOn != nil {
+			extKnownCount++
+			if *s.EXTOn {
+				extOnCount++
+			}
+		}
+	}
+	if extKnownCount == 0 && prevBeforeSeg != nil && prevBeforeSeg.EXTOn != nil && startAt.Sub(prevBeforeSeg.At) <= 3*time.Second {
+		extKnownCount++
+		if *prevBeforeSeg.EXTOn {
+			extOnCount++
+		}
 	}
 
 	opts := VacuumFilterOptions{
 		SpindleTrack: make([]SpindleAudioHint, 0, len(inSeg)+1),
+		VacuumOff:    extKnownCount > 0 && extOnCount == 0,
 	}
 
 	if prevBeforeSeg != nil && startAt.Sub(prevBeforeSeg.At) <= 3*time.Second {
@@ -238,6 +265,23 @@ func FilterVacuumNoiseWAV(wavBytes []byte, opts VacuumFilterOptions) ([]byte, Va
 	}
 	numSamples := len(channels[0])
 	durationSec := float64(numSamples) / float64(sampleRate)
+
+	// When telemetry confirms EXT/vacuum was off for the entire recording
+	// (e.g. wet/coolant finishing pass), skip aggressive spectral subtraction
+	// so clean spindle acoustics are preserved intact.
+	if opts.VacuumOff {
+		outWAV := encodePCM16WAV(channels, sampleRate)
+		stats := VacuumFilterStats{
+			SampleRateHz:          sampleRate,
+			DurationSec:           durationSec,
+			NoiseFloorReductionDB: 0,
+			VacuumRefSeconds:      0,
+			Method:                denoiseMethodVacuumOff,
+			PeakNormalized:        false,
+			Warning:               "Vacuum (EXT) was off throughout this recording; skipped spectral subtraction to preserve clean spindle audio.",
+		}
+		return outWAV, stats, nil
+	}
 
 	cfg := normalizeVacuumFilterOptions(opts, durationSec)
 
@@ -474,14 +518,23 @@ type channelDenoiseResult struct {
 	hasSignal      bool
 }
 
-type stftFrameInfo struct {
+type stftFrameMeta struct {
 	origStart int
-	interior  bool
-	rmsDB     float64
 	rmsPower  float64
-	re        []float64
-	im        []float64
-	power     []float64 // normalized by 1/(N*N), length N/2 + 1
+}
+
+func fillWindowedSTFTFrame(samples []float64, origStart int, window, reBuf, imBuf []float64) {
+	nSamples := len(samples)
+	N := len(window)
+	for i := 0; i < N; i++ {
+		idx := origStart + i
+		if idx >= 0 && idx < nSamples {
+			reBuf[i] = samples[idx] * window[i]
+		} else {
+			reBuf[i] = 0
+		}
+		imBuf[i] = 0
+	}
 }
 
 func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, hopSize int, cfg normalizedFilterConfig) ([]float64, channelDenoiseResult) {
@@ -508,11 +561,7 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 	bins := N/2 + 1
 	invN2 := 1.0 / float64(N*N)
 	pad := N - hopSize
-
-	// Pad signal on both sides with zeros so every real sample receives full COLA coverage.
 	paddedLen := nSamples + 2*pad
-	padded := make([]float64, paddedLen)
-	copy(padded[pad:], samples)
 
 	numFrames := 1
 	if paddedLen > N {
@@ -522,44 +571,24 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 		}
 	}
 
-	frames := make([]stftFrameInfo, numFrames)
+	// Pass 1: estimate noise PSD without retaining full STFT re/im spectra across frames.
+	meta := make([]stftFrameMeta, numFrames)
 	reBuf := make([]float64, N)
 	imBuf := make([]float64, N)
+	var vacSumPSD []float64
+	if cfg.vacTotalSec >= denoiseMinVacRefSeconds {
+		vacSumPSD = make([]float64, bins)
+	}
 
 	var (
 		interiorIndices []int
 		activeInterior  []int
 		vacRefIndices   []int
 	)
-
 	allowShortAsInterior := nSamples < N
 
 	for m := 0; m < numFrames; m++ {
-		padStart := m * hopSize
-		origStart := padStart - pad
-
-		for i := 0; i < N; i++ {
-			idx := padStart + i
-			var x float64
-			if idx >= 0 && idx < paddedLen {
-				x = padded[idx]
-			}
-			reBuf[i] = x * plan.window[i]
-			imBuf[i] = 0
-		}
-
-		plan.forward(reBuf, imBuf)
-
-		reCopy := make([]float64, bins)
-		imCopy := make([]float64, bins)
-		pow := make([]float64, bins)
-		for k := 0; k < bins; k++ {
-			r := reBuf[k]
-			im := imBuf[k]
-			reCopy[k] = r
-			imCopy[k] = im
-			pow[k] = (r*r + im*im) * invN2
-		}
+		origStart := m*hopSize - pad
 
 		// Compute unwindowed RMS over the overlap with the real signal.
 		segStart := origStart
@@ -581,29 +610,30 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 		}
 		rmsDB := 10.0 * math.Log10(math.Max(rmsPow, 1e-18))
 
-		isInterior := (origStart >= 0 && origStart+N <= nSamples) ||
-			(allowShortAsInterior && origStart <= 0 && origStart+N >= nSamples)
-
-		frames[m] = stftFrameInfo{
+		meta[m] = stftFrameMeta{
 			origStart: origStart,
-			interior:  isInterior,
-			rmsDB:     rmsDB,
 			rmsPower:  rmsPow,
-			re:        reCopy,
-			im:        imCopy,
-			power:     pow,
 		}
 
+		isInterior := (origStart >= 0 && origStart+N <= nSamples) ||
+			(allowShortAsInterior && origStart <= 0 && origStart+N >= nSamples)
 		if isInterior {
 			interiorIndices = append(interiorIndices, m)
 			if rmsDB >= denoiseNonSilentMinRMSdBFS {
 				activeInterior = append(activeInterior, m)
 			}
-			if cfg.vacTotalSec >= denoiseMinVacRefSeconds && rmsDB >= denoiseVacRefMinRMSdBFS {
+			if vacSumPSD != nil && rmsDB >= denoiseVacRefMinRMSdBFS {
 				fStartSec := float64(origStart) / float64(sampleRate)
 				fEndSec := float64(origStart+N) / float64(sampleRate)
 				if intervalContainsSpan(cfg.vacIntervals, fStartSec, fEndSec) {
 					vacRefIndices = append(vacRefIndices, m)
+					fillWindowedSTFTFrame(samples, origStart, plan.window, reBuf, imBuf)
+					plan.forward(reBuf, imBuf)
+					for k := 0; k < bins; k++ {
+						r := reBuf[k]
+						im := imBuf[k]
+						vacSumPSD[k] += (r*r + im*im) * invN2
+					}
 				}
 			}
 		}
@@ -618,13 +648,9 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 	if cfg.vacTotalSec >= denoiseMinVacRefSeconds && len(vacRefIndices) >= denoiseMinVacRefFrames {
 		method = denoiseMethodTelemetryVacRef
 		invCount := 1.0 / float64(len(vacRefIndices))
-		for _, m := range vacRefIndices {
-			p := frames[m].power
-			for k := 0; k < bins; k++ {
-				noisePSD[k] += p[k] * invCount
-			}
+		for k := 0; k < bins; k++ {
+			noisePSD[k] = vacSumPSD[k] * invCount
 		}
-		// Compute actual covered vacuum reference duration from active frames.
 		vacRefSec = float64(len(vacRefIndices)*hopSize+N-hopSize) / float64(sampleRate)
 		if vacRefSec > cfg.vacTotalSec {
 			vacRefSec = cfg.vacTotalSec
@@ -643,8 +669,9 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 			}
 		}
 
-		// Compute a short centered moving average of STFT power to stabilize
-		// periodogram variance before taking the 10th-percentile minimum statistic.
+		// Stream a centered moving average using a small sliding ring of power
+		// rows and retain at most denoiseMaxMinStatsSnapshots float32 snapshots
+		// for 10th-percentile minimum-statistics estimation.
 		nSrc := len(sourceFrames)
 		halfWin := denoiseMinStatsMaxHalfWin
 		if maxAllowed := nSrc / 6; halfWin > maxAllowed {
@@ -653,7 +680,21 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 		if halfWin < 1 && nSrc >= 3 {
 			halfWin = 1
 		}
-		smoothedPow := make([][]float64, nSrc)
+		winCap := 2*halfWin + 1
+		ringPow := make([][]float64, winCap)
+		for i := range ringPow {
+			ringPow[i] = make([]float64, bins)
+		}
+		runningSum := make([]float64, bins)
+
+		stride := 1
+		if nSrc > denoiseMaxMinStatsSnapshots {
+			stride = (nSrc + denoiseMaxMinStatsSnapshots - 1) / denoiseMaxMinStatsSnapshots
+		}
+		snapshots := make([][]float32, 0, (nSrc+stride-1)/stride)
+
+		curLo := 0
+		curHi := -1
 		avgWinLen := 0.0
 		for idx := 0; idx < nSrc; idx++ {
 			lo := idx - halfWin
@@ -664,26 +705,52 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 			if hi >= nSrc {
 				hi = nSrc - 1
 			}
-			wLen := hi - lo + 1
-			avgWinLen += float64(wLen)
-			invW := 1.0 / float64(wLen)
-			row := make([]float64, bins)
-			for j := lo; j <= hi; j++ {
-				p := frames[sourceFrames[j]].power
+			for curHi < hi {
+				curHi++
+				origStart := meta[sourceFrames[curHi]].origStart
+				fillWindowedSTFTFrame(samples, origStart, plan.window, reBuf, imBuf)
+				plan.forward(reBuf, imBuf)
+				slot := ringPow[curHi%winCap]
 				for k := 0; k < bins; k++ {
-					row[k] += p[k] * invW
+					r := reBuf[k]
+					im := imBuf[k]
+					p := (r*r + im*im) * invN2
+					slot[k] = p
+					runningSum[k] += p
 				}
 			}
-			smoothedPow[idx] = row
+			for curLo < lo {
+				slot := ringPow[curLo%winCap]
+				for k := 0; k < bins; k++ {
+					runningSum[k] -= slot[k]
+				}
+				curLo++
+			}
+			wLen := hi - lo + 1
+			avgWinLen += float64(wLen)
+			if idx%stride == 0 {
+				invW := 1.0 / float64(wLen)
+				snap := make([]float32, bins)
+				for k := 0; k < bins; k++ {
+					v := runningSum[k] * invW
+					if v < 0 {
+						v = 0
+					}
+					snap[k] = float32(v)
+				}
+				snapshots = append(snapshots, snap)
+			}
 		}
+
 		avgWinLen /= float64(nSrc)
 		biasFactor := minStatsP10BiasFactor(avgWinLen, nSrc)
 
-		col := make([]float64, nSrc)
+		nSnap := len(snapshots)
+		col := make([]float64, nSnap)
 		rawPSD := make([]float64, bins)
 		for k := 0; k < bins; k++ {
-			for idx := 0; idx < nSrc; idx++ {
-				col[idx] = smoothedPow[idx][k]
+			for i := 0; i < nSnap; i++ {
+				col[i] = float64(snapshots[i][k])
 			}
 			slices.Sort(col)
 			p10 := percentileSorted(col, 0.10)
@@ -709,10 +776,10 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 		sortedByRMS := make([]int, len(sourceFrames))
 		copy(sortedByRMS, sourceFrames)
 		slices.SortStableFunc(sortedByRMS, func(a, b int) int {
-			if frames[a].rmsPower < frames[b].rmsPower {
+			if meta[a].rmsPower < meta[b].rmsPower {
 				return -1
 			}
-			if frames[a].rmsPower > frames[b].rmsPower {
+			if meta[a].rmsPower > meta[b].rmsPower {
 				return 1
 			}
 			return 0
@@ -724,9 +791,10 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 		evalNoiseFrames = sortedByRMS[:evalCount]
 	}
 
-	// Decision-directed Ephraim-Malah Wiener gain + overlap-add synthesis.
-	outPadded := make([]float64, paddedLen)
-	normPadded := make([]float64, paddedLen)
+	// Pass 2: stream frame-by-frame FFT -> decision-directed Ephraim-Malah Wiener gain
+	// -> IFFT -> overlap-add directly into the output slice.
+	out := make([]float64, nSamples)
+	norm := make([]float32, nSamples)
 	prevCleanPow := make([]float64, bins)
 	hasPrev := false
 	binHz := float64(sampleRate) / float64(N)
@@ -734,20 +802,21 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 	protectedBins := make([]bool, bins)
 
 	for m := 0; m < numFrames; m++ {
-		fr := frames[m]
-		centerSec := float64(fr.origStart+N/2) / float64(sampleRate)
+		origStart := meta[m].origStart
+		centerSec := float64(origStart+N/2) / float64(sampleRate)
 
 		hasProtection := false
 		if hint, ok := lookupSpindleHint(cfg.spindleTrack, centerSec); ok && hint.RPM >= denoiseHarmonicMinRPM {
 			hasProtection = markHarmonicBins(protectedBins, hint.RPM, hint.Flutes, binHz, nyquist)
 		}
 
-		// Zero full FFT buffers before populating conjugate-symmetric spectrum.
-		clear(reBuf)
-		clear(imBuf)
+		fillWindowedSTFTFrame(samples, origStart, plan.window, reBuf, imBuf)
+		plan.forward(reBuf, imBuf)
 
 		for k := 0; k < bins; k++ {
-			noisyPow := fr.power[k]
+			r := reBuf[k]
+			im := imBuf[k]
+			noisyPow := (r*r + im*im) * invN2
 			nPow := noisePSD[k]
 			if nPow < 1e-12 {
 				nPow = 1e-12
@@ -778,8 +847,8 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 
 			prevCleanPow[k] = gain * gain * noisyPow
 
-			gr := fr.re[k] * gain
-			gi := fr.im[k] * gain
+			gr := r * gain
+			gi := im * gain
 			reBuf[k] = gr
 			imBuf[k] = gi
 			if k > 0 && k < N/2 {
@@ -791,22 +860,19 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 
 		plan.inverse(reBuf, imBuf)
 
-		padStart := m * hopSize
 		for i := 0; i < N; i++ {
-			idx := padStart + i
-			if idx >= 0 && idx < paddedLen {
+			origIdx := origStart + i
+			if origIdx >= 0 && origIdx < nSamples {
 				w := plan.window[i]
-				outPadded[idx] += reBuf[i] * w
-				normPadded[idx] += w * w
+				out[origIdx] += reBuf[i] * w
+				norm[origIdx] += float32(w * w)
 			}
 		}
 	}
 
-	out := make([]float64, nSamples)
 	for i := 0; i < nSamples; i++ {
-		wSum := normPadded[pad+i]
-		if wSum > 1e-12 {
-			out[i] = outPadded[pad+i] / wSum
+		if wSum := float64(norm[i]); wSum > 1e-12 {
+			out[i] /= wSum
 		}
 	}
 
@@ -814,11 +880,11 @@ func denoiseChannelSTFT(samples []float64, sampleRate int, plan *radix2FFTPlan, 
 	var preSumSq, postSumSq float64
 	var evalSamples int
 	for _, m := range evalNoiseFrames {
-		segStart := frames[m].origStart
+		segStart := meta[m].origStart
 		if segStart < 0 {
 			segStart = 0
 		}
-		segEnd := frames[m].origStart + N
+		segEnd := meta[m].origStart + N
 		if segEnd > nSamples {
 			segEnd = nSamples
 		}

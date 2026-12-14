@@ -1,4 +1,4 @@
-import { isProbeTool, toolName, toolProgress } from './machining.js';
+import { isProbeTool, sentenceCase, toolName, toolProgress } from './machining.js';
 import { isActiveJobState, resolveWaitingTool } from './jobs.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
@@ -36,22 +36,27 @@ function formatContinuousLabel(vx, vy, vz, feed, clampedAxes) {
   return base;
 }
 
-function pendingApprovalsBanner(approvals) {
+function pendingApprovalsBanner(approvals, pendingAction = null) {
   const pending = (approvals || []).filter(p => p.state === 'pending');
   if (!pending.length) return '';
   const first = pending[0];
   const extra = pending.length > 1 ? ` (+${pending.length - 1} more)` : '';
   const actionMeta = [first.actor || 'agent', first.action || first.kind || ''].filter(Boolean).join(' · ');
+  const expMs = first.expires_at ? Date.parse(first.expires_at) : NaN;
+  const expired = Number.isFinite(expMs) && expMs <= Date.now();
+  const approving = pendingAction?.action === 'approve-proposal' && String(pendingAction.id || '') === String(first.id);
+  const rejecting = pendingAction?.action === 'reject-proposal' && String(pendingAction.id || '') === String(first.id);
+  const actionBusy = approving || rejecting;
   return `<section class="panel pendant-approval-banner" role="region" aria-label="Pending agent approval">
     <div class="pendant-approval-head">
-      <span class="badge warn">Agent approval needed${esc(extra)}</span>
+      <span class="badge ${expired ? 'bad' : 'warn'}">${expired ? 'Approval expired' : 'Agent approval needed'}${esc(extra)}</span>
       <span class="mono fine">${esc(actionMeta)}</span>
     </div>
     <h3>${esc(first.title || first.action || 'Proposed machine action')}</h3>
     ${first.summary ? `<p>${esc(first.summary)}</p>` : ''}
     <div class="pendant-approval-actions">
-      <button type="button" data-action="approve-proposal" data-id="${esc(first.id)}">Approve &amp; execute</button>
-      <button type="button" class="danger" data-action="reject-proposal" data-id="${esc(first.id)}">Reject</button>
+      <button type="button" data-action="approve-proposal" data-id="${esc(first.id)}" ${expired || actionBusy ? 'disabled' : ''}>${approving ? esc(pendingAction.label || 'Approving…') : 'Approve &amp; execute'}</button>
+      <button type="button" class="danger" data-action="reject-proposal" data-id="${esc(first.id)}" ${actionBusy ? 'disabled' : ''}>${rejecting ? esc(pendingAction.label || 'Rejecting…') : 'Reject'}</button>
       <button type="button" class="secondary" data-action="open-approval-drawer">Inspect (${pending.length})</button>
     </div>
   </section>`;
@@ -125,36 +130,44 @@ export function pendantView(state, { fmt, date }) {
     </button>
   `;
 
+  const pa = state.pendingAction;
+  const isPending = (action, id = '') => !!pa && pa.action === action && (!id || !pa.id || String(pa.id) === String(id));
+  const confirmingCutter = !!state.confirmingCutter;
   const holdButton = toolWaitActive
-    ? `<button type="button" class="pendant-hold-btn" data-action="finish-cutter">CONFIRM ${esc(waitingShort)} INSTALLED</button>`
+    ? `<button type="button" class="pendant-hold-btn" data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${confirmingCutter ? 'Confirming &amp; probing TLO…' : `CONFIRM ${esc(waitingShort)} INSTALLED`}</button>`
     : activeJob?.state === 'paused'
-      ? `<button type="button" class="pendant-hold-btn" data-action="resume-job" data-id="${esc(activeJob.id)}">RESUME JOB</button>`
+      ? `<button type="button" class="pendant-hold-btn" data-action="resume-job" data-id="${esc(activeJob.id)}" ${isPending('resume-job', activeJob.id) ? 'disabled' : ''}>${isPending('resume-job', activeJob.id) ? esc(pa.label || 'Resuming…') : 'RESUME JOB'}</button>`
       : activeJob?.state === 'running'
-        ? `<button type="button" class="pendant-hold-btn is-hold" data-action="pause-job" data-id="${esc(activeJob.id)}">HOLD / PAUSE</button>`
+        ? `<button type="button" class="pendant-hold-btn is-hold" data-action="pause-job" data-id="${esc(activeJob.id)}" ${isPending('pause-job', activeJob.id) ? 'disabled' : ''}>${isPending('pause-job', activeJob.id) ? esc(pa.label || 'Pausing…') : 'HOLD / PAUSE'}</button>`
         : isHeld
-          ? `<button type="button" class="pendant-hold-btn" data-action="pendant-resume" ${connected ? '' : 'disabled'}>RESUME MOTION</button>`
-          : `<button type="button" class="pendant-hold-btn is-hold" data-action="pendant-hold" ${connected ? '' : 'disabled'}>FEED HOLD</button>`;
+          ? `<button type="button" class="pendant-hold-btn" data-action="pendant-resume" ${!connected || isPending('pendant-resume') ? 'disabled' : ''}>${isPending('pendant-resume') ? esc(pa.label || 'Resuming…') : 'RESUME MOTION'}</button>`
+          : `<button type="button" class="pendant-hold-btn is-hold" data-action="pendant-hold" ${!connected || isPending('pendant-hold') ? 'disabled' : ''}>${isPending('pendant-hold') ? esc(pa.label || 'Holding…') : 'FEED HOLD'}</button>`;
 
   const waitingLabel = waitingTool != null ? toolName(waitingTool, state.toolLibrary) : 'the requested tool';
   const cutterProgress = !cutterDoneOnLive && !toolWaitActive
-    ? toolProgress(state.machining?.cutter, true, state.toolLibrary)
+    ? toolProgress(state.machining?.cutter, true, state.toolLibrary, confirmingCutter)
     : (toolWaitActive && !activeJob
       ? `<p class="job-tool-wait" role="status">Install <strong>${esc(waitingLabel)}</strong> in the spindle, then tap <strong>CONFIRM ${esc(waitingShort)} INSTALLED</strong> above or press the button on the mill.</p>`
       : '');
   const mdiResult = state.mdiResult
-    ? `<div class="result ${state.mdiResult.error ? 'failed' : ''}"><strong>${esc(state.mdiResult.command || 'MDI')}</strong> · ${esc(state.mdiResult.state || 'done')}${state.mdiResult.error ? ' — ' + esc(state.mdiResult.error) : ''}</div>`
+    ? `<div class="result ${state.mdiResult.error ? 'failed' : ''}"><strong>${esc(state.mdiResult.command || 'MDI')}</strong> · ${esc(state.mdiResult.state || 'done')}${state.mdiResult.error ? ' — ' + esc(sentenceCase(state.mdiResult.error)) : ''}</div>`
     : '';
+  const homingBusy = isPending('manual-home') || state.manual?.requested_action === 'home';
+  const clearingAlarmBusy = isPending('manual-clear-alarm') || state.manual?.requested_action === 'clear-alarm';
+  const preparingToolBusy = isPending('prepare-machine-tool');
+  const calibratingToolBusy = isPending('calibrate-machine-tool');
+  const togglingVacBusy = isPending('toggle-vacuum-ext');
 
   return `<div class="pendant-cockpit" id="pendant-cockpit">
-    ${pendingApprovalsBanner(state.approvals)}
+    ${pendingApprovalsBanner(state.approvals, pa)}
 
     <section class="pendant-emergency-strip${isAlarm ? ' has-alarm' : ''}" aria-label="Emergency controls">
       <button type="button" class="danger pendant-halt-btn" data-action="halt-machining" ${connected ? '' : 'disabled'}>
         <svg class="halt-icon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><polygon points="6,1 14,1 19,6 19,14 14,19 6,19 1,14 1,6" fill="currentColor"/></svg> HALT
       </button>
       ${holdButton}
-      <button type="button" class="secondary pendant-util-btn" data-action="manual-home" ${isIdle ? '' : 'disabled'}>Home XYZ</button>
-      ${isAlarm ? `<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm" ${state.manual ? 'disabled' : ''}>Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}</button>` : ''}
+      <button type="button" class="secondary pendant-util-btn" data-action="manual-home" ${isIdle && !homingBusy ? '' : 'disabled'}>${homingBusy ? 'Homing…' : 'Home XYZ'}</button>
+      ${isAlarm ? `<button type="button" class="secondary pendant-util-btn" data-action="manual-clear-alarm" ${state.manual || clearingAlarmBusy ? 'disabled' : ''}>${clearingAlarmBusy ? 'Clearing alarm…' : `Clear Alarm${alarmCode ? ` (${esc(alarmCode)})` : ''}`}</button>` : ''}
     </section>
 
     <section class="panel pendant-dro-panel" aria-label="Digital readout and machine status">
@@ -177,8 +190,8 @@ export function pendantView(state, { fmt, date }) {
           ${checkPill('Cover', coverLive, 'Closed', 'Open')}
         </div>
         ${hasControls ? `<div class="actions">
-          <button type="button" class="secondary" data-action="select-machine-tool" ${isIdle ? '' : 'disabled'}>Change tool</button>
-          ${validTool ? `<button type="button" class="quiet" data-action="calibrate-machine-tool" ${isIdle ? '' : 'disabled'}>${isProbeTool(activeToolNum) ? 'Calibrate probe' : 'Measure TLO'}</button>` : ''}
+          <button type="button" class="secondary" data-action="select-machine-tool" ${isIdle && !preparingToolBusy ? '' : 'disabled'}>${preparingToolBusy ? 'Preparing tool…' : 'Change tool'}</button>
+          ${validTool ? `<button type="button" class="quiet" data-action="calibrate-machine-tool" ${isIdle && !calibratingToolBusy ? '' : 'disabled'}>${calibratingToolBusy ? 'Measuring TLO…' : (isProbeTool(activeToolNum) ? 'Calibrate probe' : 'Measure TLO')}</button>` : ''}
         </div>` : ''}
       </div>
       ${cutterProgress ? `<div class="section-space">${cutterProgress}</div>` : ''}
@@ -214,8 +227,8 @@ export function pendantView(state, { fmt, date }) {
             <h2>EXT Vacuum (SSR)</h2>
             ${extOn == null ? '' : `<span class="badge ${extOn === true ? '' : 'neutral'}">${extOn === true ? 'ON' : 'OFF'}</span>`}
           </div>
-          <button type="button" class="pendant-vac-btn ${extOn === true ? 'is-on' : 'secondary'}" data-action="toggle-vacuum-ext" data-enabled="${extOn === true ? 'false' : 'true'}" ${connected ? '' : 'disabled'}>
-            ${extOn === true ? '● VACUUM RUNNING — TAP TO STOP' : '○ TAP TO START EXT VACUUM'}
+          <button type="button" class="pendant-vac-btn ${extOn === true ? 'is-on' : 'secondary'}" data-action="toggle-vacuum-ext" data-enabled="${extOn === true ? 'false' : 'true'}" ${connected && !togglingVacBusy ? '' : 'disabled'}>
+            ${togglingVacBusy ? 'Switching EXT vacuum…' : (extOn === true ? '● VACUUM RUNNING — TAP TO STOP' : '○ TAP TO START EXT VACUUM')}
           </button>
         </section>
 
@@ -285,9 +298,9 @@ export function pendantView(state, { fmt, date }) {
           </form>
           ${mdiResult}
           <dl class="kv section-space">
-            <dt>Model</dt><dd>${esc(ready?.identity?.model || (s?.capability === 'simulator' ? 'Software Simulator' : 'Unknown'))}</dd>
-            <dt>Firmware</dt><dd>${esc(ready?.identity?.version || 'Unknown')}</dd>
-            <dt>Target</dt><dd>${esc(s?.target || 'Unknown')}</dd>
+            <dt>Model</dt><dd>${esc(ready?.identity?.model || (s?.capability === 'simulator' ? 'Software Simulator' : '—'))}</dd>
+            <dt>Firmware</dt><dd>${esc(ready?.identity?.version || '—')}</dd>
+            <dt>Target</dt><dd>${esc(s?.target || '—')}</dd>
             <dt>Observed</dt><dd>${esc(date ? date(s?.last_observed_at) : (s?.last_observed_at || '—'))}</dd>
           </dl>
         </div>

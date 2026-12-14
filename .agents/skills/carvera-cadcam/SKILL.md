@@ -62,6 +62,11 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
   1. Engrave **`0.30 mm`** deep with a fine `30°` metal engraving V-bit — inspect the posted `.nc` to verify every text group emitted cutting moves.
   2. Follow with a **`0.05 mm` (`2 thou`) single-direction climb skim-face** using a sharp single-flute aluminum flat endmill (lifting `1.0 mm` on return moves). This slices off 100% of the engraving burr, leaves `0.25 mm` crisp lettering, and gives the top face a uniform parallel machined sheen.
 
+### Wet Mirror Facing (Single-Flute Aluminum Endmills)
+- **Wide unidirectional climb stepover (`~65–70% D`):** Use `4.0–4.5 mm` stepover for a `1/4"` (`6.35 mm`) single-flute endmill and always cut in the same climb direction, lifting **`Z +1.0 mm`** on every return stroke. Avoid ultra-tight `0.5 mm` stepovers that drag the trailing edge across the finished surface 12× and leave scuff lines.
+- **Skim DOC + thin wet lube film (vacuum OFF):** Take a **`0.03–0.05 mm`** finish skim with a light wet lubricant film applied across the face and the **shop vacuum OFF** so chips stay wet and clear without stripping the film.
+- **Align cut vector with spindle tram:** Orient the unidirectional facing passes along the axis with the **least spindle tram nod** so adjacent stepovers blend smoothly without witness ridges.
+
 ### Single-Form Threadmilling
 - Always check `predict_stability_lobes` and `list_cutting_calibrations` before picking threadmilling RPM — 3-flute single-form threadmills on larger pitches (e.g., M5) can excite high-frequency spindle/frame resonance if tooth-passing harmonics land on a structural mode.
 - Climb helical upward pass from the bottom of the thread; for M5 and larger threads in 6061, prefer **2 radial passes** (e.g., 70% rough + 30% finish/spring pass) or shift RPM onto the tool's stability-lobe sweet spot.
@@ -74,10 +79,11 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 1. **Design Op 1 for Op 2 datum transfer:** Machine the outer perimeter and at least one primary circular through-bore **`0.50 mm` past finished part thickness** so they provide flat parallel clamping walls and an exposed through-bore datum as soon as Op 2 faces off the carrier hat.
 2. **Two-Probe Z Datum (immune to uneven saw-cut stock):**
    - Clamp the machined Op 1 outer walls upside-down resting cleanly on the vise step or parallels.
-   - **Probe the vise step / parallel top** with the 3D probe to lock exact `Z_bottom` (`Z_finished_top = Z_step + finished_part_height`). Zero `G55 Z` at `Z_finished_top` so the finished bottom face is `Z = 0` and all saw-cut hat stock sits at `Z > 0`.
+   - **Never infer parallel ledge Z from jaw-insert-top minus nominal `jaw_height_mm` without physical measurement:** Physical vise step heights can differ from nominal CAD by several tenths of a millimeter. Always **probe the exposed parallel, vise step, or fixture plate directly** (or record the physically measured `measured_step_height_mm` on the jaw pair); treat any unmeasured nominal step offset as rough-only.
+   - Zero `G55 Z` at `Z_finished_top = Z_step + finished_part_height` so the finished bottom face is `Z = 0` and all saw-cut hat stock sits at `Z > 0`.
    - Run a **Z Surface Map** (`review_surface_map` → `run_surface_map`) across the uneven saw-cut hat top to measure `Z_max_hat` and set a guaranteed-safe first facing pass Z without air-cutting or crashing into a high corner.
-3. **Two-stage Op 2 (`G55`):**
-   - **Stage 2A:** Locate rough `G55` XY (boss center on machined outer walls), face off the hat from `Z_max_hat` down to `Z = 0.00` (finishing with a `0.05 mm` single-direction climb skim pass) to expose the through-bore.
+3. **Two-stage Op 2 (`G55`) with mandatory `+0.50 mm` proud caliper checkpoint:**
+   - **Stage 2A (Hat removal to `+0.50 mm` proud):** Locate rough `G55` XY (boss center on machined outer walls) and face off the carrier hat from `Z_max_hat` down to **`Z = +0.50 mm` proud** of finished thickness to expose the Op 1 through-bore datum. Stop and **caliper actual part thickness front and back** to verify total height and parallelism, then skim the exact measured delta down to `Z = 0.00` (using the wet mirror facing recipe above for cosmetic finishes).
    - **Stage 2B (Precision re-zero):** Probe **Bore Center (`G55`)** inside the exposed through-bore (`±0.01 mm` Op 1 ↔ Op 2 registration). Then break through any Op 1 collar-capped through-holes (`2–3 mm` shallow cut) and chamfer all bottom edges.
 
 ---

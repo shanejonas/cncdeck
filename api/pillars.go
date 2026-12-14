@@ -120,15 +120,25 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /telemetry/media-policy", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, s.Machine.MediaRecorderStatus(), nil)
 	})
-	mux.HandleFunc("PUT /telemetry/media-policy", func(w http.ResponseWriter, r *http.Request) {
+	handlePutMediaPolicy := func(w http.ResponseWriter, r *http.Request) {
 		var q carvera.MediaRecordingPolicy
 		if err := decode(w, r, &q); err != nil {
 			respond(w, nil, err)
 			return
 		}
+		if q.VideoCRF != 0 && (q.VideoCRF < 16 || q.VideoCRF > 35) {
+			respond(w, nil, errors.New("video_crf must be between 16 and 35"))
+			return
+		}
+		if q.VideoMaxBitrateKbps != 0 && (q.VideoMaxBitrateKbps < 250 || q.VideoMaxBitrateKbps > 20000) {
+			respond(w, nil, errors.New("video_max_bitrate_kbps must be between 250 and 20000"))
+			return
+		}
 		v, err := s.Machine.SetMediaRecordingPolicy(q)
 		respond(w, v, err)
-	})
+	}
+	mux.HandleFunc("PUT /telemetry/media-policy", handlePutMediaPolicy)
+	mux.HandleFunc("PUT /media/policy", handlePutMediaPolicy)
 	mux.HandleFunc("GET /telemetry/recordings/{jobId}/media", func(w http.ResponseWriter, r *http.Request) {
 		jobID := r.PathValue("jobId")
 		rec, err := s.Machine.GetFlightRecording(jobID)
@@ -241,6 +251,53 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = s.Machine.WriteJobDebugBundle(r.Context(), jobID, w)
 	})
+	handleGenerateTimelapse := func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" {
+			id = strings.TrimSpace(r.PathValue("jobId"))
+		}
+		var q struct {
+			Mode string `json:"mode"`
+		}
+		if r.Body != nil {
+			if err := decodeOptional(w, r, &q); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		mode := strings.TrimSpace(q.Mode)
+		if mode == "" {
+			mode = carvera.TimelapseModeStepdowns
+		}
+		v, err := s.Machine.GenerateFlightTimelapse(r.Context(), id, mode)
+		respond(w, v, err)
+	}
+	handleServeTimelapse := func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimSpace(r.PathValue("id"))
+		if id == "" {
+			id = strings.TrimSpace(r.PathValue("jobId"))
+		}
+		filename := strings.TrimSpace(r.PathValue("filename"))
+		if !validTimelapseFilenameParam(filename) {
+			respond(w, nil, errors.New("invalid timelapse filename"))
+			return
+		}
+		filePath, err := s.Machine.FlightTimelapseFilePath(id, filename)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		download := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+		w.Header().Set("Content-Type", "video/mp4")
+		if download {
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filepath.Base(filePath)))
+		}
+		http.ServeFile(w, r, filePath)
+	}
+	mux.HandleFunc("POST /flights/{id}/timelapse", handleGenerateTimelapse)
+	mux.HandleFunc("GET /flights/{id}/media/timelapse/{filename}", handleServeTimelapse)
+	mux.HandleFunc("POST /telemetry/recordings/{jobId}/timelapse", handleGenerateTimelapse)
+	mux.HandleFunc("GET /telemetry/recordings/{jobId}/timelapse/{filename}", handleServeTimelapse)
 
 	// -------------------------------------------------------------------------
 	// Learned Cutting Physics Calibrations (keyed by material + tool signature)
@@ -611,6 +668,25 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			"operation": op,
 		})
 	})
+}
+
+func validTimelapseFilenameParam(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || filepath.Base(name) != name {
+		return false
+	}
+	low := strings.ToLower(name)
+	if !strings.HasPrefix(low, "timelapse_") || !strings.HasSuffix(low, ".mp4") {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func serveMediaFileContent(w http.ResponseWriter, r *http.Request, filePath, contentType string, download bool) {

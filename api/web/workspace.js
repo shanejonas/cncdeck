@@ -1,4 +1,5 @@
 import {jawReviewContents,liveIndication} from './workspace-indicate.js';
+import {sentenceCase} from './machining.js';
 import {createScene} from './workspace-scene.js';
 import {convertModel} from './workspace-models.js';
 import {fixtureControls,holdingControls} from './workspace-fixtures.js';
@@ -27,7 +28,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
   const machining = machine.capability === 'machining';
   const liveSweep = machining || machine.capability === 'fixed-jaw-indication';
   const simulator = machine.capability === 'simulator';
-  let aboveInsert=null, positionSeen=null, sweep=null, activeSweep=null, reading=null, inspectedPosition=null, readingProgress=false, releasedForJog=!!machine.released_for_jog;
+  let aboveInsert=null, positionSeen=null, sweep=null, activeSweep=null, reading=null, inspectedPosition=null, readingProgress=false, releasedForJog=!!machine.released_for_jog, loadingProbeTool=false;
   async function readIndication(){reading = await api('/workspace/jaws/indication/latest?vise_id='+encodeURIComponent(activeVise));}
   async function readJawPosition(){
     aboveInsert=null;positionSeen=null;
@@ -120,7 +121,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
           <button type="button" class="secondary" data-camcraft-dl="context">context.json</button>
         </div>`;
     }catch(e){
-      if(!disposed)pop.innerHTML=`<div class="ws-camcraft-head"><h3>Export to CamCraft</h3><button type="button" class="quiet ws-move-inspector-close" id="ws-camcraft-close">Close</button></div><p class="ws-problem">${esc(e.message||e)}</p>`;
+      if(!disposed)pop.innerHTML=`<div class="ws-camcraft-head"><h3>Export to CamCraft</h3><button type="button" class="quiet ws-move-inspector-close" id="ws-camcraft-close">Close</button></div><p class="ws-problem">${esc(sentenceCase(e.message||e))}</p>`;
     }
   }
   const cutSim=simulateMode ? mountCutSimInspector($('#ws-cutsim-mount'),{
@@ -218,11 +219,11 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     sweep=null;
     $('#ws-review-body').replaceChildren();
     $('#ws-sweep-status').textContent='';
-    $('#ws-review-error').textContent=message;
+    $('#ws-review-error').textContent=sentenceCase(message);
     $('#ws-review-error').hidden=false;
   }
   let view='perspective';
-  function error(e){$('.ws-error').textContent=e.message||String(e);$('.ws-error').hidden=false}
+  function error(e){$('.ws-error').textContent=sentenceCase(e?.message||String(e));$('.ws-error').hidden=false}
   let busy=false;const disabledDuringAction=new Map();
   function setupContent(s){const {revision,updated_at,...content}=s;return JSON.stringify(content,(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?Object.fromEntries(Object.entries(v).sort(([a],[b])=>a.localeCompare(b))):v);}
   function hasChanges(){return setupContent(setup)!==setupContent(saved);}
@@ -290,9 +291,12 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       html+=liveIndication(v,reading,releasedForJog,fixtureCatalog.smooth_insert.support_height_mm,setup.machine_from_plate?.yaw_degrees||0,aboveInsert,preparation,machining);
     }
     else if(['fixed','indicate','adjustable','planning'].includes(step))html+=v?fixtureControls(v,index,fixtureCatalog,mounts,picking,step,planningSize??setup.stock.size,stockPlaced(),locked,simulator):'<p>Add a jaw pair in Settings to begin.</p>';
-    if(step==='stock')html+=`<div class="ws-label">Dimensions (Machine X × Y × Z) · mm</div>${stockDimsFields()}${holdingControls(setup,contact,'stock')}${machining?'':`<details><summary>Material & manual placement</summary><label for="ws-material">Material</label><input id="ws-material" value="${esc(setup.stock.material)}"><label><input type="checkbox" id="ws-example" ${setup.stock.example?'checked':''}> Example stock</label>${triple('stock.pose.position')}${field('XY angle °','stock.pose.yaw_degrees','any','-360','360')}${field('Placement ± mm','stock.placement_uncertainty_mm','any','0','50')}</details>`}`;
+    const reseatCallout = (!setup.stock.removed_for_setup && fixedOK && !locked && setup.stock.holding.seat_state === 'needs-review')
+      ? `<div class="ws-problem" role="status"><p>Stock seating needs review against the mounted fixed jaw.</p><div class="actions"><button type="button" class="secondary" id="ws-reseat-stock">Re-seat stock &amp; fit adjustable jaw</button></div></div>`
+      : '';
+    if(step==='stock')html+=`${reseatCallout}<div class="ws-label">Dimensions (Machine X × Y × Z) · mm</div>${stockDimsFields()}${holdingControls(setup,contact,'stock')}${machining?'':`<details><summary>Material & manual placement</summary><label for="ws-material">Material</label><input id="ws-material" value="${esc(setup.stock.material)}"><label><input type="checkbox" id="ws-example" ${setup.stock.example?'checked':''}> Example stock</label>${triple('stock.pose.position')}${field('XY angle °','stock.pose.yaw_degrees','any','-360','360')}${field('Placement ± mm','stock.placement_uncertainty_mm','any','0','50')}</details>`}`;
     if(step==='check'){
-      html+=holdingControls(setup,contact,'check',simulator);
+      html+=reseatCallout+holdingControls(setup,contact,'check',simulator);
       if(machining && contact?.valid && stockPlaced()){
         html+=hasChanges()
           ? '<p>Save setup before locating stock.</p>'
@@ -347,7 +351,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       return '<p>Install the 3D Touch Probe (T999990) in the collet, then confirm to measure TLO.</p><button id="ws-confirm-probe-load">Confirm 3D Probe installed</button>';
     }
     if(liveSweep && r?.tool?.[0]!==999990){
-      return '<p>Fixed-jaw indication uses the 3D Touch Probe (T999990).</p><button id="ws-load-probe-tool">Load 3D Probe (T999990)</button>';
+      return `<p>Fixed-jaw indication uses the 3D Touch Probe (T999990).</p><button id="ws-load-probe-tool" ${loadingProbeTool?'disabled':''}>${loadingProbeTool?'Loading 3D Probe…':'Load 3D Probe (T999990)'}</button>`;
     }
     return '';
   }
@@ -404,7 +408,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       alternatives=await api('/workspace/jaws/search','POST',{setup,vise_id:activeVise,mode,stock_size:size});
       candidateCards();
       if(alternatives.candidates.length)showCandidate(alternatives.candidates[0]);
-    }catch(e){root.innerHTML=`<p role="alert" class="ws-problem">${esc(e.message||e)}</p>`;throw e}
+    }catch(e){root.innerHTML=`<p role="alert" class="ws-problem">${esc(sentenceCase(e.message||e))}</p>`;throw e}
     finally{root.setAttribute('aria-busy','false')}
   }
   function finishPicking(){picking=null;scene.pickHoles?.(null);$('.ws-view-label').textContent='PLATE COORDINATES';}
@@ -630,10 +634,53 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
         positionSeen=reviewed.approach?.start_machine_mm ?? reviewed.machine_starts_mm?.[0] ?? null;
       }catch(e){if(dialog.open && !disposed)reviewError(e.message)}
     }
-    if(b.id==='ws-load-probe-tool')action(async()=>{
-      await api('/machining/cutter','POST',{tool:999990,confirmed:true});
-      machineStatus=await api('/status');
+    if(b.id==='ws-reseat-stock')action(async()=>{
+      validateEditor();
+      if(hasChanges())await saveSetup();
+      const viseId=setup.stock.holding.vise_id||activeVise;
+      let nextSetup=null;
+      try{
+        const payload={size_mm:setup.stock.size,reseat:true};
+        if(Number.isFinite(setup.stock.holding.support_height_mm)){
+          payload.support_height_mm=setup.stock.holding.support_height_mm;
+        }
+        nextSetup=await api('/workspace/stock/update','POST',payload);
+      }catch(e){
+        if(e.status!==404)throw e;
+      }
+      if(nextSetup){
+        setup=nextSetup;
+        saved=clone(setup);
+      }else{
+        await saveJawAction('place-stock',viseId);
+      }
+      const v=setup.vises.find(x=>x.id===viseId);
+      if(v?.jaws?.adjustable?.mounted){
+        try{
+          const fitted=await api('/workspace/jaws/preview','POST',{setup,action:'fit-adjustable',vise_id:viseId});
+          if(!fitted.jaws.some(m=>m.mounted&&!m.valid)){
+            setup=await api('/workspace','PUT',fitted.setup);
+            saved=clone(setup);
+            mounts=fitted.jaws;
+            contact=fitted.contact;
+          }
+        }catch{ /* keep reseated stock even if adjustable jaw needs manual hole selection */ }
+      }
+      dirty=false;
+      await statuses();
+      changed();
       fields();
+    });
+    if(b.id==='ws-load-probe-tool')action(async()=>{
+      loadingProbeTool=true;
+      fields();
+      try{
+        await api('/machining/cutter','POST',{tool:999990,confirmed:true});
+        machineStatus=await api('/status');
+      }finally{
+        loadingProbeTool=false;
+        fields();
+      }
     });
     if(b.id==='ws-confirm-probe-load')action(async()=>{
       b.disabled=true;
@@ -677,7 +724,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
       else if(mode==='overhead' && dialog.open && !disposed)await openJawFlow('find');
       else dialog.close();
     });
-    if(['ws-stop-sweep','ws-halt-probe-tool'].includes(b.id))api('/control/halt','POST').then(()=>{$('#ws-sweep-status').textContent='Halt sent. Check the machine before recovery.';}).catch(e=>{$('#ws-review-error').textContent=e.message;$('#ws-review-error').hidden=false});
+    if(['ws-stop-sweep','ws-halt-probe-tool'].includes(b.id))api('/control/halt','POST').then(()=>{$('#ws-sweep-status').textContent='Halt sent. Check the machine before recovery.';}).catch(e=>{$('#ws-review-error').textContent=sentenceCase(e.message||e);$('#ws-review-error').hidden=false});
     if(b.dataset.facePlan||b.dataset.faceSim)action(async()=>{
       let draftSetup=setup;
       if(b.dataset.faceSim&&setup.stock.example&&!setup.stock.removed_for_setup){
@@ -750,7 +797,7 @@ export async function mountWorkspace(host,api,headers,hooks={}) {
     if(b.id==='ws-revert')action(async()=>{finishPicking();setup=await api('/workspace');saved=clone(setup);activeVise=setup.vises.some(v=>v.id===activeVise)?activeVise:setup.vises[0]?.id;changed();await loadPlate();await statuses();if(liveSweep && step==='indicate' && activeVise){await readIndication();fields()}});
     if(b.id==='ws-export')saveFile('cncdeck-workspace.json',setup);
     if(b.id==='ws-origin'){const p=setup.stock.pose,hx=setup.stock.size[0]/2,hy=setup.stock.size[1]/2;setup.work_origin={position:[p.position[0]-hx,p.position[1]-hy,p.position[2]+setup.stock.size[2]],yaw_degrees:0};fields();changed()}
-    if(b.id==='ws-add-vise'&&setup.vises.length<8){const v=clone(setup.vises[0]||{id:'',catalog_id:'smw-hobby-gen3-m6',pose:{position:[153,111,17.8],yaw_degrees:0},opening_mm:80,width_mm:128,support_height_mm:25.4,jaw_height_mm:4.57,base_depth_mm:50,visual:{model_id:'',offset:[0,0,0],rotation_degrees:[0,0,0]},jaws:{reference:{inset_from_ledge_mm:null,contact_height_mm:28.4,sample_span_mm:60,description:'Unverified insert geometry'},adjustable_inset_mm:null}});v.id='vise-'+Date.now();v.mounting=null;v.jaws.registration=null;v.jaws.registration_history=[];for(const kind of ['fixed','adjustable'])v.jaws[kind]={pose:{position:[153,kind==='fixed'?151:71,17.8],yaw_degrees:0},mounted:false,bolt_holes:['',''],pin_holes:['',''],slot_offset_mm:0,needs_physical_reposition:false};setup.vises.push(v);activeVise=v.id;action(()=>previewJaws());}
+    if(b.id==='ws-add-vise'&&setup.vises.length<8){const v=clone(setup.vises[0]||{id:'',catalog_id:'smw-hobby-gen3-m6',pose:{position:[153,111,17.8],yaw_degrees:0},opening_mm:80,width_mm:128,support_height_mm:25.4,jaw_height_mm:4.1275,base_depth_mm:50,visual:{model_id:'',offset:[0,0,0],rotation_degrees:[0,0,0]},jaws:{reference:{inset_from_ledge_mm:null,contact_height_mm:28.4,sample_span_mm:60,description:'Unverified insert geometry'},adjustable_inset_mm:null}});v.id='vise-'+Date.now();v.mounting=null;v.jaws.registration=null;v.jaws.registration_history=[];for(const kind of ['fixed','adjustable'])v.jaws[kind]={pose:{position:[153,kind==='fixed'?151:71,17.8],yaw_degrees:0},mounted:false,bolt_holes:['',''],pin_holes:['',''],slot_offset_mm:0,needs_physical_reposition:false};setup.vises.push(v);activeVise=v.id;action(()=>previewJaws());}
     if(b.dataset.removeVise!==undefined){const removed=setup.vises.splice(Number(b.dataset.removeVise),1)[0];if(picking?.startsWith(removed.id+':')){picking=null;scene.pickHoles?.(null)}activeVise=setup.vises[0]?.id;action(()=>previewJaws());}
     if(b.dataset.downloadModel)action(async()=>{await api('/workspace/models/download','POST',{catalog_id:b.dataset.downloadModel});await loadModels()});
     if(b.dataset.previewModel)action(async()=>{const m=models.find(m=>m.id===b.dataset.previewModel);$('.ws-view-label').textContent='CONVERTING LOCAL CAD…';const data=await convertModel(m,headers,api);if(m.id===fixtureCatalog.vise_source.sha256)scene.setViseModel?.(data);if(m.id===fixtureCatalog.smooth_insert.source.sha256)scene.setInsertModel?.(data);scene.showModel(data.meshes);$('.ws-legend').hidden=true;$('.ws-view-label').textContent='VENDOR / IMPORTED CAD · UNREGISTERED SOURCE GEOMETRY';$('.ws-scale').textContent=`Source extents: ${data.bounds.max.map((v,i)=>(v-data.bounds.min[i]).toFixed(2)).join(' × ')} mm`;await loadModels();$('.ws-stage').scrollIntoView({behavior:'instant',block:'start'});});

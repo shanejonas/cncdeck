@@ -829,3 +829,43 @@ func TestInspectOver1000ActionsNotTruncated(t *testing.T) {
 		t.Fatalf("expected final M5 preserved in Actions tail so spindle ends stopped; last action=%+v", r.Actions[len(r.Actions)-1])
 	}
 }
+
+func TestPerAxisFeedLimitVectorMath(t *testing.T) {
+	s := setup()
+	xLim := s.Limits["X"]
+	xLim.MaxFeed = ptr(3000)
+	s.Limits["X"] = xLim
+	yLim := s.Limits["Y"]
+	yLim.MaxFeed = ptr(3000)
+	s.Limits["Y"] = yLim
+	zLim := s.Limits["Z"]
+	zLim.MaxFeed = ptr(2000)
+	s.Limits["Z"] = zLim
+
+	// 3D ramp: X moves 100 mm while Z moves -1 mm at F2400 -> Z velocity is ~24 mm/min <= 2000.
+	rRamp, err := Inspect([]byte("G21 G90 G54\nG0 X0 Y0 Z0\nG1 X100 Y0 Z-1 F2400\n"), s)
+	if err != nil {
+		t.Fatalf("Inspect ramp: %v", err)
+	}
+	if hasIssue(rRamp, "feed_limit") {
+		t.Fatalf("expected 3D ramp Z component (~24 mm/min) to pass Z max=2000, got issues=%+v", rRamp.Issues)
+	}
+
+	// Pure vertical plunge at F2400 exceeds Z max=2000 -> must emit feed_limit.
+	rPlunge, err := Inspect([]byte("G21 G90 G54\nG0 X0 Y0 Z0\nG1 Z-10 F2400\n"), s)
+	if err != nil {
+		t.Fatalf("Inspect plunge: %v", err)
+	}
+	if !hasIssue(rPlunge, "feed_limit") {
+		t.Fatalf("expected pure Z plunge F2400 to trigger feed_limit for Z max=2000, got issues=%+v", rPlunge.Issues)
+	}
+
+	// Helical arc ramp: R=10 half-circle (~31.4 mm) with dZ=-0.5 at F2400 -> Z component ~38 mm/min <= 2000.
+	rHelix, err := Inspect([]byte("G21 G90 G54 G17\nG0 X10 Y0 Z0\nG3 X-10 Y0 Z-0.5 I-10 J0 F2400\n"), s)
+	if err != nil {
+		t.Fatalf("Inspect helix: %v", err)
+	}
+	if hasIssue(rHelix, "feed_limit") {
+		t.Fatalf("expected shallow helical ramp Z component to pass Z max=2000, got issues=%+v", rHelix.Issues)
+	}
+}

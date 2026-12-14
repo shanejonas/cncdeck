@@ -324,27 +324,27 @@ func TestProbingFaultMatrix(t *testing.T) {
 func TestSafetyInterlocksBlockMotion(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("OpenCover blocks arming and motion in simulation", func(t *testing.T) {
+	t.Run("OpenCover blocks cutting while allowing spindle-off probing and arming", func(t *testing.T) {
 		c := machine(t, simulator.Faults{OpenCover: true})
 		r, err := c.Readiness(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r.MotionAllowed || r.LidClosed == nil || *r.LidClosed {
-			t.Fatalf("expected MotionAllowed=false LidClosed=false with OpenCover, got %+v", r)
+		if r.CuttingAllowed || r.LidClosed == nil || *r.LidClosed {
+			t.Fatalf("expected CuttingAllowed=false LidClosed=false with OpenCover, got %+v", r)
 		}
-		if !slices.Contains(r.Blockers, "closed lid is unconfirmed") {
-			t.Fatalf("expected closed lid blocker, got %v", r.Blockers)
+		if !slices.Contains(r.Blockers, "Motion session is not armed.") {
+			t.Fatalf("expected unarmed blocker, got %v", r.Blockers)
 		}
-		if _, err := c.ArmMotion(ctx); err == nil {
-			t.Fatal("expected ArmMotion to fail with OpenCover=true")
+		if _, err := c.ArmMotion(ctx); err != nil {
+			t.Fatalf("expected ArmMotion to succeed for spindle-off moves with OpenCover=true, got %v", err)
 		}
-		minLim, maxLim := -200.0, 50.0
-		if _, err := c.Move(ctx, MoveSpec{
-			Axis: "X", Distance: -1, Feed: 100, Units: "mm", CoordinateFrame: "machine",
-			Minimum: &minLim, Maximum: &maxLim,
-		}, "open-cover-move"); err == nil {
-			t.Fatal("expected Move to fail with OpenCover=true")
+		rArmed, err := c.Readiness(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !rArmed.MotionAllowed || rArmed.CuttingAllowed {
+			t.Fatalf("expected MotionAllowed=true CuttingAllowed=false when armed with OpenCover, got %+v", rArmed)
 		}
 	})
 
@@ -357,7 +357,7 @@ func TestSafetyInterlocksBlockMotion(t *testing.T) {
 		if r.MotionAllowed || r.Diagnostic == nil || r.Diagnostic.EmergencyStop == nil || !*r.Diagnostic.EmergencyStop {
 			t.Fatalf("expected EmergencyStop active and MotionAllowed=false, got %+v", r)
 		}
-		if !slices.Contains(r.Blockers, "emergency-stop input must be clear") {
+		if !slices.Contains(r.Blockers, "Emergency-stop input must be clear.") {
 			t.Fatalf("expected E-stop blocker, got %v", r.Blockers)
 		}
 		if _, err := cSim.ArmMotion(ctx); err == nil {

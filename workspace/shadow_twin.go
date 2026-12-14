@@ -3,6 +3,8 @@ package workspace
 import (
 	"errors"
 	"math"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -17,6 +19,37 @@ const (
 	shadowAcousticDroopSigmaPct  = 3.5
 	shadowTachDroopSigmaPct      = 4.0
 )
+
+var nonG54WCSWordRe = regexp.MustCompile(`(?i)(?:^|\s)G5[5-9](?:\.[1-3])?(?:\s|$)`)
+
+func programUsesNonG54WCS(program []byte) bool {
+	lines := strings.Split(strings.ReplaceAll(string(program), "\r\n", "\n"), "\n")
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if semi := strings.IndexByte(line, ';'); semi >= 0 {
+			line = line[:semi]
+		}
+		for {
+			l := strings.IndexByte(line, '(')
+			if l < 0 {
+				break
+			}
+			r := strings.IndexByte(line[l:], ')')
+			if r < 0 {
+				line = line[:l]
+				break
+			}
+			line = line[:l] + " " + line[l+r+1:]
+		}
+		if nonG54WCSWordRe.MatchString(strings.TrimSpace(line)) {
+			return true
+		}
+	}
+	return false
+}
 
 // ShadowObservation is one live telemetry/acoustic frame fed into LiveShadowTwin.Observe.
 type ShadowObservation struct {
@@ -57,11 +90,13 @@ type ShadowStatus struct {
 type LiveShadowTwin struct {
 	mu sync.Mutex
 
-	jobID         string
-	fp            MachineFingerprint
-	mat           MaterialLimits
-	maxSpindlePWM float64
-	lineStats     map[int]MoveCutStat
+	jobID           string
+	fp              MachineFingerprint
+	mat             MaterialLimits
+	maxSpindlePWM   float64
+	lineStats       map[int]MoveCutStat
+	nonG54WCS       bool
+	stockUnverified bool
 
 	active            bool
 	lineNumber        int
@@ -78,6 +113,7 @@ type LiveShadowTwin struct {
 	samplesObserved   int
 	anomalyCount      int
 	reachedSpeed      bool
+	settledStreak     int
 	prevTargetRPM     float64
 }
 
@@ -114,14 +150,22 @@ func NewLiveShadowTwin(jobID string, setup Setup, program []byte, opts CutSimOpt
 		}
 	}
 
+	stockUnverified := setup.Stock.Example ||
+		setup.Stock.Uncertainty > 0.25 ||
+		setup.Stock.Holding.SeatState == "needs-review" ||
+		setup.Stock.Holding.Basis == "nominal-assumption" ||
+		setup.MachineFromPlate == nil
+
 	return &LiveShadowTwin{
-		jobID:         jobID,
-		fp:            normFP,
-		mat:           matLimits,
-		maxSpindlePWM: maxPWM,
-		lineStats:     lineStats,
-		active:        true,
-		status:        "idle",
+		jobID:           jobID,
+		fp:              normFP,
+		mat:             matLimits,
+		maxSpindlePWM:   maxPWM,
+		lineStats:       lineStats,
+		nonG54WCS:       programUsesNonG54WCS(program),
+		stockUnverified: stockUnverified,
+		active:          true,
+		status:          "idle",
 	}, nil
 }
 
@@ -236,6 +280,7 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 
 	if sample.State != "Run" {
 		t.reachedSpeed = false
+		t.settledStreak = 0
 		if sample.State == "Hold" {
 			t.active = true
 		} else {
@@ -248,22 +293,30 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 	t.active = true
 
 	// Gate anomaly scoring to active, driven spindle cutting samples past BLDC spin-up.
+	// Require 3 consecutive settled samples within ±3% of target RPM before latching reachedSpeed.
 	spindleDriven := sample.SpindlePWM == nil || (finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0.02)
 	if sample.SpindleRPM < 500 || !spindleDriven {
 		t.reachedSpeed = false
+		t.settledStreak = 0
 	} else {
 		if sample.TargetRPM > t.prevTargetRPM+100 {
 			t.reachedSpeed = false
+			t.settledStreak = 0
 		}
 		if sample.TargetRPM > 0 {
 			t.prevTargetRPM = sample.TargetRPM
 		}
-		nearTarget := sample.TargetRPM <= 0 || math.Abs(sample.SpindleRPM-sample.TargetRPM)/sample.TargetRPM <= 0.04
+		nearTarget := sample.TargetRPM <= 0 || math.Abs(sample.SpindleRPM-sample.TargetRPM)/sample.TargetRPM <= 0.03
 		// When SpindleLoadPct is nil while raw SpindlePWM is pegged near max_pwm during ramp-up,
 		// wait for telemetry to settle before scoring load divergence.
 		spinupPegged := sample.SpindleLoadPct == nil && sample.SpindlePWM != nil && *sample.SpindlePWM >= t.maxSpindlePWM-0.01
 		if nearTarget && !spinupPegged {
-			t.reachedSpeed = true
+			t.settledStreak++
+			if t.settledStreak >= shadowMinSustainedSamples {
+				t.reachedSpeed = true
+			}
+		} else {
+			t.settledStreak = 0
 		}
 	}
 	if sample.LineNumber <= 0 || sample.SpindleRPM < 1000 || !spindleDriven || !t.reachedSpeed {
@@ -307,14 +360,15 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 	// Compute instantaneous z-scores across spindle load, acoustic RPM bogging, and tach RPM droop.
 	// Positive load excess (chip packing / dull cutter) always scores at full sensitivity.
 	// Negative load deficit (broken tool / air cut) only scores when measured load drops near
-	// free-air idle (<= 3.5% while >= 20% was expected), so a sharp uncalibrated cutter taking
-	// real metal at e.g. 10% load instead of predicted 55% is not misclassified as a broken tool.
+	// free-air idle (<= 3.5% while >= 20% was expected), and is suppressed when expected load
+	// saturates >= 99% on stale/unverified stock or non-G54 WCS (such as multi-stage Op 2 passes).
+	allowAirCutAlert := !(expectedLoadPct >= 99.0 && (t.nonG54WCS || t.stockUnverified))
 	zLoad := 0.0
 	if hasLoad {
 		loadSigma := shadowLoadBaseSigmaPct + shadowLoadRelSigma*expectedLoadPct
 		if t.deltaLoadPct >= 0 {
 			zLoad = t.deltaLoadPct / loadSigma
-		} else if measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 {
+		} else if allowAirCutAlert && measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 {
 			zLoad = math.Abs(t.deltaLoadPct) / loadSigma
 		}
 	}
@@ -360,7 +414,7 @@ func (t *LiveShadowTwin) Observe(sample ShadowObservation) ShadowStatus {
 			t.anomalyReason = "acoustic_rpm_bogging"
 		case hasLoad && t.deltaLoadPct > 0 && zLoad >= shadowDivergentSigma:
 			t.anomalyReason = "unexpected_high_load_chip_pack_or_dull_tool"
-		case hasLoad && t.deltaLoadPct < 0 && measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 && zLoad >= shadowDivergentSigma:
+		case allowAirCutAlert && hasLoad && t.deltaLoadPct < 0 && measuredLoadPct <= 3.5 && expectedLoadPct >= 20.0 && zLoad >= shadowDivergentSigma:
 			t.anomalyReason = "unexpected_air_cut_broken_or_short_tool"
 		case zAcoustic >= 2.5 || zTach >= shadowDivergentSigma:
 			t.anomalyReason = "acoustic_rpm_bogging"

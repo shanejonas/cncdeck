@@ -260,6 +260,25 @@ func (s Server) workspaceRoutes(mux *http.ServeMux) {
 		v, e := s.Machine.SaveWorkspace(q)
 		respond(w, v, e)
 	})
+	mux.HandleFunc("POST /workspace/stock/update", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			SizeMM               []float64 `json:"size_mm"`
+			SupportHeightMM      *float64  `json:"support_height_mm"`
+			MeasuredStepHeightMM *float64  `json:"measured_step_height_mm"`
+			Reseat               bool      `json:"reseat"`
+		}
+		if e := decode(w, r, &q); e != nil {
+			respond(w, nil, e)
+			return
+		}
+		if len(q.SizeMM) != 3 {
+			respond(w, nil, errors.New("size_mm must be an array of 3 numbers [x, y, z]"))
+			return
+		}
+		size := workspace.Vec3{q.SizeMM[0], q.SizeMM[1], q.SizeMM[2]}
+		v, e := s.Machine.UpdateWorkspaceStock(size, q.SupportHeightMM, q.MeasuredStepHeightMM, q.Reseat)
+		respond(w, v, e)
+	})
 	mux.HandleFunc("GET /workspace/catalog", func(w http.ResponseWriter, r *http.Request) { respond(w, workspace.Catalog(), nil) })
 	mux.HandleFunc("GET /workspace/history", func(w http.ResponseWriter, r *http.Request) { v, e := s.Machine.WorkspaceHistory(); respond(w, v, e) })
 }

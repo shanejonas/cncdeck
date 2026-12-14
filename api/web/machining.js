@@ -3,6 +3,13 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 }[c]));
 export const xyz = values => values.map(v => v.toFixed(3)).join(', ') + '\u00a0mm';
 
+export function sentenceCase(value) {
+  const text = String(value ?? '').trim();
+  if (!text) return '';
+  if (/^[a-z]/.test(text)) return text[0].toUpperCase() + text.slice(1);
+  return text;
+}
+
 function formatDiameter(value) {
   const n = Number(value);
   if (!Number.isFinite(n)) return '—';

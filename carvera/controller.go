@@ -762,7 +762,8 @@ func (c *Controller) refreshWithTimeout(ctx context.Context, limit time.Duration
 	})
 	status := c.Status()
 	if err == nil && status.Report != nil && !status.Stale {
-		if sample, ok := SampleFromStatus(status, nil); ok {
+		extPtr := vacuumRuntimeFor(c).getLastEXT()
+		if sample, ok := SampleFromStatus(status, extPtr); ok {
 			c.RecordTelemetrySample(sample)
 		}
 	}
@@ -778,14 +779,17 @@ func (c *Controller) stateAllowsConsole(r *protocol.Report) bool {
 	}
 	// Carvera Air reports State="Run" when the spindle is turned on via MDI
 	// even with no motion or SD job active. Allow owner-initiated MDI inspection
-	// (e.g. RunMDI sending M3/M5) only when stationary and not running an SD job.
+	// (e.g. RunMDI sending M3/M5) only when no tool change or SD job is active,
+	// axes are stationary, and the spindle is actively spinning.
 	if r.State == "Run" && len(c.owner) > 0 {
 		c.mu.Lock()
 		playing := c.jobPlaying
+		toolChanging := c.toolChangeRunning
 		c.mu.Unlock()
 		feedMoving := len(r.Feed) > 0 && r.Feed[0] > 0
 		sdPlaying := len(r.Progress) >= 4 && r.Progress[3] == 1
-		if !playing && !feedMoving && !sdPlaying {
+		spindleRunning := len(r.Spindle) > 0 && r.Spindle[0] > 0
+		if !toolChanging && !playing && !feedMoving && !sdPlaying && spindleRunning {
 			return true
 		}
 	}

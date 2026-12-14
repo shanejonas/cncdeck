@@ -488,3 +488,110 @@ func TestEnsureSpindleFilteredAudioCachingAndInvalidation(t *testing.T) {
 		t.Fatalf("expected cache regeneration after raw WAV ModTime increased")
 	}
 }
+
+func TestShadowDivergenceCooldownAcrossFlappingAndAcousticConfidenceGate(t *testing.T) {
+	c, err := Open(context.Background(), Config{
+		Database:     filepath.Join(t.TempDir(), "state.db"),
+		PollInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer c.Close()
+
+	prog := []byte("G21 G90 G54\nM3 S12000\nG0 Z10\nG0 X20 Y20\nG1 Z-1.0 F120\nG1 X50 Y20 F400\nG0 Z10\nM5\n")
+	op, err := c.Prepare(context.Background(), "flap_test.nc", prog, "flap-key-1")
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	var jobID, jobSHA string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, rErr := c.Record(op.ID)
+		if rErr == nil && rec.State == "completed" {
+			jobID = rec.JobID
+			if jobRec, jErr := c.Record(jobID); jErr == nil {
+				jobSHA = jobRec.SHA256
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	c.BeginFlightRecordingWithContext(jobID, "flap_test.nc", jobSHA, "aluminum_6061", nil)
+	defer func() { _, _ = c.FinishFlightRecording(jobID) }()
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := c.ShadowStatus(); st.Active && st.JobID == jobID {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Verify latestAcousticRPM rejects low-confidence RPM and non-cutting rapid/retract samples.
+	c.audio.mu.Lock()
+	c.audio.running = true
+	c.audio.acousticRPM = 8200
+	c.audio.acousticRPMConfident = false
+	c.audio.mu.Unlock()
+	if got := c.latestAcousticRPM(TelemetrySample{State: "Run", SpindleRPM: 12000, FeedMMMin: 400}); got != 0 {
+		t.Fatalf("expected low-confidence acoustic RPM gated to 0, got %.0f", got)
+	}
+	c.audio.mu.Lock()
+	c.audio.acousticRPMConfident = true
+	c.audio.mu.Unlock()
+	if got := c.latestAcousticRPM(TelemetrySample{State: "Run", SpindleRPM: 12000, FeedMMMin: 0}); got != 0 {
+		t.Fatalf("expected rapid/retract (FeedMMMin=0) acoustic RPM gated to 0, got %.0f", got)
+	}
+	if got := c.latestAcousticRPM(TelemetrySample{State: "Run", SpindleRPM: 12000, FeedMMMin: 400}); got != 8200 {
+		t.Fatalf("expected high-confidence cutting acoustic RPM=8200, got %.0f", got)
+	}
+	c.audio.mu.Lock()
+	c.audio.running = false
+	c.audio.mu.Unlock()
+
+	// Warm up baseline, then flap divergent -> in_sync -> divergent within 5 s (< 15 s cooldown).
+	t0 := time.Now().UTC().Add(-60 * time.Second)
+	lowPWM := 0.69
+	highPWM := 0.895
+	for i := 0; i < 4; i++ {
+		p := lowPWM
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(time.Duration(i) * time.Second), State: "Run", LineNumber: 5,
+			SpindleRPM: 12000, TargetRPM: 12000, SpindlePWM: &p, FeedMMMin: 120, FeedOverridePct: 100,
+		})
+	}
+	// First divergent burst at t=5..7s -> fires alert #1.
+	for i := 0; i < 3; i++ {
+		p := highPWM
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(time.Duration(5+i) * time.Second), State: "Run", LineNumber: 6,
+			SpindleRPM: 12000, TargetRPM: 12000, SpindlePWM: &p, FeedMMMin: 400, FeedOverridePct: 100,
+		})
+	}
+	// Dip back to calm at t=8..9s (flaps status off "divergent"), then divergent again at t=10..12s (< 15 s cooldown!).
+	for i := 0; i < 2; i++ {
+		p := lowPWM
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(time.Duration(8+i) * time.Second), State: "Run", LineNumber: 6,
+			SpindleRPM: 12000, TargetRPM: 12000, SpindlePWM: &p, FeedMMMin: 400, FeedOverridePct: 100,
+		})
+	}
+	for i := 0; i < 3; i++ {
+		p := highPWM
+		c.RecordTelemetrySample(TelemetrySample{
+			At: t0.Add(time.Duration(10+i) * time.Second), State: "Run", LineNumber: 6,
+			SpindleRPM: 12000, TargetRPM: 12000, SpindlePWM: &p, FeedMMMin: 400, FeedOverridePct: 100,
+		})
+	}
+
+	shadowAlerts := 0
+	for _, a := range c.RecentWatchdogAlerts() {
+		if a.Code == "shadow_divergence" {
+			shadowAlerts++
+		}
+	}
+	if shadowAlerts != 1 {
+		t.Fatalf("expected 15s cooldown to suppress flapped shadow_divergence alert, got %d", shadowAlerts)
+	}
+}

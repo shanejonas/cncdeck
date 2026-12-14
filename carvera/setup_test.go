@@ -281,8 +281,14 @@ func TestProfilePersistenceAndChangedConfiguration(t *testing.T) {
 		t.Fatal("verification lost on restart", e)
 	}
 	s.SetFaults(simulator.Faults{OpenCover: true})
-	pf, e := c.Preflight(context.Background(), []byte("G21 G90 G54 G0 X-1"))
-	if e != nil || !strings.Contains(strings.Join(pf.Problems, " "), "cover is open") {
+	// Spindle-off program should not be blocked by open lid in preflight.
+	pfNoSpindle, e := c.Preflight(context.Background(), []byte("G21 G90 G54 G0 X-1"))
+	if e != nil || strings.Contains(strings.Join(pfNoSpindle.Problems, " "), "lid is open") {
+		t.Fatal(pfNoSpindle, e)
+	}
+	// Spindle-on program must flag the open enclosure lid.
+	pf, e := c.Preflight(context.Background(), []byte("G21 G90 G54\nM3 S10000\nG0 X-1\nM5\n"))
+	if e != nil || !strings.Contains(strings.Join(pf.Problems, " "), "Enclosure lid is open") {
 		t.Fatal(pf, e)
 	}
 	s.SetFaults(simulator.Faults{ConfigText: "wifi.password changed-secret\nsoft_endstop.x_min -290\nsoft_endstop.x_max 0\n"})

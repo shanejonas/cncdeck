@@ -65,6 +65,8 @@ type Vise struct {
 	Opening       float64   `json:"opening_mm"`
 	Width         float64   `json:"width_mm"`
 	SupportHeight float64   `json:"support_height_mm"`
+	// JawHeight is the clamping-face step height above the built-in parallels
+	// (4.1275 mm nominal for SMW S1822 smooth inserts).
 	JawHeight     float64   `json:"jaw_height_mm"`
 	BaseDepth     float64   `json:"base_depth_mm"`
 	Visual        Visual    `json:"visual"`
@@ -108,7 +110,7 @@ func Catalog() []CatalogItem {
 	}
 }
 func Default() Setup {
-	s := Migrate(Setup{Schema: 2, Name: "SMW · Carvera Air", Units: "mm", Plate: Plate{HoleMapID: Fixtures().ID, CatalogID: "smw-air-m6", Size: Vec3{306, 222, 17.8}, Pitch: 20}, Vises: []Vise{{ID: "vise-1", CatalogID: "smw-hobby-gen3-m6", Pose: Pose{Position: Vec3{153, 111, 17.8}}, Opening: 80, Width: 128, SupportHeight: 25.4, JawHeight: 4.57, BaseDepth: 50}}, Stock: Stock{Size: Vec3{120, 80, 20}, Pose: Pose{Position: Vec3{153, 111, 43.2}}, Material: "Aluminum · example", Uncertainty: 2, SupportZ: 43.2, Example: true}, WorkOrigin: Pose{Position: Vec3{93, 71, 63.2}}, Probe: ProbeProfile{Kind: "xyz", Label: "3D Touch Probe (T999990)", TipDiameter: 2, StemDiameter: 2, StemLength: 22, BodyDiameter: 30, BodyLength: 35}})
+	s := Migrate(Setup{Schema: 2, Name: "SMW · Carvera Air", Units: "mm", Plate: Plate{HoleMapID: Fixtures().ID, CatalogID: "smw-air-m6", Size: Vec3{306, 222, 17.78}, Pitch: 20}, Vises: []Vise{{ID: "vise-1", CatalogID: "smw-hobby-gen3-m6", Pose: Pose{Position: Vec3{153, 111, 17.78}}, Opening: 80, Width: 128, SupportHeight: 25.4, JawHeight: SmoothInsert().ContactHeight, BaseDepth: 50}}, Stock: Stock{Size: Vec3{120, 80, 20}, Pose: Pose{Position: Vec3{153, 111, 43.2}}, Material: "Aluminum · example", Uncertainty: 2, SupportZ: 43.2, Example: true}, WorkOrigin: Pose{Position: Vec3{93, 71, 63.2}}, Probe: ProbeProfile{Kind: "xyz", Label: "3D Touch Probe (T999990)", TipDiameter: 2, StemDiameter: 2, StemLength: 22, BodyDiameter: 30, BodyLength: 35}})
 	useSmoothInserts(&s.Vises[0])
 	return s
 }
@@ -147,7 +149,7 @@ func NormalizeStockOrientation(s *Setup) {
 	if h.ViseID != "" {
 		if v, err := findVise(s, h.ViseID); err == nil && v.Jaws != nil {
 			vise = v
-			placementMatched = h.PlacementKey != "" && h.PlacementKey == placementKey(*s, *v)
+			placementMatched = h.PlacementKey != "" && (h.PlacementKey == placementKey(*s, *v) || h.PlacementKey == legacyPlacementKey(*s, *v))
 			checkMatched = h.CheckKey != "" && h.CheckKey == StockKey(*s)
 		}
 	}

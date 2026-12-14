@@ -44,8 +44,8 @@ type DiagnosticItem struct {
 
 var defaultSuggestedActions = map[string]string{
 	DiagNotHomed:             "Run XYZ homing ($H) before starting motion.",
-	DiagLidOpen:              "Close the enclosure lid before starting motion.",
-	DiagLidUnverified:        "Complete the operator cover input check in Setup to verify lid polarity.",
+	DiagLidOpen:              "Close the enclosure lid before starting the spindle or cutting.",
+	DiagLidUnverified:        "Complete the operator cover input check in System → Physical input commissioning to verify lid polarity.",
 	DiagSpindleActive:        "Wait for the spindle to stop and verify 0 RPM before continuing.",
 	DiagLaserActive:          "Turn off the laser output before continuing.",
 	DiagEstopActive:          "Release the emergency-stop button and clear the alarm.",
@@ -120,78 +120,78 @@ func BlockerNotHomed(message string) DiagnosticItem {
 }
 
 func BlockerLidOpen(message string) DiagnosticItem {
-	return NewBlocker(DiagLidOpen, diagMessage(message, "enclosure lid is open"), "")
+	return NewBlocker(DiagLidOpen, diagMessage(message, "Enclosure lid is open."), "")
 }
 
 func BlockerLidUnverified(message string) DiagnosticItem {
-	return NewBlocker(DiagLidUnverified, diagMessage(message, "cover input polarity is unverified; lid position is unknown"), "")
+	return NewBlocker(DiagLidUnverified, diagMessage(message, "Cover input polarity is unverified; lid position is unknown."), "")
 }
 
 func WarningLidUnverified(message string) DiagnosticItem {
-	return NewWarning(DiagLidUnverified, diagMessage(message, "cover input polarity is unverified; lid position is unknown"), "")
+	return NewWarning(DiagLidUnverified, diagMessage(message, "Cover input polarity is unverified; lid position is unknown."), "")
 }
 
 func BlockerSpindleActive(message string) DiagnosticItem {
-	return NewBlocker(DiagSpindleActive, diagMessage(message, "spindle is active or zero speed is unconfirmed"), "")
+	return NewBlocker(DiagSpindleActive, diagMessage(message, "Spindle is active or zero speed is unconfirmed."), "")
 }
 
 func BlockerLaserActive(message string) DiagnosticItem {
-	return NewBlocker(DiagLaserActive, diagMessage(message, "laser output is active or unconfirmed off"), "")
+	return NewBlocker(DiagLaserActive, diagMessage(message, "Laser output is active or unconfirmed off."), "")
 }
 
 func BlockerEstopActive(message string) DiagnosticItem {
-	return NewBlocker(DiagEstopActive, diagMessage(message, "emergency-stop input must be clear"), "")
+	return NewBlocker(DiagEstopActive, diagMessage(message, "Emergency-stop input must be clear."), "")
 }
 
 func BlockerProbeTriggered(message string) DiagnosticItem {
-	return NewBlocker(DiagProbeTriggered, diagMessage(message, "probe input is triggered or unknown"), "")
+	return NewBlocker(DiagProbeTriggered, diagMessage(message, "Probe input is triggered or unknown."), "")
 }
 
 func BlockerSetterTriggered(message string) DiagnosticItem {
-	return NewBlocker(DiagSetterTriggered, diagMessage(message, "tool-setter input is triggered or unknown"), "")
+	return NewBlocker(DiagSetterTriggered, diagMessage(message, "Tool-setter input is triggered or unknown."), "")
 }
 
 func BlockerDisconnected(message string) DiagnosticItem {
-	return NewBlocker(DiagDisconnected, diagMessage(message, "machine connection is offline"), "")
+	return NewBlocker(DiagDisconnected, diagMessage(message, "Machine connection is offline."), "")
 }
 
 func BlockerStaleStatus(message string) DiagnosticItem {
-	return NewBlocker(DiagStaleStatus, diagMessage(message, "fresh connection status required"), "")
+	return NewBlocker(DiagStaleStatus, diagMessage(message, "Fresh connection status required."), "")
 }
 
 func BlockerNotIdle(message string) DiagnosticItem {
-	return NewBlocker(DiagNotIdle, diagMessage(message, "machine must be Idle"), "")
+	return NewBlocker(DiagNotIdle, diagMessage(message, "Machine must be Idle."), "")
 }
 
 func BlockerUnsupportedFirmware(message string) DiagnosticItem {
-	return NewBlocker(DiagUnsupportedFirmware, diagMessage(message, "unsupported firmware or model"), "")
+	return NewBlocker(DiagUnsupportedFirmware, diagMessage(message, "Unsupported firmware or model."), "")
 }
 
 func BlockerIdentityChanged(message string) DiagnosticItem {
-	return NewBlocker(DiagIdentityChanged, diagMessage(message, "machine identity or firmware changed; restart and inspect again"), "")
+	return NewBlocker(DiagIdentityChanged, diagMessage(message, "Machine identity or firmware changed; restart and inspect again."), "")
 }
 
 func BlockerNotArmed(message string) DiagnosticItem {
-	return NewBlocker(DiagNotArmed, diagMessage(message, "motion session is not armed"), "")
+	return NewBlocker(DiagNotArmed, diagMessage(message, "Motion session is not armed."), "")
 }
 
 func BlockerCapabilityRestricted(message string) DiagnosticItem {
-	return NewBlocker(DiagCapabilityRestricted, diagMessage(message, "operation is disabled for the current capability"), "")
+	return NewBlocker(DiagCapabilityRestricted, diagMessage(message, "Operation is disabled for the current capability."), "")
 }
 
 func BlockerTLOMismatch(message string) DiagnosticItem {
-	return NewBlocker(DiagTLOMismatch, diagMessage(message, "tool length offset reports disagree or do not match expected value"), "")
+	return NewBlocker(DiagTLOMismatch, diagMessage(message, "Tool length offset reports disagree or do not match expected value."), "")
 }
 
 func BlockerFixtureOverlap(message string, line int, coordinates []float64) DiagnosticItem {
-	d := NewBlocker(DiagFixtureOverlap, diagMessage(message, "toolpath overlaps modeled fixture geometry"), "")
+	d := NewBlocker(DiagFixtureOverlap, diagMessage(message, "Toolpath overlaps modeled fixture geometry."), "")
 	d.Line = line
 	d.Coordinates = copyCoords(coordinates)
 	return d
 }
 
 func BlockerRapidIntoStock(message string, line int, coordinates []float64) DiagnosticItem {
-	d := NewBlocker(DiagRapidIntoStock, diagMessage(message, "rapid move intersects stock envelope"), "")
+	d := NewBlocker(DiagRapidIntoStock, diagMessage(message, "Rapid move intersects stock envelope."), "")
 	d.Line = line
 	d.Coordinates = copyCoords(coordinates)
 	return d
