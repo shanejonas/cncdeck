@@ -1080,6 +1080,7 @@ func (c *Controller) Control(ctx context.Context, action string) (map[string]any
 		c.sequenceStop = make(chan struct{})
 		c.armedGeneration = 0
 		c.mu.Unlock()
+		c.downgradeAutonomousOnFault("emergency halt issued")
 	}
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()

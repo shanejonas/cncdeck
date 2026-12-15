@@ -40,6 +40,8 @@
       </div>
       <div class="top-actions">
         <button id="topbar-approvals-btn" type="button" class="secondary topbar-approval-btn" data-action="open-approval-drawer" hidden>Approvals (<span id="topbar-approvals-count">0</span>)</button>
+        <button id="agent-activity-btn" type="button" class="secondary topbar-agent-activity" data-action="open-agent-activity" hidden><span class="agent-act-dot" aria-hidden="true"></span><span id="agent-activity-label">Agent activity</span></button>
+        <button id="agent-follow-btn" type="button" class="secondary topbar-follow-btn" data-action="toggle-agent-follow" aria-pressed="false" title="Automatically follow physical agent actions across tabs (pauses if you navigate away)">Follow</button>
         <a id="autonomy-pill" class="badge neutral autonomy-pill" href="#agent" hidden></a>
         <span id="state-badge" class="badge neutral">Connecting…</span>
         <button id="refresh" class="secondary">Refresh</button>
@@ -62,6 +64,16 @@
     <div id="approval-drawer-body"></div>
     <div class="actions">
       <a class="button secondary" href="#agent" id="approval-drawer-all">Open Agent &amp; approvals</a>
+    </div>
+  </dialog>
+  <dialog id="agent-activity-drawer" class="approval-drawer agent-activity-drawer" aria-labelledby="agent-activity-drawer-title">
+    <div class="panel-head">
+      <h2 id="agent-activity-drawer-title" tabindex="-1">Recent agent activity</h2>
+      <button type="button" class="secondary" id="agent-activity-drawer-close">Close</button>
+    </div>
+    <div id="agent-activity-drawer-body"></div>
+    <div class="actions">
+      <a class="button secondary" href="#agent" id="agent-activity-drawer-all">Open Agent &amp; approvals</a>
     </div>
   </dialog>
   <dialog id="job-review-dialog" aria-labelledby="job-review-title">

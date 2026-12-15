@@ -30,6 +30,12 @@ export const AUTONOMY_TIERS = [
     detail: 'Agents may execute reviewed probes, WCS origin updates, and reviewed jobs. Tool changes and firmware remain operator-approved.',
   },
   {
+    id: 'autonomous',
+    label: 'Autonomous',
+    short: 'Live hardware',
+    detail: 'Agents may execute probing, WCS updates, tool-change staging, Digital-Twin-checked jobs, overrides, and MDI on live hardware without approval prompts. Physical tool swaps and firmware remain human-gated, and any alarm, halt, or disconnect automatically drops back to Supervised Run.',
+  },
+  {
     id: 'autonomous_sim',
     label: 'Autonomous Sim',
     short: 'Simulator only',
@@ -94,6 +100,13 @@ export function approvalDrawerBody(approvals, date, pendingAction = null) {
   return `<div class="approval-list">${pending.map(p => pendingCard(p, date, pendingAction)).join('')}</div>`;
 }
 
+function autonomyBadgeClass(level) {
+  if (level === 'observe') return 'neutral';
+  if (level === 'propose') return 'warn';
+  if (level === 'autonomous') return 'bad';
+  return '';
+}
+
 export function updateAutonomyPill(policy) {
   const pill = document.getElementById('autonomy-pill');
   if (!pill) return;
@@ -103,7 +116,100 @@ export function updateAutonomyPill(policy) {
   }
   pill.hidden = false;
   pill.textContent = `Agent: ${autonomyLevelLabel(policy.level)}`;
-  pill.className = `badge autonomy-pill ${policy.level === 'observe' ? 'neutral' : policy.level === 'propose' ? 'warn' : ''}`;
+  pill.className = `badge autonomy-pill ${autonomyBadgeClass(policy.level)}`.trim();
+}
+
+function activityStatusBadge(status) {
+  if (status === 'running') return ['Running', 'warn'];
+  if (status === 'waiting_human') return ['Waiting', 'warn'];
+  if (status === 'error') return ['Error', 'bad'];
+  return ['Done', ''];
+}
+
+function routeDisplayLabel(route) {
+  if (!route) return '';
+  if (route.startsWith('#setup')) return 'Setup';
+  if (route.startsWith('#prepare')) return 'Prepare';
+  if (route.startsWith('#run')) return 'Run';
+  if (route.startsWith('#tools')) return 'Tools';
+  if (route.startsWith('#inspect')) return 'Inspect';
+  if (route.startsWith('#pendant')) return 'Pendant';
+  if (route.startsWith('#agent')) return 'Agent';
+  if (route.startsWith('#system')) return 'System';
+  return 'View';
+}
+
+function formatDurationMs(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  const sec = ms / 1000;
+  if (sec < 60) return `${sec.toFixed(1)} s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${mins}m ${rem}s`;
+}
+
+export function updateAgentActivityPill(actions) {
+  const btn = document.getElementById('agent-activity-btn');
+  const label = document.getElementById('agent-activity-label');
+  if (!btn || !label) return;
+  const list = Array.isArray(actions) ? actions : [];
+  if (!list.length) {
+    btn.hidden = true;
+    btn.classList.remove('is-running', 'is-waiting', 'is-error');
+    return;
+  }
+  const active = list.find(a => a.status === 'running') || list.find(a => a.status === 'waiting_human') || list[0];
+  btn.hidden = false;
+  btn.classList.toggle('is-running', active.status === 'running');
+  btn.classList.toggle('is-waiting', active.status === 'waiting_human');
+  btn.classList.toggle('is-error', active.status === 'error');
+  const prefix = active.status === 'waiting_human' ? 'Waiting: ' : active.status === 'error' ? 'Error: ' : '';
+  label.textContent = `${prefix}${active.summary || active.tool || 'Agent activity'}`;
+  btn.title = `${active.summary || active.tool} (${active.status}) — click to view recent agent activity`;
+}
+
+function activityRowMarkup(act, timeFmt, compact = false) {
+  const [stLabel, stCls] = activityStatusBadge(act.status);
+  const dur = formatDurationMs(act.duration_ms);
+  const metaParts = [act.tool, dur, timeFmt ? timeFmt(act.started_at) : ''].filter(Boolean);
+  const jumpBtn = act.target_route
+    ? `<button type="button" class="secondary agent-act-jump" data-action="jump-agent-route" data-route="${esc(act.target_route)}">${esc(routeDisplayLabel(act.target_route))} →</button>`
+    : '';
+  return `<li class="agent-act-item${act.status === 'running' ? ' is-running' : ''}${compact ? ' compact' : ''}">
+    <div class="agent-act-main">
+      <div class="agent-act-head">
+        <span class="badge ${stCls}">${esc(stLabel)}</span>
+        <strong class="agent-act-summary">${esc(act.summary || act.tool)}</strong>
+      </div>
+      <div class="agent-act-meta mono">${esc(metaParts.join(' · '))}</div>
+      ${act.error ? `<div class="job-error">${esc(sentenceCase(act.error))}</div>` : ''}
+    </div>
+    ${jumpBtn ? `<div class="agent-act-actions">${jumpBtn}</div>` : ''}
+  </li>`;
+}
+
+export function agentActivityDrawerBody(actions, timeFmt) {
+  const list = (Array.isArray(actions) ? actions : []).slice(0, 20);
+  if (!list.length) {
+    return '<div class="empty"><strong>No recent agent actions</strong>MCP actions executed by connected assistants appear here in real time.</div>';
+  }
+  return `<ul class="agent-activity-list">${list.map(a => activityRowMarkup(a, timeFmt, true)).join('')}</ul>`;
+}
+
+function agentActivityPanel(actions, timeFmt) {
+  const list = (Array.isArray(actions) ? actions : []).slice(0, 30);
+  const running = list.filter(a => a.status === 'running').length;
+  const body = list.length
+    ? `<ul class="agent-activity-list agent-activity-panel-list">${list.map(a => activityRowMarkup(a, timeFmt, false)).join('')}</ul>`
+    : '<div class="empty"><strong>No agent activity yet</strong>Live probing, tool changes, simulations, and job runs triggered over MCP appear here.</div>';
+  return `<section class="panel agent-activity-panel" id="agent-activity-panel">
+    <div class="panel-head">
+      <h2>Recent agent activity</h2>
+      <span class="badge ${running ? 'warn' : 'neutral'}">${running ? `${running} running` : `${list.length} recorded`}</span>
+    </div>
+    ${body}
+  </section>`;
 }
 
 function autonomyCard(policy, status, date) {
@@ -136,14 +242,14 @@ function autonomyCard(policy, status, date) {
   return `<section class="panel agent-autonomy">
     <div class="panel-head">
       <h2>Autonomy policy</h2>
-      <span class="badge ${current === 'observe' ? 'neutral' : current === 'propose' ? 'warn' : ''}">${esc(autonomyLevelLabel(current))}</span>
+      <span class="badge ${autonomyBadgeClass(current)}">${esc(autonomyLevelLabel(current))}</span>
     </div>
     <form id="autonomy-form">
       <div class="autonomy-tiers" role="radiogroup" aria-label="Autonomy level">${tiers}</div>
       <div class="form-grid autonomy-options">
         <div>
           <label for="autonomy-max-jog">Max agent jog step (mm)</label>
-          <input id="autonomy-max-jog" name="max_agent_jog_mm" type="number" min="0" max="50" step="0.5" value="${esc(maxJog)}" required>
+          <input id="autonomy-max-jog" name="max_agent_jog_mm" type="number" min="0.1" max="25" step="0.1" value="${esc(maxJog)}" required>
         </div>
         <div class="autonomy-toggles">
           <label class="inline-check"><input id="autonomy-allow-override" name="allow_feed_override" type="checkbox" ${allowOverride ? 'checked' : ''}><span>Allow feed &amp; spindle overrides</span></label>
@@ -292,10 +398,11 @@ function mcpConnectionCard() {
   </section>`;
 }
 
-export function agenticView(state, {date}) {
+export function agenticView(state, {date, time}) {
   return `<div class="agentic-console">
     ${pendingInbox(state.approvals, date, state.pendingAction)}
     ${autonomyCard(state.autonomy, state.status, date)}
+    ${agentActivityPanel(state.agentActivity, time)}
     ${mcpConnectionCard()}
     ${historyPanel(state.approvals, date)}
   </div>`;

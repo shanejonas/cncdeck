@@ -25,3 +25,8 @@ nav a .nav-badge{background:#ff8a36!important;color:#211006!important}
 .pendant-step-pill input:checked + span{background:#2c1d13!important;border-color:#ff8a36!important;color:#ffbc88!important}
 .vac-on-badge{background:#342012!important;border-color:#ff8a36!important;color:#ffad70!important}
 #flight-media-op-select{background:#1b1b1f!important;border-color:#4b4b52!important;color:#f3f0eb!important}#flight-media-op-select:hover{border-color:#ff8a36!important;background:#222227!important}
+dialog,.approval-drawer{background:#171719!important;color:#f3f0eb!important;border-color:#363639!important}
+.agent-act-item{background:#111113!important;border-color:#363639!important}.agent-act-item.is-running{border-color:#65532d!important}
+button.topbar-follow-btn.is-following{background:#12251d!important;border-color:#266047!important;color:#64e3a4!important}button.topbar-follow-btn.is-following:hover:not(:disabled){background:#183126!important}
+button.topbar-follow-btn.is-paused,button.topbar-agent-activity.is-running,button.topbar-agent-activity.is-waiting,button.topbar-approval-btn{background:#282216!important;border-color:#65532d!important;color:#edc46a!important}button.topbar-follow-btn.is-paused:hover:not(:disabled),button.topbar-agent-activity.is-running:hover:not(:disabled),button.topbar-agent-activity.is-waiting:hover:not(:disabled),button.topbar-approval-btn:hover:not(:disabled){background:#342c1c!important}
+button.topbar-agent-activity.is-error{background:#341d1b!important;border-color:#68332e!important;color:#ff8480!important}button.topbar-agent-activity.is-error:hover:not(:disabled){background:#422522!important}

@@ -430,7 +430,8 @@
       "selector": "#autonomy-form",
       "capabilities": [
         "configure_mcp_autonomy",
-        "review_agent_approvals"
+        "review_agent_approvals",
+        "inspect_agent_activity"
       ],
       "forms": ["autonomy-form"],
       "actions": [
@@ -456,9 +457,17 @@
           "clicks": 1,
           "confirmations": 0,
           "handler_id": "reject-proposal"
+        },
+        {
+          "id": "jump_agent_route",
+          "label": "Jump to agent action view",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "jump-agent-route"
         }
       ],
-      "edges": ["pendant"]
+      "edges": ["pendant", "setup.probe", "prepare.sim", "run", "tools.crib", "inspect.sheets"]
     },
     "system.profile": {
       "label": "System · Profile & backups",
@@ -534,10 +543,29 @@
       "capabilities": [
         "auth_token_login",
         "global_run_bar_control",
-        "global_approval_drawer"
+        "global_approval_drawer",
+        "global_agent_activity_drawer",
+        "follow_agent_activity"
       ],
       "forms": ["login-form", "machine-tool-form", "job-restart-form"],
-      "actions": [],
+      "actions": [
+        {
+          "id": "toggle_agent_follow",
+          "label": "Follow",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "toggle-agent-follow"
+        },
+        {
+          "id": "open_agent_activity",
+          "label": "Agent activity",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "open-agent-activity"
+        }
+      ],
       "edges": ["pendant", "run", "agent"]
     }
   },
@@ -607,7 +635,8 @@
     "sim-inject": "api/web/app.js",
     "sim-power-cycle": "api/web/app.js",
     "delete-job": "api/web/jobs.js",
-    "dismiss-cutter-error": "api/web/jobs.js"
+    "dismiss-cutter-error": "api/web/jobs.js",
+    "jump-agent-route": "api/web/agentic.js"
   },
   "global_shared_actions": [
     "halt-machining",
@@ -619,6 +648,8 @@
     "pendant-hold",
     "pendant-resume",
     "open-approval-drawer",
+    "open-agent-activity",
+    "toggle-agent-follow",
     "approve-proposal",
     "reject-proposal",
     "select-machine-tool",

@@ -20,6 +20,7 @@ const (
 	AutonomyPropose         AutonomyLevel = "propose"
 	AutonomySupervisedProbe AutonomyLevel = "supervised_probe"
 	AutonomySupervisedRun   AutonomyLevel = "supervised_run"
+	AutonomyFull            AutonomyLevel = "autonomous"
 	AutonomyFullSim         AutonomyLevel = "autonomous_sim"
 )
 
@@ -62,7 +63,7 @@ type PolicyDecision struct {
 
 func validAutonomyLevel(level AutonomyLevel) bool {
 	switch level {
-	case AutonomyObserve, AutonomyPropose, AutonomySupervisedProbe, AutonomySupervisedRun, AutonomyFullSim:
+	case AutonomyObserve, AutonomyPropose, AutonomySupervisedProbe, AutonomySupervisedRun, AutonomyFull, AutonomyFullSim:
 		return true
 	}
 	return false
@@ -79,11 +80,15 @@ func validActionClass(action ActionClass) bool {
 
 // DefaultAutonomyPolicyFor returns the recommended default settings for a given autonomy level.
 func DefaultAutonomyPolicyFor(level AutonomyLevel) AutonomyPolicy {
+	maxJog := 5.0
+	if level == AutonomyFull || level == AutonomyFullSim {
+		maxJog = 25.0
+	}
 	return AutonomyPolicy{
 		Level:             level,
-		MaxAgentJogMM:     5.0,
-		AllowFeedOverride: level == AutonomySupervisedRun || level == AutonomyFullSim,
-		AllowMDI:          false,
+		MaxAgentJogMM:     maxJog,
+		AllowFeedOverride: level == AutonomySupervisedRun || level == AutonomyFull || level == AutonomyFullSim,
+		AllowMDI:          level == AutonomyFull || level == AutonomyFullSim,
 	}
 }
 
@@ -282,6 +287,18 @@ func (c *Controller) EvaluateAutonomy(action ActionClass, actor string) (PolicyD
 			return decision, nil
 		}
 
+	case AutonomyFull:
+		if action == ActionFirmware {
+			decision.Allowed = false
+			decision.RequiresApproval = true
+			decision.Code = DiagApprovalRequired
+			decision.Reason = "firmware changes always require human operator approval"
+			return decision, nil
+		}
+		decision.Allowed = true
+		decision.Reason = fmt.Sprintf("action %s is permitted in autonomous mode", action)
+		return decision, nil
+
 	case AutonomyFullSim:
 		if c.cfg.Capability != Simulation {
 			decision.Allowed = false
@@ -299,4 +316,41 @@ func (c *Controller) EvaluateAutonomy(action ActionClass, actor string) (PolicyD
 	decision.Code = DiagAutonomyBlocked
 	decision.Reason = "unrecognized autonomy level"
 	return decision, nil
+}
+
+// downgradeAutonomousOnFault automatically steps an active real-hardware
+// autonomous policy back down to supervised_run (resetting AllowMDI=false and
+// clamping MaxAgentJogMM <= 5.0 mm) whenever an alarm, watchdog halt/hold,
+// emergency halt, or disconnect occurs, so a recovering machine never resumes
+// unattended autonomous motion without explicit operator re-arming.
+func (c *Controller) downgradeAutonomousOnFault(reason string) bool {
+	if c == nil {
+		return false
+	}
+	pol, err := c.Autonomy()
+	if err != nil || pol.Level != AutonomyFull {
+		return false
+	}
+	pol.Level = AutonomySupervisedRun
+	pol.AllowMDI = false
+	if pol.MaxAgentJogMM > 5.0 {
+		pol.MaxAgentJogMM = 5.0
+	}
+	pol.UpdatedBy = "safety-auto-downgrade"
+	if _, err := c.SetAutonomy(pol); err != nil {
+		return false
+	}
+	msg := strings.TrimSpace(reason)
+	if msg == "" {
+		msg = "machine fault detected"
+	}
+	c.RecordAgentAction(AgentAction{
+		Tool:        "autonomy_safety",
+		Summary:     "Autonomy downgraded to Supervised Run: " + msg,
+		Status:      "error",
+		Phase:       "handoff",
+		TargetRoute: "#agent",
+		Error:       msg,
+	})
+	return true
 }

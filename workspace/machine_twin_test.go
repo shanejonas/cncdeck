@@ -421,3 +421,63 @@ M30
 		t.Fatalf("expected trials clamped to 500, got %d (err=%v)", clampedHi.Trials, err)
 	}
 }
+
+func TestIdentifyMachineFingerprintIgnoresRingdownPoisonedBaseline(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 1, 0, 0, 0, time.UTC)
+	var tel []PostRunTelemetrySample
+	// Reproduces real Carvera Air Op 2 Stage 2C spin-up ring-down at S11000:
+	// RPM overshoots to 12152, PID brakes PWM down to 0.622 at t+5s (poisoning legacy
+	// BaselinePWM=0.622), then settles to true steady free-spin air PWM 0.640.
+	ringdown := []struct {
+		sec int
+		rpm float64
+		pwm float64
+	}{
+		{0, 0, 0.220},
+		{1, 3500, 0.900},
+		{2, 8995, 0.896},
+		{3, 11577, 0.805},
+		{4, 12152, 0.698},
+		{5, 11234, 0.622}, // PID braking trough that poisoned legacy running-min baseline
+		{6, 11017, 0.627},
+		{7, 10949, 0.635},
+		{8, 10962, 0.639},
+	}
+	for i, s := range ringdown {
+		tel = append(tel, PostRunTelemetrySample{
+			At:          t0.Add(time.Duration(s.sec) * time.Second),
+			State:       "Run",
+			LineNumber:  10 + i,
+			SpindleRPM:  s.rpm,
+			TargetRPM:   11000,
+			SpindlePWM:  f64Ptr(s.pwm),
+			BaselinePWM: f64Ptr(0.622),
+			FeedMMMin:   720,
+		})
+	}
+	// Steady settled air + 0.05 mm skim samples at true free-spin 0.640 (with poisoned BaselinePWM=0.622).
+	for i := 0; i < 20; i++ {
+		tel = append(tel, PostRunTelemetrySample{
+			At:          t0.Add(time.Duration(10+i) * time.Second),
+			State:       "Run",
+			LineNumber:  30 + i,
+			SpindleRPM:  11000,
+			TargetRPM:   11000,
+			SpindlePWM:  f64Ptr(0.640),
+			BaselinePWM: f64Ptr(0.622),
+			FeedMMMin:   720,
+		})
+	}
+
+	fp := IdentifyMachineFingerprint([]PostRunInput{{
+		JobID:         "op2-stage2c-ringdown",
+		Material:      "aluminum_6061",
+		MaxSpindlePWM: 0.90,
+		Telemetry:     tel,
+	}}, nil, nil)
+
+	got11k := fp.ExpectedBasePWM(11000)
+	if math.Abs(got11k-0.640) > 0.004 {
+		t.Fatalf("expected true-air 11000 RPM BasePWM near 0.640 (ignoring 0.622 ringdown trough), got %.4f", got11k)
+	}
+}

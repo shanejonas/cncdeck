@@ -1,6 +1,6 @@
 import {findLibraryTool,isProbeTool,sentenceCase,toolName,toolShortLabel} from './machining.js';
 import {activeJobCard,clearanceIssuesList,isActiveJobState,jobHistory,jobName,jobReviewSummary,jobStateLabel,machiningJobs,resolveWaitingTool,restartPlanSummary,untrackedSDJobCard,updateJobProgress} from './jobs.js';
-import {agenticView,approvalDrawerBody,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
+import {agentActivityDrawerBody,agenticView,approvalDrawerBody,updateAgentActivityPill,updateApprovalBadge,updateAutonomyPill} from './agentic.js';
 import {blankOperation,blankSetupSheet,collectSetupSheetDraft,setupSheetsView} from './setup-sheets.js';
 import {blankToolDefinition,syncToolDraftFromForm,toolLibraryPanel,toolLibraryTableMarkup} from './tool-library.js';
 import {fetchCameraDataURL,fetchImageAsDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
@@ -57,7 +57,14 @@ function resolveRoute(rawHash) {
   if (name === 'firmware') return { page: 'system', sub: 'firmware' };
   return { page: 'pendant' };
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const FOLLOW_STORAGE_KEY = 'cncdeck.followAgent';
+function readStoredFollowPref() {
+  try { return localStorage.getItem(FOLLOW_STORAGE_KEY) === '1'; } catch { return false; }
+}
+function saveStoredFollowPref(on) {
+  try { localStorage.setItem(FOLLOW_STORAGE_KEY, on ? '1' : '0'); } catch {}
+}
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],agentActivity:[],followAgent:readStoredFollowPref(),followPaused:false,followNavigating:false,setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
 const isPendingAction = (action, id = '') =>
   !!state.pendingAction && state.pendingAction.action === action && (!id || !state.pendingAction.id || String(state.pendingAction.id) === String(id));
 async function withPendingAction(action, id, label, fn) {
@@ -373,26 +380,97 @@ function hydrateCheckpointImages() {
       });
   }
 }
+function updateFollowButton() {
+  const btn = $('#agent-follow-btn');
+  if (!btn) return;
+  const active = !!(state.followAgent && !state.followPaused);
+  const paused = !!(state.followAgent && state.followPaused);
+  btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  btn.classList.toggle('is-following', active);
+  btn.classList.toggle('is-paused', paused);
+  btn.textContent = paused ? 'Follow paused' : active ? 'Following' : 'Follow';
+  btn.title = paused
+    ? 'Follow paused after manual navigation — click to resume following physical agent actions'
+    : active
+      ? 'Automatically following physical agent actions across tabs — click to turn off'
+      : 'Automatically follow physical agent actions across tabs (pauses if you navigate away)';
+}
+function yieldFollowOnManualNav() {
+  if (state.followAgent && !state.followPaused) {
+    state.followPaused = true;
+    updateFollowButton();
+  }
+}
+function upsertAgentAction(act) {
+  if (!act || !act.id) return;
+  const idx = (state.agentActivity || []).findIndex(a => a.id === act.id);
+  if (idx >= 0) {
+    state.agentActivity[idx] = act;
+  } else {
+    state.agentActivity.unshift(act);
+    if (state.agentActivity.length > 50) state.agentActivity.length = 50;
+  }
+  updateAgentActivityPill(state.agentActivity);
+}
+function maybeFollowAgentAction(act) {
+  if (!act || !state.followAgent || state.followPaused) return;
+  if (act.phase !== 'physical' && act.phase !== 'handoff') return;
+  const followableStatus = act.status === 'running'
+    || act.status === 'waiting_human'
+    || (act.phase === 'handoff' && act.status === 'error');
+  if (!followableStatus) return;
+  if (!act.target_route) return;
+  const openDialogs = Array.from(document.querySelectorAll('dialog[open]'));
+  const hasBlockingModal = openDialogs.some(d => d.id !== 'agent-activity-drawer');
+  if (editingFormInsideContent() || hasBlockingModal) {
+    state.followPaused = true;
+    updateFollowButton();
+    return;
+  }
+  if (openDialogs.length > 0) return;
+  const target = act.target_route;
+  if (location.hash !== target) {
+    state.followNavigating = true;
+    state.pendingNotice = `Following agent: ${act.summary || act.tool}`;
+    location.hash = target;
+  }
+}
 async function refreshAgentOverview() {
   if(!state.authenticated) return;
+  updateFollowButton();
   try {
-    const [autonomy, approvals] = await Promise.all([api('/autonomy'), api('/approvals?state=pending')]);
+    const [autonomy, approvals, activity] = await Promise.all([
+      api('/autonomy'),
+      api('/approvals?state=pending'),
+      api('/agent/activity?limit=50').catch(() => null),
+    ]);
     if(autonomy) { state.autonomy = autonomy; updateAutonomyPill(autonomy); }
     if(Array.isArray(approvals)) {
       const nonPending = state.approvals.filter(p => p.state !== 'pending');
       state.approvals = [...approvals, ...nonPending];
       updateApprovalBadge(approvals);
     }
+    if(Array.isArray(activity)) {
+      state.agentActivity = activity;
+      updateAgentActivityPill(activity);
+    }
   } catch {
     // Background badge refresh stays quiet when endpoints are unavailable.
   }
 }
 async function readAgentPage() {
-  const [autonomy, approvals] = await Promise.all([api('/autonomy'), api('/approvals')]);
+  const [autonomy, approvals, activity] = await Promise.all([
+    api('/autonomy'),
+    api('/approvals'),
+    api('/agent/activity?limit=50').catch(() => []),
+  ]);
   state.autonomy = autonomy;
   state.approvals = approvals || [];
+  state.agentActivity = Array.isArray(activity) ? activity : [];
   updateApprovalBadge(state.approvals);
   updateAutonomyPill(state.autonomy);
+  updateAgentActivityPill(state.agentActivity);
+  updateFollowButton();
 }
 async function readToolLibrary() {
   const list = await api('/tool-library');
@@ -1049,7 +1127,7 @@ function render() {
     prepare:programView,
     inspect:inspectView,
     tools:toolsView,
-    agent:()=>agenticView(state,{date}),
+    agent:()=>agenticView(state,{date,time}),
     system:systemView,
   };
   $('#content').innerHTML=(views[state.page] || views.pendant)();
@@ -1497,6 +1575,29 @@ function selectJobFile(file) {
 }
 document.addEventListener('change',event=>{
   if(event.target.id==='job-program')selectJobFile(event.target.files[0]);
+  if(event.target.matches?.('#autonomy-form input[name="level"]')){
+    const form = event.target.closest('#autonomy-form');
+    const lvl = event.target.value;
+    for (const lbl of form.querySelectorAll('.autonomy-tier')) {
+      lbl.classList.toggle('active', lbl.contains(event.target));
+    }
+    const maxJog = form.querySelector('#autonomy-max-jog');
+    const allowOvr = form.querySelector('#autonomy-allow-override');
+    const allowMDI = form.querySelector('#autonomy-allow-mdi');
+    if (lvl === 'autonomous' || lvl === 'autonomous_sim') {
+      if (maxJog) maxJog.value = '25';
+      if (allowOvr) allowOvr.checked = true;
+      if (allowMDI) allowMDI.checked = true;
+    } else if (lvl === 'supervised_run') {
+      if (maxJog) maxJog.value = '5';
+      if (allowOvr) allowOvr.checked = true;
+      if (allowMDI) allowMDI.checked = false;
+    } else {
+      if (maxJog) maxJog.value = '5';
+      if (allowOvr) allowOvr.checked = false;
+      if (allowMDI) allowMDI.checked = false;
+    }
+  }
 });
 document.addEventListener('dragover',event=>{
   if(event.target.closest?.('.job-file-pick') && event.dataTransfer.types.includes('Files')){
@@ -1536,6 +1637,38 @@ function openApprovalDrawer() {
 }
 $('#approval-drawer-close')?.addEventListener('click', () => approvalDrawer.close());
 $('#approval-drawer-all')?.addEventListener('click', () => approvalDrawer.close());
+
+const agentActivityDrawer = $('#agent-activity-drawer');
+function renderAgentActivityDrawer() {
+  const body = $('#agent-activity-drawer-body');
+  if (!body) return;
+  body.innerHTML = agentActivityDrawerBody(state.agentActivity, time);
+}
+function openAgentActivityDrawer() {
+  renderAgentActivityDrawer();
+  if (agentActivityDrawer && !agentActivityDrawer.open) agentActivityDrawer.showModal();
+  $('#agent-activity-drawer-title')?.focus();
+}
+let agentActivityJumping = false;
+$('#agent-activity-drawer-close')?.addEventListener('click', () => agentActivityDrawer?.close());
+$('#agent-activity-drawer-all')?.addEventListener('click', () => {
+  agentActivityJumping = true;
+  agentActivityDrawer?.close();
+});
+agentActivityDrawer?.addEventListener('close', () => {
+  const wasJumping = agentActivityJumping;
+  agentActivityJumping = false;
+  if (!wasJumping) {
+    const btn = $('#agent-activity-btn');
+    if (btn && !btn.hidden) btn.focus();
+  }
+});
+document.querySelector('aside.sidebar nav')?.addEventListener('click', ev => {
+  if (ev.target.closest('a[data-page]')) yieldFollowOnManualNav();
+});
+document.addEventListener('click', ev => {
+  if (ev.target.closest?.('button[data-ws-panel]')) yieldFollowOnManualNav();
+});
 
 const toolDialog = $('#machine-tool-dialog');
 const toolChoice = $('#machine-tool-choice');
@@ -1971,7 +2104,41 @@ document.addEventListener('click',event=>{
     return;
   }
   if(action==='open-approval-drawer'){openApprovalDrawer();return;}
+  if(action==='open-agent-activity'){openAgentActivityDrawer();return;}
+  if(action==='toggle-agent-follow'){
+    if (!state.followAgent) {
+      state.followAgent = true;
+      state.followPaused = false;
+      saveStoredFollowPref(true);
+      updateFollowButton();
+      notify('Follow enabled: tabs will track physical agent actions.');
+    } else if (state.followPaused) {
+      state.followPaused = false;
+      updateFollowButton();
+      notify('Resumed following physical agent actions.');
+    } else {
+      state.followAgent = false;
+      state.followPaused = false;
+      saveStoredFollowPref(false);
+      updateFollowButton();
+      notify('Follow mode turned off.');
+    }
+    return;
+  }
+  if(action==='jump-agent-route'){
+    const route = b.dataset.route || '';
+    if (agentActivityDrawer?.open) {
+      agentActivityJumping = true;
+      agentActivityDrawer.close();
+    }
+    if (route && location.hash !== route) {
+      state.followNavigating = true;
+      location.hash = route;
+    }
+    return;
+  }
   if(action==='set-subtab'){
+    yieldFollowOnManualNav();
     const group=b.dataset.group, tab=b.dataset.tab;
     if(group && tab) {
       state.subtabs[group]=tab;
@@ -2801,7 +2968,7 @@ document.querySelector('nav a[data-page="setup"]')?.addEventListener('click', ()
   }
 });
 $('#refresh').addEventListener('click',()=>runAction(async()=>{state.status=await api('/status?refresh=true');state.offline=false;state.initialLoadDone=true;await loadPage();}));
-window.addEventListener('hashchange',()=>{applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice);state.pendingNotice='';}render();window.scrollTo(0,0);if(state.authenticated)loadPage();});
+window.addEventListener('hashchange',()=>{if(state.followNavigating){state.followNavigating=false;}else{yieldFollowOnManualNav();}applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice);state.pendingNotice='';}render();window.scrollTo(0,0);if(state.authenticated)loadPage();});
 $('#login-form').addEventListener('submit',async event=>{event.preventDefault();state.token=$('#token').value;$('#token').value='';clearMessages();try{await connect();}catch(e){showError(e);}});
 $('#lock').addEventListener('click',()=>{state.status=null;state.readiness=null;state.tools=null;state.profile=null;showLogin();});
 
@@ -2909,6 +3076,14 @@ async function followEvents(signal) {
             if(e.data){state.autonomy=e.data;updateAutonomyPill(e.data);}
             addEvent(`autonomy · ${e.data?.level||'updated'}`,e.at);
             if(state.page==='agent'&&!state.busy&&!editingFormInsideContent())render();
+          }
+          else if(e.kind==='agent_action'){
+            if(e.data){
+              upsertAgentAction(e.data);
+              if(agentActivityDrawer?.open) renderAgentActivityDrawer();
+              if(state.page==='agent'&&!state.busy&&!editingFormInsideContent()) render();
+              maybeFollowAgentAction(e.data);
+            }
           }
           else if(e.kind==='tool_library'){
             addEvent('tool library updated',e.at);

@@ -108,6 +108,91 @@ func TestAutonomyFullSimForbiddenOnHardware(t *testing.T) {
 	if _, err := simCtrl.SetAutonomy(DefaultAutonomyPolicyFor(AutonomyFullSim)); err != nil {
 		t.Fatalf("expected autonomous_sim to succeed on simulator, got %v", err)
 	}
+
+	// Real-hardware autonomous mode is permitted on Machining hardware, permits
+	// software motion/tool staging/job start/MDI/overrides, still gates firmware,
+	// and automatically steps down to supervised_run on Alarm transition.
+	saved, err := hw.SetAutonomy(DefaultAutonomyPolicyFor(AutonomyFull))
+	if err != nil {
+		t.Fatalf("expected autonomous to succeed on physical hardware, got %v", err)
+	}
+	if saved.Level != AutonomyFull || !saved.AllowFeedOverride || !saved.AllowMDI || saved.MaxAgentJogMM != 25.0 {
+		t.Fatalf("unexpected autonomous default policy: %+v", saved)
+	}
+	for _, allowed := range []ActionClass{
+		ActionUpload, ActionManualMove, ActionProbe, ActionSetWCS,
+		ActionToolChange, ActionJobStart, ActionOverride, ActionMDI,
+	} {
+		dec, err := hw.EvaluateAutonomy(allowed, "mcp")
+		if err != nil || !dec.Allowed || dec.RequiresApproval {
+			t.Fatalf("autonomous should allow %s directly, got %+v err=%v", allowed, dec, err)
+		}
+	}
+	fwDec, err := hw.EvaluateAutonomy(ActionFirmware, "mcp")
+	if err != nil || fwDec.Allowed || !fwDec.RequiresApproval {
+		t.Fatalf("autonomous must keep firmware human-approved, got %+v err=%v", fwDec, err)
+	}
+
+	// Alarm transition must auto-downgrade autonomous -> supervised_run, reset AllowMDI & MaxAgentJogMM, and log an agent action.
+	hw.RecordTelemetrySample(TelemetrySample{At: time.Now().UTC(), State: "Idle"})
+	hw.RecordTelemetrySample(TelemetrySample{At: time.Now().UTC().Add(time.Second), State: "Alarm"})
+	afterAlarm, err := hw.Autonomy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterAlarm.Level != AutonomySupervisedRun || afterAlarm.AllowMDI || afterAlarm.MaxAgentJogMM > 5.0 || afterAlarm.UpdatedBy != "safety-auto-downgrade" {
+		t.Fatalf("expected Alarm to auto-downgrade autonomous -> supervised_run (AllowMDI=false, MaxAgentJog<=5), got %+v", afterAlarm)
+	}
+	acts := hw.AgentActivity(5)
+	if len(acts) == 0 || acts[0].Tool != "autonomy_safety" || acts[0].Status != "error" {
+		t.Fatalf("expected safety-auto-downgrade AgentAction recorded, got %+v", acts)
+	}
+
+	// Re-arm autonomous and verify disconnect also auto-downgrades.
+	if _, err := hw.SetAutonomy(DefaultAutonomyPolicyFor(AutonomyFull)); err != nil {
+		t.Fatal(err)
+	}
+	hw.session.onDrop(ErrDisconnected)
+	afterDrop, err := hw.Autonomy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterDrop.Level != AutonomySupervisedRun || afterDrop.AllowMDI || afterDrop.MaxAgentJogMM > 5.0 {
+		t.Fatalf("expected disconnect to auto-downgrade autonomous -> supervised_run, got %+v", afterDrop)
+	}
+
+	// Re-arm autonomous and verify a watchdog safety hold fault also auto-downgrades.
+	if _, err := hw.SetAutonomy(DefaultAutonomyPolicyFor(AutonomyFull)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hw.SetWatchdogPolicy(WatchdogPolicy{
+		Enabled:            true,
+		RPMDroopPercent:    25,
+		MinTargetRPM:       3000,
+		ConsecutiveSamples: 2,
+		MaxSpindleTempC:    60,
+		Action:             "hold",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hot := 75.0
+	hw.RecordTelemetrySample(TelemetrySample{
+		At:           time.Now().UTC().Add(2 * time.Second),
+		State:        "Run",
+		SpindleTempC: &hot,
+	})
+	hw.RecordTelemetrySample(TelemetrySample{
+		At:           time.Now().UTC().Add(3 * time.Second),
+		State:        "Run",
+		SpindleTempC: &hot,
+	})
+	afterWatchdog, err := hw.Autonomy()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterWatchdog.Level != AutonomySupervisedRun || afterWatchdog.AllowMDI || afterWatchdog.MaxAgentJogMM > 5.0 || afterWatchdog.UpdatedBy != "safety-auto-downgrade" {
+		t.Fatalf("expected watchdog hold fault to auto-downgrade autonomous -> supervised_run, got %+v", afterWatchdog)
+	}
 }
 
 func TestAutonomyEvaluationMatrix(t *testing.T) {

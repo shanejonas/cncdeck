@@ -138,7 +138,7 @@ func (a *cli) serve(args []string) error {
 	listen := flags.String("listen", "0.0.0.0:8080", "HTTP listen address (all interfaces by default)")
 	db := flags.String("db", appconfig.DataPath("state.db"), "SQLite state file")
 	directory := flags.String("directory", "/sd/headless-tests", "dedicated storage directory")
-	autonomy := flags.String("autonomy", "", "initial agent autonomy level: observe, propose, supervised_probe, supervised_run, autonomous_sim")
+	autonomy := flags.String("autonomy", "", "initial agent autonomy level: observe, propose, supervised_probe, supervised_run, autonomous, autonomous_sim")
 	cameraURL := flags.String("camera-url", "", "optional shop camera source (http(s):// snapshot URL, avfoundation:0, v4l2:/dev/video0, or sim://)")
 	audioInput := flags.String("audio-input", "", "optional daemon audio input for acoustic chatter FFT (e.g. sim://, avfoundation::0, alsa:default, pulse:default, or file:/path/to.wav)")
 	audioAutoStart := flags.Bool("audio-autostart", false, "start daemon acoustic chatter audio capture automatically on startup")

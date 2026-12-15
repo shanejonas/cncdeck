@@ -38,6 +38,7 @@ type session struct {
 	redact              atomic.Bool
 	allowTextCommands   bool
 	legacyTransfer      bool
+	onDrop              func(error)
 	timeout, staleAfter time.Duration
 	events              *Events
 	mu                  sync.Mutex
@@ -128,6 +129,9 @@ func (s *session) drop(c net.Conn, err error) {
 	s.mu.Unlock()
 	c.Close()
 	s.events.Publish("disconnected", map[string]string{"error": err.Error()})
+	if s.onDrop != nil {
+		s.onDrop(err)
+	}
 }
 func (s *session) run(ctx context.Context, c net.Conn) {
 	defer s.wg.Done()

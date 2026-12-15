@@ -24,6 +24,7 @@ type PostRunTelemetrySample struct {
 	SpindleLoadPct  *float64  `json:"spindle_load_pct,omitempty"`
 	FeedMMMin       float64   `json:"feed_mm_min"`
 	FeedOverridePct float64   `json:"feed_override_pct"`
+	WorkZ           *float64  `json:"work_z,omitempty"`
 }
 
 // PostRunAcousticSample is one acoustic chatter FFT observation attached to a flight recording.

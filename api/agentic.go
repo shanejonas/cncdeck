@@ -153,7 +153,16 @@ func (s Server) agenticRoutes(mux *http.ServeMux) {
 		respond(w, map[string]bool{"deleted": err == nil}, err)
 	})
 
-	// Autonomy Policy
+	// Autonomy Policy & Agent Activity
+	mux.HandleFunc("GET /agent/activity", func(w http.ResponseWriter, r *http.Request) {
+		limit := 50
+		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 200 {
+				limit = n
+			}
+		}
+		respond(w, s.Machine.AgentActivity(limit), nil)
+	})
 	mux.HandleFunc("GET /autonomy", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Machine.Autonomy()
 		respond(w, v, err)

@@ -382,7 +382,53 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcRespon
 	if len(bytes.TrimSpace(args)) == 0 || string(bytes.TrimSpace(args)) == "null" {
 		args = json.RawMessage("{}")
 	}
+	meta := classifyMCPTool(params.Name, args)
+	var actionID string
+	deferRecord := false
+	if meta.phase != "read" && s.ctrl != nil {
+		// If this tool will be intercepted by the autonomy approval gate, defer
+		// emitting the activity event until completion so Follow jumps once to #agent
+		// instead of double-jumping (#run -> #agent).
+		if meta.actionClass != "" {
+			if dec, dErr := s.ctrl.EvaluateAutonomy(meta.actionClass, "mcp"); dErr == nil && (!dec.Allowed || dec.RequiresApproval) {
+				deferRecord = true
+			}
+		}
+		if !deferRecord {
+			act := s.ctrl.BeginAgentAction(carvera.AgentAction{
+				Tool:        params.Name,
+				Summary:     meta.summary,
+				Status:      "running",
+				Phase:       meta.phase,
+				TargetRoute: meta.targetRoute,
+			})
+			actionID = act.ID
+		}
+	}
 	result := entry.handler(ctx, args)
+	if s.ctrl != nil {
+		status, routeOverride, errMsg := summarizeToolResultStatus(result)
+		if actionID != "" {
+			s.ctrl.FinishAgentAction(actionID, status, "", routeOverride, errMsg)
+		} else if deferRecord {
+			route := meta.targetRoute
+			if routeOverride != "" {
+				route = routeOverride
+			}
+			phase := meta.phase
+			if status == "waiting_human" {
+				phase = "handoff"
+			}
+			s.ctrl.RecordAgentAction(carvera.AgentAction{
+				Tool:        params.Name,
+				Summary:     meta.summary,
+				Status:      status,
+				Phase:       phase,
+				TargetRoute: route,
+				Error:       errMsg,
+			})
+		}
+	}
 	return &rpcResponse{
 		JSONRPC: "2.0",
 		ID:      req.ID,

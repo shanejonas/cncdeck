@@ -1480,6 +1480,91 @@ func (s *Server) registerTools() {
 			}
 			key := randomIdempotencyKey("mcp-start")
 			if s.ctrl.Status().Capability == carvera.Machining {
+				pol, pErr := s.ctrl.Autonomy()
+				if pErr != nil {
+					return toolErrJSON(map[string]any{
+						"error":  fmt.Sprintf("start_job failed closed: unable to read autonomy policy (%v)", pErr),
+						"job_id": args.JobID,
+					})
+				}
+				if pol.Level == carvera.AutonomyFull {
+					_, progBytes, pErr := s.ctrl.JobProgram(ctx, args.JobID)
+					if pErr != nil || len(progBytes) == 0 {
+						return toolErrJSON(map[string]any{
+							"error":  fmt.Sprintf("autonomous start_job failed closed: unable to load program for pre-cut safety gate (%v)", pErr),
+							"job_id": args.JobID,
+						})
+					}
+					setup, wErr := s.ctrl.Workspace()
+					if wErr != nil {
+						return toolErrJSON(map[string]any{
+							"error":  fmt.Sprintf("autonomous start_job failed closed: unable to read workspace for pre-cut safety gate (%v)", wErr),
+							"job_id": args.JobID,
+						})
+					}
+					opts := workspace.CutSimOptions{
+						Material:     setup.Stock.Material,
+						ResolutionMM: 0.5,
+					}
+					if libTools, tErr := s.ctrl.ListTools(); tErr == nil {
+						tools := make(map[int]workspace.CutTool, len(libTools))
+						for _, td := range libTools {
+							if ct, ok := cutToolFromLibrary(td); ok {
+								tools[td.Number] = ct
+							}
+						}
+						if len(tools) > 0 {
+							opts.Tools = tools
+						}
+					}
+					if cals, cErr := s.ctrl.CuttingCalibrations(); cErr == nil && len(cals) > 0 {
+						opts.Calibrations = cals
+					}
+					simRes, sErr := workspace.SimulateCut(setup, progBytes, opts)
+					if sErr != nil {
+						return toolErrJSON(map[string]any{
+							"error":  fmt.Sprintf("autonomous start_job failed closed: pre-cut CutSim failed (%v)", sErr),
+							"job_id": args.JobID,
+						})
+					}
+					var blockers []string
+					for _, code := range []string{
+						"rapid_into_uncut_stock",
+						"through_cut_into_parallels",
+						"steep_tight_helix",
+					} {
+						if cnt := simRes.WarningCounts[code]; cnt > 0 {
+							blockers = append(blockers, fmt.Sprintf("%s (%dx)", code, cnt))
+						}
+					}
+					clrRes, clrErr := workspace.InspectProgramWithClearance(setup, progBytes, workspace.ClearanceOptions{
+						ToolEnvelopes: s.ctrl.AllToolEnvelopes(),
+					})
+					if clrErr != nil {
+						return toolErrJSON(map[string]any{
+							"error":  fmt.Sprintf("autonomous start_job failed closed: pre-cut clearance check failed (%v)", clrErr),
+							"job_id": args.JobID,
+						})
+					}
+					clrCounts := map[string]int{}
+					for _, iss := range clrRes.MoveClearance.Issues {
+						if iss.Code == "fixture_overlap" || iss.Code == "holder_stock_overlap" {
+							clrCounts[iss.Code]++
+						}
+					}
+					for _, code := range []string{"fixture_overlap", "holder_stock_overlap"} {
+						if cnt := clrCounts[code]; cnt > 0 {
+							blockers = append(blockers, fmt.Sprintf("%s (%dx)", code, cnt))
+						}
+					}
+					if len(blockers) > 0 {
+						return toolErrJSON(map[string]any{
+							"error":    "autonomous start_job blocked by pre-cut Digital Twin safety gate: " + strings.Join(blockers, ", "),
+							"blockers": blockers,
+							"job_id":   args.JobID,
+						})
+					}
+				}
 				rec, err := s.ctrl.StartReviewedJob(args.JobID, key, args.ReviewID, true)
 				if err != nil {
 					return toolErrMsg(err.Error())

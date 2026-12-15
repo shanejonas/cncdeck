@@ -174,7 +174,7 @@ func (a *cli) autonomyCommand(args []string) error {
 	case "set":
 		f := a.flags("autonomy set")
 		base := f.String("url", "http://127.0.0.1:8080", "daemon URL")
-		level := f.String("level", "", "autonomy level: observe, propose, supervised_probe, supervised_run, autonomous_sim")
+		level := f.String("level", "", "autonomy level: observe, propose, supervised_probe, supervised_run, autonomous, autonomous_sim")
 		maxJog := f.Float64("max-jog", 5.0, "maximum autonomous agent jog distance in mm (0.1–25.0)")
 		allowFeedOverride := f.Bool("allow-feed-override", false, "allow autonomous feed/spindle overrides")
 		allowMDI := f.Bool("allow-mdi", false, "allow controlled single-line MDI commands")

@@ -320,9 +320,13 @@ type TelemetryHub struct {
 	spinupStartedAt   time.Time
 	inBandSince       time.Time
 	pwmHistory        []pwmHistoryPoint
-	spinupSettled     bool
-	pwmBaselineByRPM  map[int]float64
-	active            *activeFlightRecording
+	spinupSettled      bool
+	pwmBaselineByRPM   map[int]float64
+	pwmBelowBaseStreak map[int]int
+	fpCached           bool
+	fpLoadedAt         time.Time
+	fpSnapshot         workspace.MachineFingerprint
+	active             *activeFlightRecording
 	shadow            *workspace.LiveShadowTwin
 	shadowLastStatus  string
 	shadowLastAlertAt time.Time
@@ -494,6 +498,27 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	hub := telemetryHubFor(c)
 	policy := c.effectiveWatchdogPolicy(hub)
 	maxPWM := c.maxSpindlePWM()
+	effectiveTargetPre := sample.TargetRPM
+	if sample.SpindleOverridePct > 0 {
+		effectiveTargetPre = sample.TargetRPM * (sample.SpindleOverridePct / 100.0)
+	}
+	var fpBase float64
+	var hasFPBase bool
+	if sample.State == "Run" && sample.SpindlePWM != nil && finite(*sample.SpindlePWM) && *sample.SpindlePWM > 0.02 && effectiveTargetPre >= 1000 {
+		hub.mu.Lock()
+		needReload := !hub.fpCached || (!hub.fpLoadedAt.IsZero() && time.Since(hub.fpLoadedAt) > 30*time.Second)
+		cachedFP := hub.fpSnapshot
+		hub.mu.Unlock()
+		if needReload {
+			cachedFP = c.MachineFingerprint()
+			hub.mu.Lock()
+			hub.fpSnapshot = cachedFP
+			hub.fpLoadedAt = time.Now()
+			hub.fpCached = true
+			hub.mu.Unlock()
+		}
+		fpBase, hasFPBase = fingerprintBasePWMFrom(cachedFP, effectiveTargetPre)
+	}
 
 	var faults []pendingFault
 
@@ -614,16 +639,61 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	// Track per-RPM-band no-load PWM baseline (gated on steadyCuttingSpindle) and derive
 	// DeltaPWM + SpindleLoadPct from remaining ESC PWM headroom:
 	// Load% = clamp((PWM - BasePWM) / (maxPWM - BasePWM) * 100, 0, 100).
+	//
+	// Guard against BLDC PID spin-up braking undershoots (typically -0.017 to -0.023 PWM
+	// for 1-2 s while RPM coasts down from overshoot): seed from calibrated true-air
+	// fingerprint when available, and require tight RPM settling (<= 1.5%), flat step-to-step
+	// PWM (<= 0.004), and 4 consecutive steady readings before drifting baseline downward.
 	if hasPWM && steadyCuttingSpindle {
 		band := int(math.Round(effectiveTarget/500.0)) * 500
 		if hub.pwmBaselineByRPM == nil {
 			hub.pwmBaselineByRPM = map[int]float64{}
 		}
+		if hub.pwmBelowBaseStreak == nil {
+			hub.pwmBelowBaseStreak = map[int]int{}
+		}
+		tightRPMBand := effectiveTarget >= 1000 && math.Abs(sample.SpindleRPM-effectiveTarget)/effectiveTarget <= 0.015
+		pwmFlat := !hub.hasLastSpindlePWM || math.Abs(curPWM-hub.lastSpindlePWM) <= 0.004
+		rollingFlat := true
+		if len(hub.pwmHistory) >= 2 {
+			refIdx := -1
+			refCutoff := sample.At.Add(-spindleRollingPWMWindow)
+			for idx := len(hub.pwmHistory) - 2; idx >= 0; idx-- {
+				if !hub.pwmHistory[idx].at.After(refCutoff) {
+					refIdx = idx
+					break
+				}
+			}
+			if refIdx >= 0 && math.Abs(curPWM-hub.pwmHistory[refIdx].pwm) > 0.008 {
+				rollingFlat = false
+			}
+		}
+		steadyAirCandidate := tightRPMBand && pwmFlat && rollingFlat
+
 		base, exists := hub.pwmBaselineByRPM[band]
-		if (withinTargetBand && (!exists || curPWM < base)) || (!exists && nearTarget && !overshoot) {
-			base = curPWM
-			hub.pwmBaselineByRPM[band] = base
-			exists = true
+		if !exists {
+			if hasFPBase {
+				base = fpBase
+				hub.pwmBaselineByRPM[band] = base
+				exists = true
+			} else if steadyAirCandidate || (withinTargetBand && len(hub.pwmHistory) < 2 && pwmFlat) {
+				base = curPWM
+				hub.pwmBaselineByRPM[band] = base
+				exists = true
+			}
+		} else if steadyAirCandidate && curPWM < base {
+			hub.pwmBelowBaseStreak[band]++
+			if hub.pwmBelowBaseStreak[band] >= 4 {
+				nextBase := curPWM
+				if hasFPBase && nextBase < fpBase-0.012 {
+					nextBase = fpBase - 0.012
+				}
+				base = nextBase
+				hub.pwmBaselineByRPM[band] = base
+				hub.pwmBelowBaseStreak[band] = 0
+			}
+		} else if curPWM >= base {
+			hub.pwmBelowBaseStreak[band] = 0
 		}
 		if exists {
 			delta := math.Max(0, curPWM-base)
@@ -761,6 +831,7 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 		hub.tempStreak = 0
 		hub.tempLatched = false
 	}
+	enteredAlarm := sample.State == "Alarm" && hub.lastState != "Alarm"
 	hub.lastState = sample.State
 	hub.lastTargetRPM = effectiveTarget
 	hub.lastSpindleRPM = sample.SpindleRPM
@@ -779,11 +850,18 @@ func (c *Controller) RecordTelemetrySample(sample TelemetrySample) {
 	}
 	c.observeShadowTelemetry(hub, sample)
 
+	if enteredAlarm {
+		c.downgradeAutonomousOnFault("machine entered Alarm state")
+	}
+
 	if len(faults) == 0 {
 		return
 	}
 
 	actionTaken := c.executeWatchdogAction(policy.Action)
+	if policy.Action == "hold" || actionTaken == "hold" || strings.HasPrefix(actionTaken, "hold_failed") || actionTaken == "halt" || actionTaken == "feed_hold" {
+		c.downgradeAutonomousOnFault("watchdog triggered safety " + actionTaken)
+	}
 	now := time.Now().UTC()
 	alerts := make([]WatchdogAlert, 0, len(faults))
 	for _, f := range faults {
@@ -975,6 +1053,9 @@ func (c *Controller) BeginFlightRecordingWithContext(jobID, jobName, programSHA2
 		acousticKeepEvery: 1,
 	}
 	hub.pwmBaselineByRPM = map[int]float64{}
+	hub.pwmBelowBaseStreak = map[int]int{}
+	hub.hasLastSpindlePWM = false
+	hub.pwmHistory = nil
 	hub.shadow = nil
 	hub.shadowLastStatus = ""
 	hub.shadowLastAlertAt = time.Time{}

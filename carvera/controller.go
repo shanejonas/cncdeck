@@ -215,6 +215,9 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 	c.session = newSession(address, cfg.Timeout, cfg.StaleAfter, c.Events)
 	c.session.legacy = cfg.Protocol == "legacy"
 	c.session.allowTextCommands = c.cfg.Capability == Simulation
+	c.session.onDrop = func(_ error) {
+		c.downgradeAutonomousOnFault("machine connection lost")
+	}
 	if err = c.session.startWithOptions(c.ctx, cfg.AllowOffline); err != nil {
 		c.cancel()
 		s.close()

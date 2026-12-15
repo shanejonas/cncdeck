@@ -250,7 +250,7 @@ func settledTelemetryMask(samples []PostRunTelemetrySample, maxPWM float64) []bo
 			spinupStartedAt = time.Time{}
 			prevPWM = 0
 		} else {
-			withinBand := s.TargetRPM <= 0 || math.Abs(s.SpindleRPM-s.TargetRPM)/s.TargetRPM <= 0.03
+			withinBand := s.TargetRPM <= 0 || math.Abs(s.SpindleRPM-s.TargetRPM)/s.TargetRPM <= 0.015
 			if prevTargetRPM > 0 && s.TargetRPM > prevTargetRPM+100 {
 				reachedSpeed = false
 				spinupStartedAt = s.At
@@ -260,15 +260,17 @@ func settledTelemetryMask(samples []PostRunTelemetrySample, maxPWM float64) []bo
 					spinupStartedAt = s.At
 				}
 			}
+			// Require either >= 9 s after spin-up OR >= 5 s with RPM within 1.5% and flat PWM
+			// so BLDC PID braking undershoots (typically 3-7 s after M3) are never marked settled.
 			settled := spinupStartedAt.IsZero() || s.At.IsZero() ||
 				s.At.Sub(spinupStartedAt) >= 9*time.Second ||
-				(prevPWM > 0 && curPWM >= prevPWM-0.002 && s.At.Sub(spinupStartedAt) >= 4*time.Second)
+				(prevPWM > 0 && math.Abs(curPWM-prevPWM) <= 0.003 && curPWM >= prevPWM-0.002 && s.At.Sub(spinupStartedAt) >= 5*time.Second)
 			if withinBand && settled {
 				reachedSpeed = true
 				spinupStartedAt = time.Time{}
 			}
 		}
-		notOvershoot := s.TargetRPM <= 0 || s.SpindleRPM <= s.TargetRPM*1.03
+		notOvershoot := s.TargetRPM <= 0 || s.SpindleRPM <= s.TargetRPM*1.02
 		mask[i] = reachedSpeed && notOvershoot
 		if s.TargetRPM > 0 {
 			prevTargetRPM = s.TargetRPM
@@ -328,9 +330,14 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 	}
 
 	// Collect per-500-RPM band PWM samples, chatter observations, thermal temps, and tool wear.
+	// Prefer settled steady free-spin air PWM directly from SpindlePWM, and reject legacy
+	// BaselinePWM values that latched onto transient BLDC spin-up braking troughs.
 	type pwmBandObs struct {
+		airPWMs           []float64
 		explicitBaselines []float64
 		allSettledPWMs    []float64
+		unsettledMinPWM   float64
+		hasUnsettledMin   bool
 	}
 	pwmBands := map[int]*pwmBandObs{}
 
@@ -386,13 +393,17 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 				prevAt = s.At
 			}
 
-			if !settled[i] || s.State != "Run" || s.SpindleRPM < 1000 {
+			if s.State != "Run" || s.SpindleRPM < 1000 {
 				continue
 			}
 			if s.SpindlePWM == nil || !finite(*s.SpindlePWM) || *s.SpindlePWM <= 0.02 {
 				continue
 			}
-			band := int(math.Round(s.SpindleRPM/500.0)) * 500
+			refRPM := s.TargetRPM
+			if refRPM < 1000 {
+				refRPM = s.SpindleRPM
+			}
+			band := int(math.Round(refRPM/500.0)) * 500
 			if band < 1000 {
 				continue
 			}
@@ -401,12 +412,32 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 				obs = &pwmBandObs{}
 				pwmBands[band] = obs
 			}
+			// Record minimum PWM seen during unsettled spin-up ring-down so we can
+			// detect legacy recordings whose stored BaselinePWM latched onto a PID trough.
+			if !settled[i] {
+				if s.SpindleRPM >= refRPM*0.92 && (!obs.hasUnsettledMin || *s.SpindlePWM < obs.unsettledMinPWM) {
+					obs.unsettledMinPWM = *s.SpindlePWM
+					obs.hasUnsettledMin = true
+				}
+				continue
+			}
+			// Require RPM within 1.5% of target (when target is recorded) and flat PWM
+			// step-to-step (|dPWM| <= 0.004) to reject PID braking/recovery transients.
+			if s.TargetRPM >= 1000 && math.Abs(s.SpindleRPM-s.TargetRPM)/s.TargetRPM > 0.015 {
+				continue
+			}
+			if i > 0 && rec.Telemetry[i-1].SpindlePWM != nil && finite(*rec.Telemetry[i-1].SpindlePWM) {
+				if math.Abs(*s.SpindlePWM-*rec.Telemetry[i-1].SpindlePWM) > 0.004 {
+					continue
+				}
+			}
 			obs.allSettledPWMs = append(obs.allSettledPWMs, *s.SpindlePWM)
+			isFreeSpinAir := (s.WorkZ != nil && finite(*s.WorkZ) && *s.WorkZ > 0.5) || s.FeedMMMin <= 0
+			if isFreeSpinAir {
+				obs.airPWMs = append(obs.airPWMs, *s.SpindlePWM)
+			}
 			if s.BaselinePWM != nil && finite(*s.BaselinePWM) && *s.BaselinePWM > 0.02 && *s.BaselinePWM < recMaxPWM {
 				obs.explicitBaselines = append(obs.explicitBaselines, *s.BaselinePWM)
-			} else if (s.DeltaPWM != nil && finite(*s.DeltaPWM) && *s.DeltaPWM <= 0.015) ||
-				(s.SpindleLoadPct != nil && finite(*s.SpindleLoadPct) && *s.SpindleLoadPct <= 5.0) {
-				obs.explicitBaselines = append(obs.explicitBaselines, *s.SpindlePWM)
 			}
 		}
 
@@ -514,14 +545,31 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 		for rpm, obs := range pwmBands {
 			var estPWM float64
 			var n int
-			if len(obs.explicitBaselines) > 0 {
-				sort.Float64s(obs.explicitBaselines)
-				estPWM = percentile(obs.explicitBaselines, 0.50)
-				n = len(obs.explicitBaselines)
-			} else {
+			if len(obs.airPWMs) >= 5 {
+				sort.Float64s(obs.airPWMs)
+				estPWM = percentile(obs.airPWMs, 0.50)
+				n = len(obs.airPWMs)
+			} else if len(obs.allSettledPWMs) > 0 {
 				sort.Float64s(obs.allSettledPWMs)
-				estPWM = percentile(obs.allSettledPWMs, 0.15)
-				n = len(obs.allSettledPWMs)
+				p15 := percentile(obs.allSettledPWMs, 0.15)
+				useExplicit := false
+				if len(obs.explicitBaselines) > 0 {
+					sort.Float64s(obs.explicitBaselines)
+					medBase := percentile(obs.explicitBaselines, 0.50)
+					// Reject legacy explicit baselines poisoned by a spin-up PID braking trough.
+					poisonedByRingdown := obs.hasUnsettledMin && obs.unsettledMinPWM <= medBase+0.003 && p15 > medBase+0.008
+					if !poisonedByRingdown {
+						estPWM = medBase
+						n = len(obs.explicitBaselines)
+						useExplicit = true
+					}
+				}
+				if !useExplicit {
+					estPWM = p15
+					n = len(obs.allSettledPWMs)
+				}
+			} else {
+				continue
 			}
 			estPWM = clampFloat(estPWM, 0.05, fp.MaxSpindlePWM-0.05)
 			if prev, exists := bandMap[rpm]; exists && prev.Samples > 0 {
@@ -551,7 +599,7 @@ func IdentifyMachineFingerprint(recordings []PostRunInput, reports []PostRunRepo
 	// Update empirical torque slope.
 	if len(torqueSlopes) > 0 {
 		sort.Float64s(torqueSlopes)
-		medSlope := clampFloat(percentile(torqueSlopes, 0.50), 0.0003, 0.0040)
+		medSlope := clampFloat(percentile(torqueSlopes, 0.50), 0.00015, 0.0040)
 		if hadExisting && existing.RecordingCount > 0 {
 			fp.TorqueSlopePWMPerW = math.Round((fp.TorqueSlopePWMPerW*0.65+medSlope*0.35)*1000000) / 1000000
 		} else {

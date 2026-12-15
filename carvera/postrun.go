@@ -62,6 +62,11 @@ func (c *Controller) AnalyzeFlightRecording(ctx context.Context, jobID string) (
 
 	tele := make([]workspace.PostRunTelemetrySample, len(rec.Samples))
 	for i, s := range rec.Samples {
+		var workZ *float64
+		if finite(s.Work[2]) && (s.Work[0] != 0 || s.Work[1] != 0 || s.Work[2] != 0) {
+			z := s.Work[2]
+			workZ = &z
+		}
 		tele[i] = workspace.PostRunTelemetrySample{
 			At:              s.At,
 			State:           s.State,
@@ -76,6 +81,7 @@ func (c *Controller) AnalyzeFlightRecording(ctx context.Context, jobID string) (
 			SpindleLoadPct:  s.SpindleLoadPct,
 			FeedMMMin:       s.FeedMMMin,
 			FeedOverridePct: s.FeedOverridePct,
+			WorkZ:           workZ,
 		}
 	}
 	acoustics := make([]workspace.PostRunAcousticSample, len(rec.AcousticSamples))

@@ -1289,6 +1289,32 @@ def scenario_agent_pendant(pw) -> None:
             home_body = json.loads(home_resp["result"]["content"][0]["text"])
             assert home_body.get("status") != "approval_required", home_body
 
+            # 3b. Verify Agent Activity pill, canonical activity panel, and Follow mode + auto-yield
+            expect(page.locator("#agent-activity-btn")).to_be_visible(timeout=8000)
+            expect(page.locator("#agent-activity-panel")).to_contain_text("Homing machine axes")
+            page.locator("#agent-activity-btn").click()
+            expect(page.locator("#agent-activity-drawer")).to_be_visible()
+            expect(page.locator("#agent-activity-drawer")).to_contain_text("Homing machine axes")
+            page.locator("#agent-activity-drawer-close").click()
+
+            # Arm Follow mode on #agent, trigger a physical MCP tool targeting #pendant -> Follow switches tab!
+            follow_btn = page.locator("#agent-follow-btn")
+            follow_btn.click()
+            expect(follow_btn).to_have_attribute("aria-pressed", "true")
+            expect(follow_btn).to_have_text("Following")
+            mcp_call(base, "tools/call", {"name": "manual_home", "arguments": {}}, req_id=5)
+            expect(page.locator("#pendant-cockpit")).to_be_visible(timeout=8000)
+
+            # Manual nav click must auto-pause Follow so the UI never fights the operator
+            page.locator('nav a[href="#agent"]').click()
+            expect(page.locator("#autonomy-form")).to_be_visible()
+            expect(follow_btn).to_have_text("Follow paused")
+            # Resume then turn off cleanly
+            follow_btn.click()
+            expect(follow_btn).to_have_text("Following")
+            follow_btn.click()
+            expect(follow_btn).to_have_text("Follow")
+
             # 4. #pendant: step pills, touch jog, feed override, EXT vacuum, mock Gamepad deadman + B halt
             page.locator('nav a[href="#pendant"]').click()
             expect(page.locator("#pendant-cockpit")).to_be_visible()

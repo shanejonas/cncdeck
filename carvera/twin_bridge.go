@@ -292,6 +292,34 @@ func (c *Controller) MachineFingerprint() workspace.MachineFingerprint {
 	return fp
 }
 
+// fingerprintBasePWMFrom returns the calibrated true-air no-load PWM at rpm
+// only when fp has real observed samples (>= 10) within 750 RPM of rpm.
+// Uncalibrated default curves return (0, false) so fresh controllers derive
+// their baseline directly from live settled free-spin samples.
+func fingerprintBasePWMFrom(fp workspace.MachineFingerprint, rpm float64) (float64, bool) {
+	if !finite(rpm) || rpm < 1000 {
+		return 0, false
+	}
+	if fp.RecordingCount == 0 || len(fp.NoLoadPWMCurve) == 0 {
+		return 0, false
+	}
+	hasNearbyReal := false
+	for _, pt := range fp.NoLoadPWMCurve {
+		if pt.Samples >= 10 && math.Abs(float64(pt.RPM)-rpm) <= 750 {
+			hasNearbyReal = true
+			break
+		}
+	}
+	if !hasNearbyReal {
+		return 0, false
+	}
+	est := fp.ExpectedBasePWM(rpm)
+	if !finite(est) || est <= 0.05 || est >= fp.MaxSpindlePWM-0.05 {
+		return 0, false
+	}
+	return est, true
+}
+
 // CalibrateMachineFingerprint inspects all stored flight recordings and their
 // AnalyzePostRun reports, computes an updated MachineFingerprint, persists it
 // to SQLite settings["machine_fingerprint"], and returns it.
@@ -349,6 +377,11 @@ func (c *Controller) CalibrateMachineFingerprint() (workspace.MachineFingerprint
 
 		tele := make([]workspace.PostRunTelemetrySample, len(rec.Samples))
 		for i, s := range rec.Samples {
+			var workZ *float64
+			if finite(s.Work[2]) && (s.Work[0] != 0 || s.Work[1] != 0 || s.Work[2] != 0) {
+				z := s.Work[2]
+				workZ = &z
+			}
 			tele[i] = workspace.PostRunTelemetrySample{
 				At:              s.At,
 				State:           s.State,
@@ -363,6 +396,7 @@ func (c *Controller) CalibrateMachineFingerprint() (workspace.MachineFingerprint
 				SpindleLoadPct:  s.SpindleLoadPct,
 				FeedMMMin:       s.FeedMMMin,
 				FeedOverridePct: s.FeedOverridePct,
+				WorkZ:           workZ,
 			}
 		}
 		acoustics := make([]workspace.PostRunAcousticSample, len(rec.AcousticSamples))
@@ -423,6 +457,12 @@ func (c *Controller) CalibrateMachineFingerprint() (workspace.MachineFingerprint
 	if saveErr != nil {
 		return workspace.MachineFingerprint{}, saveErr
 	}
+	hub := telemetryHubFor(c)
+	hub.mu.Lock()
+	hub.fpSnapshot = fp
+	hub.fpLoadedAt = time.Now()
+	hub.fpCached = true
+	hub.mu.Unlock()
 	if c.Events != nil {
 		c.Events.Publish("machine_fingerprint", fp)
 	}

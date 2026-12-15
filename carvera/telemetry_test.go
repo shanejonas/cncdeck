@@ -898,3 +898,75 @@ func TestTelemetryQuantizedRingdownSpindleDrivenGraceAndUniformCompaction(t *tes
 		t.Fatalf("expected uniform temporal density across 48k-sample compaction, got firstHalf=%d secondHalf=%d", firstHalf, secondHalf)
 	}
 }
+
+func TestLoadBaselineRejectsSpinupPIDUndershoot(t *testing.T) {
+	c := machine(t, simulator.Faults{})
+	c.BeginFlightRecording("job-op2c-ringdown", "op2c.nc")
+	t0 := time.Date(2026, 12, 14, 2, 0, 0, 0, time.UTC)
+
+	// Reproduces real Carvera Air S11000 BLDC spin-up ring-down:
+	// PWM hits 0.90 during ramp, overshoots to 12152 RPM, PID brakes PWM down to 0.622,
+	// then recovers to true steady free-spin air PWM 0.640.
+	trace := []struct {
+		ms  int
+		rpm float64
+		pwm float64
+	}{
+		{0, 0, 0.220},
+		{500, 3581, 0.900},
+		{1500, 8995, 0.896},
+		{2500, 11577, 0.805},
+		{3500, 12152, 0.698},
+		{4500, 11849, 0.642},
+		{5500, 11408, 0.624},
+		{6000, 11234, 0.622}, // PID braking trough — must NOT poison baseline!
+		{6500, 11104, 0.623},
+		{7000, 11017, 0.627},
+		{8000, 10949, 0.635},
+		{9000, 10962, 0.639},
+		{10000, 10998, 0.640},
+		{11000, 11002, 0.640},
+		{12000, 11000, 0.640},
+		{13000, 11001, 0.640},
+	}
+	for i, s := range trace {
+		p := s.pwm
+		c.RecordTelemetrySample(TelemetrySample{
+			At:                 t0.Add(time.Duration(s.ms) * time.Millisecond),
+			State:              "Run",
+			TargetRPM:          11000,
+			SpindleRPM:         s.rpm,
+			SpindleOverridePct: 100,
+			SpindlePWM:         &p,
+			LineNumber:         10 + i,
+		})
+	}
+	// Now simulate a >2.5 s medium cutting leg climbing from 0.640 to 0.648 (+0.008 PWM).
+	for i, pwm := range []float64{0.642, 0.645, 0.648, 0.648} {
+		p := pwm
+		c.RecordTelemetrySample(TelemetrySample{
+			At:                 t0.Add(time.Duration(14+i) * time.Second),
+			State:              "Run",
+			TargetRPM:          11000,
+			SpindleRPM:         10985,
+			SpindleOverridePct: 100,
+			SpindlePWM:         &p,
+			LineNumber:         30 + i,
+		})
+	}
+
+	rec, err := c.FinishFlightRecording("job-op2c-ringdown")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if math.Abs(rec.BaselinePWM-0.640) > 0.003 {
+		t.Fatalf("expected BaselinePWM near true air 0.640 (ignoring 0.622 PID trough), got %.4f", rec.BaselinePWM)
+	}
+	// Pure air samples at 0.640 must read ~0% load; cutting leg at 0.648 must read ~3.1% load.
+	if rec.PeakDeltaPWM < 0.006 || rec.PeakDeltaPWM > 0.011 {
+		t.Fatalf("expected PeakDeltaPWM near +0.008 on cutting leg, got %.4f", rec.PeakDeltaPWM)
+	}
+	if rec.PeakLoadPct < 2.0 || rec.PeakLoadPct > 4.5 {
+		t.Fatalf("expected PeakLoadPct near 3.1%% (zero phantom air offset), got %.2f%%", rec.PeakLoadPct)
+	}
+}
