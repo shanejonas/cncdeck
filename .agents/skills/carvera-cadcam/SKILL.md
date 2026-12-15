@@ -22,9 +22,9 @@ General, portable engineering rules, safety checks, Digital Twin pre-flight gate
 
 ---
 
-## 2. Physical Tool Stickout, Collars & Tool Identity
+## 2. Physical Tool Stickout, Collars, Material Rating & Tool Identity
 
-- **Query the live tool library first:** Always inspect `cncdeck://tool-library` (and confirm physically with the operator before cutting) for each cutter's actual diameter, flute count, flute length (LOC), and **stickout below the depth collar / collet nut**.
+- **Query the live tool library first (including `notes`):** Always inspect `cncdeck://tool-library` (and confirm physically with the operator before cutting) for each cutter's actual diameter, flute count, flute length (LOC), **stickout below the depth collar / collet nut**, and **material rating** in `notes`. Never assign a wood/plastic-only cutter (for example, a long-reach acrylic/wood spiral-O bit) to 6061 aluminum just because its flute length looks convenient.
 - **Collar-limited stickout:** Many `1/8"` carbide tools have press-fit depth collars (~`18–19 mm` below collar). Always verify max cutting depth against stickout below the collar (relative to both raw stock `Z = 0` and faced top), leaving `≥ 1.0 mm` safety margin above the collar.
 - **Verify tool identity via collared TLO:** Lookalike tool tubes (e.g., `1/8"` vs. `1/16"` ball nose) are easy to swap by accident; collared tools repeat TLO within ~`0.01 mm`, so an unexpected TLO shift immediately flags a wrong cutter or unseated collar.
 
@@ -74,17 +74,26 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 
 ---
 
-## 5. Multi-Op Flip & Registration (Op 1 → Op 2, Two-Probe Option 2 Strategy)
+## 5. Multi-Op Ordering, Clamping Geometry & Flip Registration (Op 1 → Op 2)
 
-1. **Design Op 1 for Op 2 datum transfer:** Machine the outer perimeter and at least one primary circular through-bore **`0.50 mm` past finished part thickness** so they provide flat parallel clamping walls and an exposed through-bore datum as soon as Op 2 faces off the carrier hat.
-2. **Two-Probe Z Datum (immune to uneven saw-cut stock):**
-   - Clamp the machined Op 1 outer walls upside-down resting cleanly on the vise step or parallels.
+1. **Choose Op ordering from the Op 2 clamping silhouette first (Bottom-First vs. Top-First):**
+   - Never default blindly to "top features in Op 1, flip upside-down in Op 2." Before programming Op 1, inspect what faces and edges will actually sit on the parallels and contact the vise jaws in Op 2.
+   - **Use Bottom-First Op ordering** whenever a part has **stepped decks, a raised tower/flange, cantilevered ledges, or 3D reliefs on the top face** and a **large flat datum base on the bottom**:
+     - **Op 1 (upside-down, flat base up):** Face the flat base datum (including any cosmetic base finish), profile the full outer perimeter `0.50 mm` past finished height (leaving a raw carrier hat in the jaws), and cut symmetric through-slots or datum bores that break through cleanly.
+     - **Op 2 (right-side-up, flipped 180° around Y or X):** Seat the **dead-flat, full-footprint machined base directly on parallels or built-in parallel ledges** with uninterrupted parallel walls in the vise jaws. Face off the carrier hat, then machine all stepped decks, towers, pockets, 3D reliefs, threads, and engraving in one rigid setup — eliminating awkward step-clamping, custom risers, or an unnecessary 3rd Op.
+   - **Verify three physical clamping clearances before locking in the Op order:**
+     1. **Parallel ledge support:** Confirm any Op 1 through-slots, reliefs, or bores stay well clear of the vise parallel ledges so the flipped base seats on uninterrupted flat metal.
+     2. **Op 1 jaw-top clearance:** Confirm the Op 1 outer perimeter depth (`finished_height + 0.50 mm`) clears the vise jaw tops by **`≥ 1.5–2.0 mm`** even at the thinnest corner of uneven saw-cut stock.
+     3. **Op 2 jaw-top & collar clearance:** Confirm every Op 2 external stepped deck clears the vise jaw tops, and verify tool collar stickout against both the tallest top face and any deep recessed pockets/bores.
+2. **Design Op 1 for Op 2 datum transfer:** Machine the outer perimeter (and, when top-first, at least one primary circular through-bore) **`0.50 mm` past finished part thickness** so Op 2 gets crisp parallel clamping walls and a clean XY datum (`boss_center` on finished outer walls or `bore_center` on an exposed through-bore) with zero witness step once the carrier hat comes off.
+3. **Two-Probe Z Datum (immune to uneven saw-cut stock):**
+   - Clamp the machined Op 1 outer walls resting cleanly on the vise step or parallels.
    - **Never infer parallel ledge Z from jaw-insert-top minus nominal `jaw_height_mm` without physical measurement:** Physical vise step heights can differ from nominal CAD by several tenths of a millimeter. Always **probe the exposed parallel, vise step, or fixture plate directly** (or record the physically measured `measured_step_height_mm` on the jaw pair); treat any unmeasured nominal step offset as rough-only.
-   - Zero `G55 Z` at `Z_finished_top = Z_step + finished_part_height` so the finished bottom face is `Z = 0` and all saw-cut hat stock sits at `Z > 0`.
+   - Zero `G55 Z` at `Z_finished_top = Z_step + finished_part_height` so the finished Op 2 top face is `Z = 0` and all saw-cut hat stock sits at `Z > 0`.
    - Run a **Z Surface Map** (`review_surface_map` → `run_surface_map`) across the uneven saw-cut hat top to measure `Z_max_hat` and set a guaranteed-safe first facing pass Z without air-cutting or crashing into a high corner.
-3. **Two-stage Op 2 (`G55`) with mandatory `+0.50 mm` proud caliper checkpoint:**
-   - **Stage 2A (Hat removal to `+0.50 mm` proud):** Locate rough `G55` XY (boss center on machined outer walls) and face off the carrier hat from `Z_max_hat` down to **`Z = +0.50 mm` proud** of finished thickness to expose the Op 1 through-bore datum. Stop and **caliper actual part thickness front and back** to verify total height and parallelism, then skim the exact measured delta down to `Z = 0.00` (using the wet mirror facing recipe above for cosmetic finishes).
-   - **Stage 2B (Precision re-zero):** Probe **Bore Center (`G55`)** inside the exposed through-bore (`±0.01 mm` Op 1 ↔ Op 2 registration). Then break through any Op 1 collar-capped through-holes (`2–3 mm` shallow cut) and chamfer all bottom edges.
+4. **Two-stage Op 2 (`G55`) with mandatory `+0.50 mm` proud caliper checkpoint:**
+   - **Stage 2A (Hat removal to `+0.50 mm` proud):** Locate rough `G55` XY (`boss_center` on machined outer walls) and face off the carrier hat from `Z_max_hat` down to **`Z = +0.50 mm` proud** of finished thickness. Stop and **caliper actual part thickness front and back** to verify total height and parallelism, then skim the exact measured delta down to finished height (or `+0.05 mm` if leaving a post-engraving deburr skim).
+   - **Stage 2B (Precision XY re-zero + features):** Probe **`boss_center`** on the finished Op 1 outer walls (Bottom-First) or **`bore_center`** inside an exposed Op 1 through-bore (Top-First) for `±0.01 mm` Op 1 ↔ Op 2 registration, then machine all remaining Op 2 features and chamfers.
 
 ---
 
