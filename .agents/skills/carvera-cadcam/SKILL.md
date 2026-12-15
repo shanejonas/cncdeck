@@ -116,3 +116,15 @@ Before running any new or modified aluminum program on the mill, run these CNCde
 4. **Virtual FAI (`run_virtual_fai`):** For critical bores, bosses, walls, or overall heights (especially Op 2 flips), pass the feature list and tolerances to verify predicted 95% CI, Cpk, and dominant error contributor (deflection, thermal drift, or probe/TLO stackup) before cutting metal.
 5. **Pareto Optimization (`optimize_pareto_gcode`):** Compare the 4 Pareto candidates (`Fastest Safe`, `Balanced`, `Mirror Quiet`, `Chatter Tuned`) and persist the chosen candidate with `save_program`.
 6. **Optional Full Simulator Dress Rehearsal (simulator-only):** Switch the simulator to `configure_simulator_faults(profile: "carvera-air", time_scale: 25, saw_cut_ripple_mm: 0.4)` to dry-run multi-tool jobs, probing, `inject_simulator_fault`, and `power_cycle_simulator` recovery before touching physical stock.
+
+---
+
+## 8. SolidCraft → CamCraft MCP Workflow
+
+- **SolidCraft modeling & checks:** Use `model.select` (`mode: one`) to pick faces and edges unambiguously by type, direction, feature, or size rather than raw indices. Run `inspect.interference` on multi-body or fixture assemblies before exporting to CAM.
+- **Exporting to CamCraft:** Export **STEP (`.step`)** with persistent face names whenever a design uses components/assemblies or if direct `.sc` import is rejected — CamCraft preserves the STEP B-rep face table. (Direct `.sc` import applies only to a single root-level B-rep body.)
+- **Programming in CamCraft:**
+  - Set **per-operation spindle speed** directly on each op when tuning RPM to stability lobes rather than duplicating tools in the library.
+  - Use **floor stock-to-leave** on 2D Face, Pocket, and Contour for the `+0.50 mm` Op 2 caliper checkpoint and the `+0.05 mm` post-engraving deburr skim.
+  - Use **3D edge `Trace`** for curved-rim chamfers where a 3D relief meets a flat face.
+  - Pass **`optimal_load`** (not `stepover`) for 2D Adaptive and OffsetRings operations.
