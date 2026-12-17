@@ -531,6 +531,91 @@ func TestAgenticCameraSnapshotProxy(t *testing.T) {
 	}
 }
 
+func TestAgenticCameraStreamEndpoint(t *testing.T) {
+	c := openTestSimController(t, simulator.Faults{})
+
+	// Unconfigured camera returns 404.
+	hUnconfigured := (Server{Machine: c}).Handler()
+	w := doJSON(t, hUnconfigured, http.MethodGet, "/camera/stream", nil)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("GET /camera/stream (unconfigured): got %d, want 404", w.Code)
+	}
+
+	// Token authentication is enforced on GET /camera/stream.
+	const token = "stream-secret-token"
+	hAuth := (Server{Machine: c, Token: token, CameraSnapshotURL: "sim://"}).Handler()
+	w = doJSON(t, hAuth, http.MethodGet, "/camera/stream", nil)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /camera/stream without token: got %d, want 401", w.Code)
+	}
+
+	// Invalid fps parameter returns 400.
+	reqBadFPS := httptest.NewRequest(http.MethodGet, "/camera/stream?fps=99", nil)
+	reqBadFPS.Header.Set("Authorization", "Bearer "+token)
+	recBadFPS := httptest.NewRecorder()
+	hAuth.ServeHTTP(recBadFPS, reqBadFPS)
+	if recBadFPS.Code != http.StatusBadRequest {
+		t.Fatalf("GET /camera/stream?fps=99: got %d, want 400", recBadFPS.Code)
+	}
+
+	// Live MJPEG multipart streaming with sim:// over a real HTTP test server.
+	ts := httptest.NewServer(hAuth)
+	defer ts.Close()
+
+	streamCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, ts.URL+"/camera/stream?fps=10", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /camera/stream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /camera/stream status: %d", resp.StatusCode)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.Contains(ct, "multipart/x-mixed-replace") || !strings.Contains(ct, "cncdeckframe") {
+		t.Fatalf("unexpected stream Content-Type: %q", ct)
+	}
+
+	// Read at least 2 complete multipart JPEG chunks, then cancel cleanly.
+	buf := make([]byte, 0, 64*1024)
+	tmp := make([]byte, 4096)
+	for bytes.Count(buf, []byte("--cncdeckframe\r\n")) < 2 {
+		n, readErr := resp.Body.Read(tmp)
+		if n > 0 {
+			buf = append(buf, tmp[:n]...)
+		}
+		if readErr != nil {
+			t.Fatalf("reading stream before 2 frames: %v", readErr)
+		}
+	}
+	if !bytes.Contains(buf, []byte("Content-Type: image/jpeg\r\n")) || !bytes.Contains(buf, []byte{0xFF, 0xD8}) {
+		t.Fatalf("stream payload missing JPEG headers/SOI markers")
+	}
+
+	// Status reports streaming_supported and active stream metrics while connected.
+	statusReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/camera/status", nil)
+	statusReq.Header.Set("Authorization", "Bearer "+token)
+	statusResp, err := http.DefaultClient.Do(statusReq)
+	if err != nil {
+		t.Fatalf("GET /camera/status while streaming: %v", err)
+	}
+	defer statusResp.Body.Close()
+	var st map[string]any
+	if err := json.NewDecoder(statusResp.Body).Decode(&st); err != nil {
+		t.Fatalf("decode /camera/status: %v", err)
+	}
+	if st["streaming_supported"] != true || st["stream_capturing"] != true {
+		t.Fatalf("expected active streaming status, got %+v", st)
+	}
+}
+
 func TestAgenticHTTPMCPEndpoint(t *testing.T) {
 	c := openTestSimController(t, simulator.Faults{})
 	h := (Server{Machine: c}).Handler()

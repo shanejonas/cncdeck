@@ -42,6 +42,7 @@
         <button id="topbar-approvals-btn" type="button" class="secondary topbar-approval-btn" data-action="open-approval-drawer" hidden>Approvals (<span id="topbar-approvals-count">0</span>)</button>
         <button id="agent-activity-btn" type="button" class="secondary topbar-agent-activity" data-action="open-agent-activity" hidden><span class="agent-act-dot" aria-hidden="true"></span><span id="agent-activity-label">Agent activity</span></button>
         <button id="agent-follow-btn" type="button" class="secondary topbar-follow-btn" data-action="toggle-agent-follow" aria-pressed="false" title="Automatically follow physical agent actions across tabs (pauses if you navigate away)">Follow</button>
+        <button id="camera-pip-btn" type="button" class="secondary topbar-pip-btn" data-action="toggle-camera-pip" aria-pressed="false" aria-controls="camera-pip" title="Show live shop camera picture-in-picture overlay across all tabs" hidden><span class="pip-live-dot" aria-hidden="true"></span><span id="camera-pip-btn-label">Live cam</span></button>
         <a id="autonomy-pill" class="badge neutral autonomy-pill" href="#agent" hidden></a>
         <span id="state-badge" class="badge neutral">Connecting…</span>
         <button id="refresh" class="secondary">Refresh</button>
@@ -54,6 +55,25 @@
     <div id="content" aria-live="polite"><div class="panel empty">Loading machine status…</div></div>
     <footer><span id="observed">No observation yet</span><span>CNCdeck · <span id="footer-mode">stationary workflows</span></span></footer>
   </main>
+  <aside id="camera-pip" class="camera-pip size-md" aria-label="Live shop camera" tabindex="-1" hidden>
+    <div id="camera-pip-head" class="camera-pip-head" title="Drag to move camera overlay; double-click to reset corner">
+      <div class="camera-pip-title">
+        <span class="camera-pip-grip" aria-hidden="true">⠿</span>
+        <span class="pip-live-dot" aria-hidden="true"></span>
+        <span>Live cam</span>
+        <span id="camera-pip-fps" class="camera-pip-fps mono">Connecting…</span>
+      </div>
+      <div class="camera-pip-controls">
+        <button id="camera-pip-size-btn" type="button" class="quiet camera-pip-icon-btn" data-action="cycle-camera-pip-size" aria-label="Cycle camera size" title="Cycle camera size">Size: M</button>
+        <button id="camera-pip-close-btn" type="button" class="quiet camera-pip-icon-btn" data-action="close-camera-pip" aria-label="Close live camera" title="Close live camera">×</button>
+      </div>
+    </div>
+    <div class="camera-pip-stage">
+      <canvas id="camera-pip-canvas" class="camera-pip-canvas" width="640" height="360" aria-label="Live shop camera video"></canvas>
+      <div id="camera-pip-status" class="camera-pip-status" role="status" aria-live="polite" hidden>Connecting to live camera…</div>
+      <div id="camera-pip-hud" class="camera-pip-hud mono" hidden></div>
+    </div>
+  </aside>
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-detail"><form method="dialog"><h2 id="confirm-title">Confirm</h2><p id="confirm-detail"></p><div class="actions"><button value="cancel" class="secondary">Cancel</button><button id="confirm-yes" value="confirm">Confirm</button></div></form></dialog>
   <dialog id="approval-drawer" class="approval-drawer" aria-labelledby="approval-drawer-title">
     <div class="panel-head">

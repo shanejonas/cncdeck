@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"cncdeck/carvera"
 	"cncdeck/mcp"
@@ -345,13 +347,29 @@ func (s Server) agenticRoutes(mux *http.ServeMux) {
 		respond(w, v, err)
 	})
 
-	// Camera Snapshot Proxy
+	// Camera Snapshot Proxy & Live MJPEG Stream
 	mux.HandleFunc("GET /camera/status", func(w http.ResponseWriter, r *http.Request) {
 		raw := strings.TrimSpace(s.CameraSnapshotURL)
-		out := map[string]any{"configured": raw != ""}
+		out := map[string]any{
+			"configured":          raw != "",
+			"streaming_supported": raw != "",
+		}
 		if raw != "" {
-			if backend, _, err := carvera.ParseCameraSource(raw); err == nil {
+			if strings.HasPrefix(raw, "sim://") {
+				out["backend"] = "sim"
+			} else if backend, _, err := carvera.ParseCameraSource(raw); err == nil {
 				out["backend"] = backend
+			}
+			out["stream_url"] = "/camera/stream"
+		}
+		if s.Machine != nil {
+			st := s.Machine.CameraStreamStatus()
+			out["stream_capturing"] = st.Capturing
+			out["stream_subscribers"] = st.Subscribers
+			out["stream_fps"] = st.FPS
+			out["stream_frame_count"] = st.FrameCount
+			if st.LastError != "" {
+				out["stream_error"] = st.LastError
 			}
 		}
 		respond(w, out, nil)
@@ -378,6 +396,68 @@ func (s Server) agenticRoutes(mux *http.ServeMux) {
 		w.Header().Set("Content-Type", mediaType)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(data)
+	})
+	mux.HandleFunc("GET /camera/stream", func(w http.ResponseWriter, r *http.Request) {
+		rawURL := strings.TrimSpace(s.CameraSnapshotURL)
+		if rawURL == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "camera snapshot URL is not configured", "result": nil})
+			return
+		}
+		fps := 15
+		if rawFPS := strings.TrimSpace(r.URL.Query().Get("fps")); rawFPS != "" {
+			parsed, err := strconv.Atoi(rawFPS)
+			if err != nil || parsed < 1 || parsed > 30 {
+				respond(w, nil, errors.New("fps must be an integer between 1 and 30"))
+				return
+			}
+			fps = parsed
+		}
+		sub, err := s.Machine.SubscribeCameraStream(r.Context(), rawURL, fps)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error(), "result": nil})
+			return
+		}
+		defer sub.Close()
+
+		const boundary = "cncdeckframe"
+		w.Header().Set("Content-Type", "multipart/x-mixed-replace; boundary="+boundary)
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		rc := http.NewResponseController(w)
+		_ = rc.Flush()
+
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case frame, ok := <-sub.Frames():
+				if !ok {
+					return
+				}
+				if len(frame.Data) == 0 {
+					continue
+				}
+				_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				header := fmt.Sprintf("--%s\r\nContent-Type: %s\r\nContent-Length: %d\r\n\r\n", boundary, frame.ContentType, len(frame.Data))
+				if _, wErr := io.WriteString(w, header); wErr != nil {
+					return
+				}
+				if _, wErr := w.Write(frame.Data); wErr != nil {
+					return
+				}
+				if _, wErr := io.WriteString(w, "\r\n"); wErr != nil {
+					return
+				}
+				if fErr := rc.Flush(); fErr != nil {
+					return
+				}
+			}
+		}
 	})
 
 	// Streamable HTTP MCP Endpoint

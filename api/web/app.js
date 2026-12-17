@@ -8,6 +8,7 @@ import {attachReplayControllers,flightReplayMarkup,telemetryPanelView,updateTele
 import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
 import {attachHeatmapInteractions,blankFaiFeature,buildFaiProbeSpecFromRow,metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
 import {createGamepadController,pendantView} from './pendant.js';
+import {createCameraPiPController} from './camera-stream.js';
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = value => String(value ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt = (value, digits = 3) => typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '—';
@@ -293,7 +294,7 @@ function clearCheckpointObjectURLs() {
 }
 function stopCameraTimer() { if(cameraTimer) { clearInterval(cameraTimer); cameraTimer = null; } }
 function syncCameraTimer() {
-  const shouldRun = !document.hidden && state.authenticated && state.page === 'run' && !!state.cameraStatus?.configured && state.cameraAutoRefresh;
+  const shouldRun = !document.hidden && state.authenticated && state.page === 'run' && !!state.cameraStatus?.configured && state.cameraAutoRefresh && !cameraPiP.isOpen();
   if(!shouldRun) { stopCameraTimer(); return; }
   if(!cameraTimer) cameraTimer = setInterval(() => { refreshCameraSnapshot(); }, 3000);
 }
@@ -335,14 +336,45 @@ async function refreshCameraSnapshot() {
     syncCameraRefreshButton();
   }
 }
-async function ensureCameraStatus() {
-  if(state.cameraChecked) return;
-  state.cameraChecked = true;
-  try {
-    state.cameraStatus = await api('/camera/status');
-    if(state.cameraStatus?.configured) refreshCameraSnapshot();
-  } catch {
-    state.cameraStatus = {configured: false};
+function cameraPiPHudText() {
+  if (!state.authenticated || !state.status) return '';
+  if (state.offline) return 'Disconnected';
+  const r = state.status.report;
+  if (!state.status.connected || state.status.stale || !r) return 'Offline';
+  const parts = [r.state || 'Idle'];
+  if (Array.isArray(r.tool) && Number.isFinite(r.tool[0]) && r.tool[0] >= 0) {
+    parts.push(`T${Math.round(r.tool[0])}`);
+  }
+  const rpm = Array.isArray(r.spindle) && Number.isFinite(r.spindle[0]) ? Math.round(r.spindle[0]) : 0;
+  if (rpm > 0) parts.push(`${rpm} RPM`);
+  return parts.join(' · ');
+}
+const cameraPiP = createCameraPiPController({
+  container: $('#camera-pip'),
+  headEl: $('#camera-pip-head'),
+  canvas: $('#camera-pip-canvas'),
+  statusEl: $('#camera-pip-status'),
+  fpsEl: $('#camera-pip-fps'),
+  hudEl: $('#camera-pip-hud'),
+  sizeBtn: $('#camera-pip-size-btn'),
+  toggleBtn: $('#camera-pip-btn'),
+  headersFn: headers,
+  getHudText: cameraPiPHudText,
+  onUnauthorized: showLogin,
+  onOpenChange: () => { syncCameraTimer(); },
+});
+async function ensureCameraStatus(preloadSnapshot = false) {
+  if (!state.cameraChecked) {
+    try {
+      state.cameraStatus = await api('/camera/status');
+      state.cameraChecked = true;
+    } catch {
+      state.cameraStatus = {configured: false};
+    }
+  }
+  cameraPiP.setAvailable(!!(state.authenticated && state.cameraStatus?.configured));
+  if (preloadSnapshot && state.cameraStatus?.configured && !state.cameraDataURL && !cameraPiP.isOpen()) {
+    refreshCameraSnapshot();
   }
 }
 async function readVisionCheckpoints() {
@@ -529,6 +561,7 @@ function showLogin() {
   clearCheckpointObjectURLs();
   chatterMonitor.stop();
   gamepadController.stop();
+  cameraPiP.setAvailable(false);
   state.authenticated=false; state.token=''; state.autonomy=null; state.approvals=[]; state.cameraChecked=false; state.cameraStatus=null; eventsAbort?.abort();
   updateApprovalBadge([]); updateAutonomyPill(null);
   $('#login').hidden=false; $('#content').hidden=true; $('#lock').hidden=true;
@@ -702,6 +735,7 @@ function updateLive() {
     $('#access-label').textContent=rawAccess;
   }
   $('#state-badge').textContent=daemonDown ? 'Disconnected' : identityErr ? 'Identity mismatch' : machineOffline ? 'Machine offline' : s?.stale ? 'Stale observation' : r?.state || 'Waiting';
+  cameraPiP.updateHud();
   $('#state-badge').className=`badge ${daemonDown || identityErr || r?.state==='Alarm' ? 'bad' : machineOffline || s?.stale || r?.state!=='Idle' ? 'warn' : ''}`;
   $('#connection-dot').className=`dot ${daemonDown || identityErr ? 'offline' : machineOffline || s?.stale ? '' : 'live'}`;
   $('#connection-label').textContent=daemonDown ? 'Daemon unreachable' : identityErr ? 'Profile mismatch' : machineOffline ? 'Daemon ready · waiting for machine' : s?.stale ? 'Status is stale' : isSim ? 'Simulator connected' : 'Machine connected';
@@ -1296,7 +1330,7 @@ async function loadPage() {
       if(state.status?.connected && !machiningEnabled() && storageAllowed()) state.files=await api('/files');
       else if(!state.status?.connected) state.files=[];
       if(['machining','simulator'].includes(state.status?.capability)) {
-        await Promise.all([ensureCameraStatus(), readVisionCheckpoints(), readVacuumAndTelemetry(true), chatterMonitor.refreshStatus()]);
+        await Promise.all([ensureCameraStatus(true), readVisionCheckpoints(), readVacuumAndTelemetry(true), chatterMonitor.refreshStatus()]);
       }
     }
     if(page==='tools') {
@@ -2105,6 +2139,9 @@ document.addEventListener('click',event=>{
   }
   if(action==='open-approval-drawer'){openApprovalDrawer();return;}
   if(action==='open-agent-activity'){openAgentActivityDrawer();return;}
+  if(action==='toggle-camera-pip'){cameraPiP.toggle();return;}
+  if(action==='cycle-camera-pip-size'){cameraPiP.cycleSize();return;}
+  if(action==='close-camera-pip'){cameraPiP.setOpen(false);return;}
   if(action==='toggle-agent-follow'){
     if (!state.followAgent) {
       state.followAgent = true;
@@ -2967,7 +3004,7 @@ document.querySelector('nav a[data-page="setup"]')?.addEventListener('click', ()
     workspaceUI.setPanel?.('vise');
   }
 });
-$('#refresh').addEventListener('click',()=>runAction(async()=>{state.status=await api('/status?refresh=true');state.offline=false;state.initialLoadDone=true;await loadPage();}));
+$('#refresh').addEventListener('click',()=>runAction(async()=>{state.status=await api('/status?refresh=true');state.offline=false;state.initialLoadDone=true;if(!state.cameraChecked)ensureCameraStatus(false).catch(()=>{});await loadPage();}));
 window.addEventListener('hashchange',()=>{if(state.followNavigating){state.followNavigating=false;}else{yieldFollowOnManualNav();}applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice);state.pendingNotice='';}render();window.scrollTo(0,0);if(state.authenticated)loadPage();});
 $('#login-form').addEventListener('submit',async event=>{event.preventDefault();state.token=$('#token').value;$('#token').value='';clearMessages();try{await connect();}catch(e){showError(e);}});
 $('#lock').addEventListener('click',()=>{state.status=null;state.readiness=null;state.tools=null;state.profile=null;showLogin();});
@@ -2976,6 +3013,7 @@ async function connect() {
   state.status=await api('/status');state.authenticated=true;state.offline=false;state.initialLoadDone=true;$('#login').hidden=true;$('#content').hidden=false;$('#lock').hidden=!authRequired;
   await Promise.all([
     readToolLibrary().catch(()=>{}),
+    ensureCameraStatus(false).catch(()=>{}),
     api('/jobs').then(j=>{if(Array.isArray(j))state.jobs=j;}).catch(()=>{}),
     readMachine(true).catch(()=>{}),
   ]);

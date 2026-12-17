@@ -249,7 +249,17 @@ func (c *Controller) LiveCameraSnapshot(ctx context.Context, fallbackSource stri
 		src = strings.TrimSpace(c.cfg.CameraSource)
 	}
 	if strings.HasPrefix(src, "sim://") {
+		if c != nil && c.camera != nil {
+			if data, ct, handled, err := c.camera.snapshotIfActive(ctx, src, 2*time.Second); handled {
+				return data, ct, err
+			}
+		}
 		return c.renderSimCameraSnapshot()
+	}
+	if c != nil && c.camera != nil {
+		if data, ct, handled, err := c.camera.snapshotIfActive(ctx, src, 3*time.Second); handled {
+			return data, ct, err
+		}
 	}
 	if c != nil && c.media != nil {
 		if data, ct, ok, usbOwned := c.media.liveSnapshot(ctx); ok {
@@ -717,6 +727,9 @@ func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSo
 			fps = mediaDefaultVideoFPS
 		}
 		ctx, cancel := context.WithCancel(parentCtx)
+		if ctrl.camera != nil {
+			return startHubFeedVideoSegment(ctx, cancel, ctrl.camera, trimmed, ffmpegPath, fps, crf, maxBitrateKbps, segPath, latestPath)
+		}
 		return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, crf, maxBitrateKbps, segPath, latestPath, func(context.Context) ([]byte, string, error) {
 			return ctrl.renderSimCameraSnapshot()
 		})
@@ -733,6 +746,10 @@ func startVideoSegmentProc(parentCtx context.Context, ctrl *Controller, cameraSo
 		fps = mediaDefaultVideoFPS
 	}
 
+	if ctrl != nil && ctrl.camera != nil {
+		ctx, cancel := context.WithCancel(parentCtx)
+		return startHubFeedVideoSegment(ctx, cancel, ctrl.camera, trimmed, ffmpegPath, fps, crf, maxBitrateKbps, segPath, latestPath)
+	}
 	if backend == "http" {
 		ctx, cancel := context.WithCancel(parentCtx)
 		return startHTTPVideoSegment(ctx, cancel, ffmpegPath, spec, fps, crf, maxBitrateKbps, segPath, latestPath)
@@ -872,6 +889,155 @@ func startHTTPVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpe
 	return startFrameFeedVideoSegment(ctx, cancel, ffmpegPath, fps, crf, maxBitrateKbps, segPath, latestPath, func(feedCtx context.Context) ([]byte, string, error) {
 		return fetchHTTPVisionImage(feedCtx, cameraURL)
 	})
+}
+
+// startHubFeedVideoSegment subscribes to the controller's single-owner cameraHub
+// and pipes live JPEG frames into an ffmpeg libx264 MP4 segment writer. This
+// allows simultaneous browser MJPEG PiP streaming, instant /camera/snapshot
+// reads, and flight MP4 recording from one camera capture owner.
+func startHubFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, hub *cameraHub, cameraSource, ffmpegPath string, fps, crf, maxBitrateKbps int, segPath, latestPath string) (*videoSegmentProc, error) {
+	feedCtx, feedCancel := context.WithCancel(ctx)
+	sub, err := hub.subscribe(feedCtx, cameraSource, fps)
+	if err != nil {
+		feedCancel()
+		cancel()
+		return nil, err
+	}
+
+	// Wait up to 4 s for the first frame so invalid camera devices fail fast
+	// before spawning an empty MP4 encoder.
+	var firstFrame CameraFrame
+	hasFirst := false
+	waitTimer := time.NewTimer(4 * time.Second)
+	select {
+	case frame, ok := <-sub.Frames():
+		waitTimer.Stop()
+		if ok && len(frame.Data) > 0 {
+			firstFrame = frame
+			hasFirst = true
+		}
+	case <-feedCtx.Done():
+		waitTimer.Stop()
+		sub.Close()
+		feedCancel()
+		cancel()
+		return nil, feedCtx.Err()
+	case <-waitTimer.C:
+	}
+
+	if !hasFirst {
+		if subErr := sub.Err(); subErr != nil {
+			sub.Close()
+			feedCancel()
+			cancel()
+			return nil, subErr
+		}
+		if st := hub.status(); st.LastError != "" {
+			sub.Close()
+			feedCancel()
+			cancel()
+			return nil, errors.New(st.LastError)
+		}
+	}
+
+	args := []string{
+		"-loglevel", "error",
+		"-f", "image2pipe",
+		"-vcodec", "mjpeg",
+		"-framerate", fmt.Sprintf("%d", fps),
+		"-i", "pipe:0",
+		"-vf", "scale='min(1920,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2",
+	}
+	args = append(args, mediaVideoEncodeArgs(crf, maxBitrateKbps)...)
+	args = append(args, "-y", segPath)
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		sub.Close()
+		feedCancel()
+		cancel()
+		return nil, err
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		sub.Close()
+		feedCancel()
+		cancel()
+		return nil, fmt.Errorf("start ffmpeg hub video segment: %w", err)
+	}
+
+	p := &videoSegmentProc{
+		segPath:    segPath,
+		latestPath: latestPath,
+		feedCancel: feedCancel,
+		cancel:     cancel,
+		done:       make(chan struct{}),
+		stdin:      stdin,
+		cmd:        cmd,
+		httpMode:   true,
+	}
+
+	go func() {
+		defer close(p.done)
+		defer sub.Close()
+		defer feedCancel()
+
+		tmpSnap := latestPath + ".tmp"
+		var lastSnapWrite time.Time
+		writeFrame := func(frame CameraFrame) bool {
+			if len(frame.Data) == 0 || frame.ContentType != "image/jpeg" {
+				return true
+			}
+			if latestPath != "" && (lastSnapWrite.IsZero() || time.Since(lastSnapWrite) >= 500*time.Millisecond) {
+				if os.WriteFile(tmpSnap, frame.Data, 0600) == nil {
+					_ = os.Rename(tmpSnap, latestPath)
+					lastSnapWrite = time.Now()
+				}
+			}
+			if _, wErr := stdin.Write(frame.Data); wErr != nil {
+				return false
+			}
+			return true
+		}
+
+		ok := true
+		if hasFirst {
+			ok = writeFrame(firstFrame)
+		}
+	loop:
+		for ok {
+			select {
+			case <-feedCtx.Done():
+				break loop
+			case frame, open := <-sub.Frames():
+				if !open {
+					break loop
+				}
+				if !writeFrame(frame) {
+					break loop
+				}
+			}
+		}
+
+		_ = stdin.Close()
+		_ = os.Remove(tmpSnap)
+		waitErr := cmd.Wait()
+		if waitErr != nil && ctx.Err() == nil {
+			msg := strings.TrimSpace(stderrBuf.String())
+			if len(msg) > 256 {
+				msg = msg[:256]
+			}
+			p.errMu.Lock()
+			if msg != "" {
+				p.errMsg = msg
+			} else {
+				p.errMsg = waitErr.Error()
+			}
+			p.errMu.Unlock()
+		}
+	}()
+	return p, nil
 }
 
 func startFrameFeedVideoSegment(ctx context.Context, cancel context.CancelFunc, ffmpegPath string, fps, crf, maxBitrateKbps int, segPath, latestPath string, fetchFrame func(context.Context) ([]byte, string, error)) (*videoSegmentProc, error) {

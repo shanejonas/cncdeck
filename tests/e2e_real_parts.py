@@ -187,6 +187,7 @@ def main() -> int:
                 "--config-directory", str(tmp_path / "config"),
                 "--firmware-directory", str(tmp_path / "firmware"),
                 "--model-directory", str(tmp_path / "models"),
+                "--camera-url", "sim://",
             ],
             cwd=tmp,
             env=env,
@@ -600,6 +601,45 @@ def main() -> int:
                     st_del, _, _ = http_req(base, "DELETE", "/calibrations?id=" + urllib.parse.quote("aluminum_6061|endmill:d6.35:f1:carbide"))
                     check(st_del == 200, f"DELETE /calibrations HTTP {st_del}")
                     print(f"  PASS multitool_live_run ({time.time() - t_mt:.2f}s) · M6 pauses resumed={tool_pauses} · JIT SD + post-run analysis + calibration verified")
+
+            # 8. Live single-owner MJPEG camera stream + simultaneous snapshot E2E check.
+            t_cam = time.time()
+            st_cs, cam_status, _ = http_req(base, "GET", "/camera/status")
+            check(
+                st_cs == 200 and isinstance(cam_status, dict) and cam_status.get("configured") is True and cam_status.get("streaming_supported") is True,
+                f"GET /camera/status unexpected: HTTP {st_cs} body={cam_status}",
+            )
+            st_bad_fps, _, _ = http_req(base, "GET", "/camera/stream?fps=99")
+            check(st_bad_fps == 400, f"GET /camera/stream?fps=99 expected 400, got {st_bad_fps}")
+            stream_req = urllib.request.Request(f"{base}/camera/stream?fps=10", method="GET")
+            with urllib.request.urlopen(stream_req, timeout=8) as sresp:
+                ct_hdr = sresp.headers.get("Content-Type", "")
+                check(
+                    sresp.status == 200 and "multipart/x-mixed-replace" in ct_hdr and "cncdeckframe" in ct_hdr,
+                    f"GET /camera/stream headers unexpected: status={sresp.status} ct={ct_hdr!r}",
+                )
+                buf = b""
+                while buf.count(b"--cncdeckframe\r\n") < 2 and len(buf) < 2 * 1024 * 1024:
+                    chunk = sresp.read(4096)
+                    if not chunk:
+                        break
+                    buf += chunk
+                check(
+                    buf.count(b"--cncdeckframe\r\n") >= 2 and b"\xff\xd8" in buf and b"\xff\xd9" in buf,
+                    f"GET /camera/stream expected >=2 JPEG frames, got boundaries={buf.count(b'--cncdeckframe\\r\\n')} bytes={len(buf)}",
+                )
+                # Concurrent /camera/snapshot served immediately from hub RAM while stream is open.
+                st_sn, snap_bytes, snap_hdrs = http_req(base, "GET", "/camera/snapshot")
+                check(
+                    st_sn == 200 and isinstance(snap_bytes, bytes) and snap_bytes.startswith(b"\xff\xd8") and snap_bytes.endswith(b"\xff\xd9"),
+                    f"concurrent /camera/snapshot while streaming failed: HTTP {st_sn} len={len(snap_bytes) if isinstance(snap_bytes, bytes) else 0}",
+                )
+                st_cs2, cam_status2, _ = http_req(base, "GET", "/camera/status")
+                check(
+                    st_cs2 == 200 and isinstance(cam_status2, dict) and cam_status2.get("stream_capturing") is True and (cam_status2.get("stream_subscribers") or 0) >= 1,
+                    f"active /camera/status metrics unexpected: {cam_status2}",
+                )
+            print(f"  PASS camera_hub_stream ({time.time() - t_cam:.2f}s) · live MJPEG stream + concurrent snapshot verified")
 
         finally:
             proc.terminate()

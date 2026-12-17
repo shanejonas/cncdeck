@@ -143,6 +143,7 @@ func TestOpenAPIRequiredPathsAndMethods(t *testing.T) {
 		"/vision/checkpoints/{id}/image": {"get"},
 		"/camera/status":                 {"get"},
 		"/camera/snapshot":               {"get"},
+		"/camera/stream":                 {"get"},
 
 		// Streamable HTTP MCP
 		"/mcp": {"post"},

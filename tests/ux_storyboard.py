@@ -52,6 +52,7 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 "--db", str(tmp_path / "state.db"),
                 "--config-directory", str(tmp_path / "config"),
                 "--firmware-directory", str(tmp_path / "firmware"),
+                "--camera-url", "sim://",
             ],
             cwd=tmp,
             env=env,
@@ -266,6 +267,18 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 page.wait_for_timeout(350)
                 snap("06c-run-history-replay-1440.png", "Run & monitor · Merged Job History & Flight Recordings Replay")
 
+                # 6d. Opt-in Live Camera PiP overlay on desktop (1440x900)
+                page.locator("#camera-pip-btn").click()
+                page.wait_for_selector("#camera-pip:not([hidden])")
+                page.wait_for_function(
+                    "() => { const st = document.querySelector('#camera-pip-status'); return st && st.hidden; }",
+                    timeout=5000,
+                )
+                page.wait_for_timeout(350)
+                snap("06d-run-camera-pip-1440.png", "Run & monitor · Opt-in Live Camera PiP Overlay")
+                page.locator("#camera-pip-close-btn").click()
+                page.wait_for_selector("#camera-pip", state="hidden")
+
                 # 7. Tool library with T999990 Probe Calibration open
                 page.goto(f"{base}/#tools", wait_until="domcontentloaded")
                 page.wait_for_selector('[data-action="toggle-probe-cal"]')
@@ -309,6 +322,18 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 page.locator("#job-history-panel").scroll_into_view_if_needed()
                 page.wait_for_timeout(300)
                 snap("13-run-history-tablet-1024.png", "Run & monitor · Merged Job History (Shop Tablet 1024×768)", "1024x768")
+
+                page.goto(f"{base}/#pendant", wait_until="domcontentloaded")
+                page.wait_for_selector("#pendant-cockpit")
+                page.locator("#camera-pip-btn").click()
+                page.wait_for_selector("#camera-pip:not([hidden])")
+                page.wait_for_function(
+                    "() => { const st = document.querySelector('#camera-pip-status'); return st && st.hidden; }",
+                    timeout=5000,
+                )
+                page.wait_for_timeout(350)
+                snap("14-pendant-camera-pip-tablet-1024.png", "Control & pendant · Opt-in Live Camera PiP (Shop Tablet 1024×768)", "1024x768")
+                page.locator("#camera-pip-close-btn").click()
 
                 browser.close()
         finally:

@@ -63,6 +63,7 @@ type Controller struct {
 	Events               *Events
 	audio                *audioManager
 	media                *mediaRecorder
+	camera               *cameraHub
 	sim                  *simulator.Server
 	simOwned             bool
 	simWorkpieceSync     bool
@@ -211,6 +212,7 @@ func Open(ctx context.Context, cfg Config) (*Controller, error) {
 		}
 	}
 	c.ctx, c.cancel = context.WithCancel(ctx)
+	c.camera = newCameraHub(c)
 	c.media = newMediaRecorder(c)
 	c.session = newSession(address, cfg.Timeout, cfg.StaleAfter, c.Events)
 	c.session.legacy = cfg.Protocol == "legacy"
@@ -292,6 +294,9 @@ func (c *Controller) Close() {
 	c.cancel()
 	if c.media != nil {
 		c.media.close()
+	}
+	if c.camera != nil {
+		c.camera.close()
 	}
 	if c.audio != nil {
 		c.audio.close()

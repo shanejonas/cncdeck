@@ -545,7 +545,8 @@
         "global_run_bar_control",
         "global_approval_drawer",
         "global_agent_activity_drawer",
-        "follow_agent_activity"
+        "follow_agent_activity",
+        "camera_pip_overlay"
       ],
       "forms": ["login-form", "machine-tool-form", "job-restart-form"],
       "actions": [
@@ -564,6 +565,30 @@
           "clicks": 1,
           "confirmations": 0,
           "handler_id": "open-agent-activity"
+        },
+        {
+          "id": "toggle_camera_pip",
+          "label": "Live cam",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "toggle-camera-pip"
+        },
+        {
+          "id": "cycle_camera_pip_size",
+          "label": "Cycle camera size",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "cycle-camera-pip-size"
+        },
+        {
+          "id": "close_camera_pip",
+          "label": "Close live camera",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "close-camera-pip"
         }
       ],
       "edges": ["pendant", "run", "agent"]
@@ -650,6 +675,9 @@
     "open-approval-drawer",
     "open-agent-activity",
     "toggle-agent-follow",
+    "toggle-camera-pip",
+    "cycle-camera-pip-size",
+    "close-camera-pip",
     "approve-proposal",
     "reject-proposal",
     "select-machine-tool",

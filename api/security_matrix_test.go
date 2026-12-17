@@ -558,6 +558,7 @@ func TestOpenAPIParityWithRoutes(t *testing.T) {
 		{"/vision/checkpoints/{id}/image", []string{"get"}},
 		{"/camera/status", []string{"get"}},
 		{"/camera/snapshot", []string{"get"}},
+		{"/camera/stream", []string{"get"}},
 		{"/vacuum", []string{"get"}},
 		{"/vacuum/policy", []string{"put"}},
 		{"/vacuum/ext", []string{"post"}},

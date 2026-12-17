@@ -506,6 +506,7 @@ def run_live_dom_audit(graph: dict) -> tuple[list[str], list[str]]:
                 "--db", str(tmp_path / "state.db"),
                 "--config-directory", str(tmp_path / "config"),
                 "--firmware-directory", str(tmp_path / "firmware"),
+                "--camera-url", "sim://",
             ],
             cwd=tmp,
             env=env,

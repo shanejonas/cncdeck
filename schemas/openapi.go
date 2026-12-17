@@ -1719,17 +1719,26 @@ func buildPaths() map[string]any {
 				}),
 		},
 		"/camera/status": map[string]any{
-			"get": op("Vision & Camera", "getCameraStatus", "Check camera snapshot configuration",
-				"Reports whether a camera snapshot URL is configured on the CNCdeck daemon.",
+			"get": op("Vision & Camera", "getCameraStatus", "Check camera snapshot and stream status",
+				"Reports whether a camera source is configured on the CNCdeck daemon and live MJPEG hub status.",
 				nil, nil,
-				map[string]any{"200": jsonResponse("Camera configuration status", map[string]any{
-					"type":       "object",
-					"properties": map[string]any{"configured": boolType()},
+				map[string]any{"200": jsonResponse("Camera configuration and stream status", map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"configured":          boolType(),
+						"streaming_supported": boolType(),
+						"backend":             stringType(),
+						"stream_url":          stringType(),
+						"stream_capturing":    boolType(),
+						"stream_subscribers":  integerType(),
+						"stream_fps":          numberType(),
+						"stream_frame_count":  integerType(),
+					},
 				})}),
 		},
 		"/camera/snapshot": map[string]any{
 			"get": op("Vision & Camera", "getCameraSnapshot", "Proxy a live camera snapshot",
-				"Fetches and streams a live JPEG, PNG, or WebP frame from the configured camera URL with a 5-second timeout and 10 MiB size limit.",
+				"Fetches and streams a live JPEG, PNG, or WebP frame from the configured camera URL or active single-owner camera hub.",
 				nil, nil,
 				map[string]any{
 					"200": map[string]any{
@@ -1738,6 +1747,27 @@ func buildPaths() map[string]any {
 							"image/jpeg": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
 							"image/png":  map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
 							"image/webp": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
+						},
+					},
+				}),
+		},
+		"/camera/stream": map[string]any{
+			"get": op("Vision & Camera", "getCameraStream", "Stream live MJPEG video from the single-owner camera hub",
+				"Streams multipart/x-mixed-replace JPEG frames from the daemon's single-owner camera hub without contending with flight MP4 recording or snapshots.",
+				[]map[string]any{
+					{
+						"name":        "fps",
+						"in":          "query",
+						"required":    false,
+						"description": "Target maximum frames per second (1 to 30, default 15).",
+						"schema":      integerType(),
+					},
+				}, nil,
+				map[string]any{
+					"200": map[string]any{
+						"description": "Live multipart/x-mixed-replace MJPEG frame stream",
+						"content": map[string]any{
+							"multipart/x-mixed-replace": map[string]any{"schema": map[string]any{"type": "string", "format": "binary"}},
 						},
 					},
 				}),
