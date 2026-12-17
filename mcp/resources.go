@@ -83,6 +83,12 @@ func resourceDefinitions() []resourceDefinition {
 			MimeType:    "application/json",
 		},
 		{
+			URI:         "cncdeck://fai-plans",
+			Name:        "Staged First-Article Inspection Plans",
+			Description: "Staged CAD-derived and custom first-article inspection (FAI) plans ready to execute on the machine.",
+			MimeType:    "application/json",
+		},
+		{
 			URI:         "cncdeck://fai-reports",
 			Name:        "First-Article Inspection Reports",
 			Description: "Persisted first-article inspection (FAI) reports with feature measurements, tolerance verdicts, and suggested radial compensations.",
@@ -172,6 +178,8 @@ func (s *Server) handleResourcesRead(ctx context.Context, req rpcRequest) *rpcRe
 				"watchdog": policy,
 			}
 		}
+	case "cncdeck://fai-plans":
+		data, err = s.ctrl.ListFAIPlans()
 	case "cncdeck://fai-reports":
 		data, err = s.ctrl.ListFAIReports()
 	case "cncdeck://surface-maps":

@@ -148,6 +148,7 @@ func TestTokenAuthAcrossAllWaveRoutes(t *testing.T) {
 		// Metrology & workholding (probe-calibration returns 200 {"calibrated":false} when uncalibrated)
 		{"metrology-probe-cal", http.MethodGet, "/metrology/probe-calibration", nil, false},
 		{"metrology-fai", http.MethodGet, "/metrology/fai", nil, false},
+		{"metrology-fai-plans", http.MethodGet, "/metrology/fai/plans", nil, false},
 		{"metrology-surface-maps", http.MethodGet, "/metrology/surface-maps", nil, false},
 		{"workholding-presets", http.MethodGet, "/workspace/workholding/presets", nil, false},
 		{"machining-setup", http.MethodGet, "/machining/setup", nil, false},
@@ -567,6 +568,9 @@ func TestOpenAPIParityWithRoutes(t *testing.T) {
 		{"/telemetry/recordings", []string{"get"}},
 		{"/metrology/probe-calibration", []string{"get"}},
 		{"/metrology/fai", []string{"get"}},
+		{"/metrology/fai/plans", []string{"get", "post"}},
+		{"/metrology/fai/plans/{id}", []string{"get", "delete"}},
+		{"/metrology/fai/plans/{id}/run", []string{"post"}},
 		{"/metrology/surface-maps", []string{"get"}},
 		{"/autonomy", []string{"get", "put"}},
 		{"/autonomy/evaluate", []string{"post"}},

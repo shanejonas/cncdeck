@@ -718,6 +718,55 @@ details.machine-probing { margin-top: 0; }
   margin-bottom: 14px;
 }
 .metro-fai-report:last-of-type { margin-bottom: 0; }
+.fai-panel-sub { margin: 4px 0 0; }
+.fai-plan-list { display: grid; gap: 14px; }
+.fai-plan-card {
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--green);
+  border-radius: 9px;
+  padding: 16px;
+  background: #111113;
+}
+.fai-plan-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.fai-plan-heading { min-width: 0; flex: 1 1 280px; }
+.fai-plan-heading h3 { margin: 0 0 8px; font-size: 15px; color: #f3f0eb; }
+.fai-plan-meta { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.fai-plan-actions { flex-shrink: 0; }
+.fai-plan-actions button { min-height: 38px; padding: 6px 12px; font-size: 12px; white-space: nowrap; }
+@media (max-width: 1100px), (pointer: coarse) {
+  .fai-plan-actions button { min-height: 44px; padding: 8px 14px; }
+}
+.fai-plan-notes { margin: 0 0 12px; font-size: 12px; color: var(--muted); }
+.fai-plan-foot { margin: 10px 0 0; }
+.fai-plan-card .num, .metro-fai-report .num { text-align: right; font-variant-numeric: tabular-nums; }
+.fai-plan-card td.mono, .metro-fai-report td.mono { font-variant-numeric: tabular-nums; }
+.fai-editor-box {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 16px;
+  background: #111113;
+  margin-bottom: 16px;
+}
+.fai-editor-box h3 { margin: 0; }
+.setup-sheet-links { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.setup-sheet-links a.badge {
+  text-decoration: none;
+  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  transition: filter 120ms ease, border-color 120ms ease;
+}
+.setup-sheet-links a.badge:hover {
+  filter: brightness(1.15);
+  border-color: var(--green);
+}
 .metro-heatmap-box {
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -1736,12 +1785,6 @@ details.machine-chatter { margin-top: 0; }
   padding: 6px 11px;
   font-size: 12px;
 }
-.setup-sheet-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
-}
 .tele-replay-box {
   border: 1px solid #765032;
   border-radius: 9px;
@@ -1800,6 +1843,7 @@ details.machine-chatter { margin-top: 0; }
   background: #111113;
   margin-bottom: 12px;
 }
+.empty.compact:last-child { margin-bottom: 0; }
 .tl-filter-pills button.tl-filter-active {
   background: #241910;
   color: #ffac70;

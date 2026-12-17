@@ -119,6 +119,14 @@ func classifyMCPTool(name string, rawArgs json.RawMessage) toolActivityMeta {
 	// Inspection -> #inspect
 	case "run_fai_plan":
 		return toolActivityMeta{phase: "physical", targetRoute: "#inspect?tab=metrology", summary: "Running First-Article Inspection", actionClass: carvera.ActionProbe}
+	case "save_fai_plan":
+		nm := strArg("name")
+		if nm != "" {
+			return toolActivityMeta{phase: "background", targetRoute: "#inspect?tab=metrology", summary: "Staging FAI plan " + nm}
+		}
+		return toolActivityMeta{phase: "background", targetRoute: "#inspect?tab=metrology", summary: "Staging FAI inspection plan"}
+	case "delete_fai_plan":
+		return toolActivityMeta{phase: "background", targetRoute: "#inspect?tab=metrology", summary: "Deleting staged FAI plan"}
 	case "save_setup_sheet", "update_setup_operation":
 		return toolActivityMeta{phase: "background", targetRoute: "#inspect", summary: "Updating setup sheet"}
 

@@ -303,6 +303,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 			errors.Is(err, carvera.ErrFlightRecordingNotFound),
 			errors.Is(err, carvera.ErrProbeCalibrationNotFound),
 			errors.Is(err, carvera.ErrFAIReportNotFound),
+			errors.Is(err, carvera.ErrFAIPlanNotFound),
 			errors.Is(err, carvera.ErrSurfaceMapNotFound),
 			errors.Is(err, carvera.ErrCheckpointNotFound),
 			errors.Is(err, carvera.ErrCalibrationNotFound),

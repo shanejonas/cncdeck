@@ -355,24 +355,41 @@
     "inspect.metrology": {
       "label": "Inspect & ops · Metrology & FAI",
       "route": "#inspect?tab=metrology",
-      "selector": "#fai-visual-builder",
+      "selector": ".metrology-console",
       "capabilities": [
+        "stage_fai_plans",
         "first_article_inspection",
         "apply_fai_wear_comp"
       ],
       "forms": ["fai-run-form"],
       "actions": [
         {
-          "id": "run_fai",
-          "label": "Run FAI inspection",
+          "id": "new_fai_plan",
+          "label": "+ New custom plan",
           "kind": "routine",
           "clicks": 1,
           "confirmations": 0,
-          "handler_id": "fai-run-form",
+          "handler_id": "new-fai-plan"
+        },
+        {
+          "id": "run_saved_fai_plan",
+          "label": "Run inspection",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "run-saved-fai-plan",
           "uses_facts": ["job_completed"]
+        },
+        {
+          "id": "save_fai_plan",
+          "label": "Save plan",
+          "kind": "routine",
+          "clicks": 1,
+          "confirmations": 0,
+          "handler_id": "fai-run-form"
         }
       ],
-      "edges": ["inspect.sheets", "tools.crib"]
+      "edges": ["inspect.sheets", "setup.probe", "prepare.sim", "tools.crib"]
     },
     "tools.crib": {
       "label": "Tool library · Tool crib",
@@ -642,6 +659,11 @@
     "load-tool-direct": "api/web/tool-library.js",
     "new-tool-def": "api/web/tool-library.js",
     "new-setup-sheet": "api/web/setup-sheets.js",
+    "new-fai-plan": "api/web/metrology.js",
+    "run-saved-fai-plan": "api/web/metrology.js",
+    "save-and-run-fai-plan": "api/web/metrology.js",
+    "edit-fai-plan": "api/web/metrology.js",
+    "delete-fai-plan": "api/web/metrology.js",
     "apply-fai-wear-comp": "api/web/metrology.js",
     "inspect-flight-recording": "api/web/jobs.js",
     "analyze-flight-recording": "api/web/telemetry.js",

@@ -6,47 +6,6 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 
 const WCS_OPTIONS = ['G54', 'G55', 'G56', 'G57', 'G58', 'G59'];
 
-export const SAMPLE_FAI_FEATURES_JSON = JSON.stringify([
-  {
-    id: 'bore-1',
-    name: 'Bearing Bore Ø20',
-    kind: 'bore_diameter',
-    nominal_mm: 20.0,
-    tolerance_plus_mm: 0.025,
-    tolerance_minus_mm: 0.025,
-    probe_spec: {
-      routine: 'bore_center',
-      wcs: 'G54',
-      set_origin: false,
-      expected_diameter_mm: 20.0,
-      probe_depth_mm: 4,
-      clearance_mm: 5,
-      search_distance_mm: 15,
-      feed_mm_min: 60,
-    },
-  },
-  {
-    id: 'pocket-1',
-    name: 'Center Slot Width X',
-    kind: 'pocket_width',
-    nominal_mm: 30.0,
-    tolerance_plus_mm: 0.05,
-    tolerance_minus_mm: 0.05,
-    probe_spec: {
-      routine: 'web_pocket',
-      wcs: 'G54',
-      set_origin: false,
-      axis: 'X',
-      feature: 'pocket',
-      expected_diameter_mm: 30.0,
-      probe_depth_mm: 4,
-      clearance_mm: 5,
-      search_distance_mm: 15,
-      feed_mm_min: 60,
-    },
-  },
-], null, 2);
-
 // Map normalized height t in [0, 1] to a dark-theme elevation color ramp:
 // deep slate-blue (#1e3a8a) -> teal (#0d9488) -> warm amber (#f59e0b) -> bright orange-red (#ef4444)
 const ELEVATION_STOPS = [
@@ -605,16 +564,45 @@ const FAI_KINDS = [
   ['surface_z', 'Z surface height'],
 ];
 
-export function buildFaiProbeSpecFromRow(kind, nominal, wcs, axis) {
-  const base = { wcs: wcs || 'G54', set_origin: false, probe_depth_mm: 4, clearance_mm: 5, search_distance_mm: 15, feed_mm_min: 60 };
-  if (kind === 'bore_diameter') return { ...base, routine: 'bore_center', expected_diameter_mm: nominal };
-  if (kind === 'boss_width') return { ...base, routine: 'boss_center', expected_width_mm: nominal, expected_length_mm: nominal };
-  if (kind === 'pocket_width') return { ...base, routine: 'web_pocket', axis: axis || 'X', feature: 'pocket', expected_diameter_mm: nominal };
-  if (kind === 'web_width') return { ...base, routine: 'web_pocket', axis: axis || 'X', feature: 'web', expected_diameter_mm: nominal };
-  return { ...base, routine: 'z_surface', plate_thickness_mm: 0 };
+export function buildFaiProbeSpecFromRow(kind, nominal, wcs, axis, prevSpec = null) {
+  const prev = prevSpec && typeof prevSpec === 'object' ? { ...prevSpec } : {};
+  const base = {
+    probe_depth_mm: 4,
+    clearance_mm: 5,
+    search_distance_mm: 15,
+    feed_mm_min: 60,
+    ...prev,
+    wcs: wcs || prev.wcs || 'G54',
+    set_origin: false,
+  };
+  if (kind === 'bore_diameter') {
+    delete base.axis;
+    delete base.feature;
+    return { ...base, routine: 'bore_center', expected_diameter_mm: nominal };
+  }
+  if (kind === 'boss_width') {
+    delete base.feature;
+    const ax = axis || prev.axis || 'X';
+    return {
+      ...base,
+      routine: 'boss_center',
+      axis: ax,
+      expected_width_mm: ax === 'X' ? nominal : (Number.isFinite(prev.expected_width_mm) ? prev.expected_width_mm : nominal),
+      expected_length_mm: ax === 'Y' ? nominal : (Number.isFinite(prev.expected_length_mm) ? prev.expected_length_mm : nominal),
+    };
+  }
+  if (kind === 'pocket_width') {
+    return { ...base, routine: 'web_pocket', axis: axis || prev.axis || 'X', feature: 'pocket', expected_diameter_mm: nominal };
+  }
+  if (kind === 'web_width') {
+    return { ...base, routine: 'web_pocket', axis: axis || prev.axis || 'X', feature: 'web', expected_diameter_mm: nominal };
+  }
+  delete base.axis;
+  delete base.feature;
+  return { ...base, routine: 'z_surface', plate_thickness_mm: Number.isFinite(prev.plate_thickness_mm) ? prev.plate_thickness_mm : 0 };
 }
 
-export function blankFaiFeature(index = 1) {
+export function blankFaiFeature(index = 1, wcs = 'G54') {
   return {
     id: `feat-${index}`,
     name: `Feature ${index}`,
@@ -622,7 +610,25 @@ export function blankFaiFeature(index = 1) {
     nominal_mm: 20.0,
     tolerance_plus_mm: 0.05,
     tolerance_minus_mm: 0.05,
-    probe_spec: buildFaiProbeSpecFromRow('bore_diameter', 20.0, 'G54', 'X'),
+    probe_spec: buildFaiProbeSpecFromRow('bore_diameter', 20.0, wcs, 'X'),
+  };
+}
+
+export function blankFaiPlanFromContext(setupSheets = []) {
+  const sheet = Array.isArray(setupSheets) && setupSheets.length ? setupSheets[0] : null;
+  const activeOp = sheet?.operations?.find(o => o.status === 'in_progress')
+    || sheet?.operations?.find(o => o.status === 'pending')
+    || sheet?.operations?.[0]
+    || null;
+  const defaultWcs = activeOp?.wcs || 'G54';
+  return {
+    id: '',
+    name: sheet?.name ? `${sheet.name} — FAI` : 'First-Article Inspection',
+    part_number: sheet?.part_number || '',
+    setup_sheet_id: sheet?.id || '',
+    source: 'manual',
+    notes: '',
+    features: [blankFaiFeature(1, defaultWcs)],
   };
 }
 
@@ -635,15 +641,211 @@ function parseFaiDraftList(raw) {
   }
 }
 
-function faiCard(state, { fmt, date }) {
+function faiKindLabel(kind) {
+  return ({
+    bore_diameter: 'Bore Ø',
+    boss_diameter: 'Boss Ø',
+    pocket_width: 'Pocket width',
+    web_width: 'Web width',
+    boss_width: 'Boss width',
+    surface_z: 'Surface Z',
+    corner_xy: 'Corner XY',
+  })[kind] || FAI_KINDS.find(([id]) => id === kind)?.[1] || kind || '—';
+}
+
+function faiSourceLabel(source) {
+  const s = String(source || '').trim().toLowerCase();
+  if (s === 'solidcraft') return 'SolidCraft CAD';
+  if (s === 'camcraft') return 'CamCraft CAM';
+  if (s === 'agent') return 'Agent-staged';
+  if (s === 'manual') return 'Custom';
+  return source ? sentenceCase(source) : 'Agent-staged';
+}
+
+function formatSignedMM(value, fmt, digits = 4) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return '—';
+  const sign = n < 0 ? '−' : '+';
+  return `${sign}${fmt(Math.abs(n), digits)}`;
+}
+
+function virtualYieldBadgeClass(pct) {
+  const n = Number(pct);
+  if (!Number.isFinite(n)) return 'neutral';
+  if (n >= 95) return 'good';
+  if (n >= 80) return 'warn';
+  return 'bad';
+}
+
+function formatVirtualPrediction(feat, fmt) {
+  const hasDev = Number.isFinite(feat?.predicted_deviation_mm);
+  const hasYield = Number.isFinite(feat?.predicted_yield_pct);
+  if (!hasDev && !hasYield) return '—';
+  const parts = [];
+  if (hasDev) {
+    parts.push(`${formatSignedMM(feat.predicted_deviation_mm, fmt, 4)} mm`);
+  }
+  if (hasYield) {
+    parts.push(`${Number(feat.predicted_yield_pct).toFixed(1)}%`);
+  }
+  return parts.join(' · ');
+}
+
+function stagedPlansPanel(state, { fmt, date }) {
   const idle = state.status?.connected && !state.status?.stale && state.status?.report?.state === 'Idle';
+  const plans = Array.isArray(state.faiPlans) ? state.faiPlans : [];
+  const sheets = Array.isArray(state.setupSheets) ? state.setupSheets : [];
+  const draft = state.faiPlanDraft;
+  const runningId = state.faiRunningPlanId || '';
+
+  const cards = plans.length
+    ? `<div class="fai-plan-list">${plans.map(plan => {
+        const pid = esc(plan.id);
+        const isRunning = runningId === plan.id;
+        const linkedSheet = plan.setup_sheet_id ? sheets.find(s => s.id === plan.setup_sheet_id) : null;
+        const feats = Array.isArray(plan.features) ? plan.features : [];
+        const hasPred = feats.some(f => Number.isFinite(f.predicted_deviation_mm) || Number.isFinite(f.predicted_yield_pct));
+        const yieldBadge = Number.isFinite(plan.virtual_yield_pct)
+          ? `<span class="badge ${virtualYieldBadgeClass(plan.virtual_yield_pct)}">Virtual FAI ${Number(plan.virtual_yield_pct).toFixed(1)}%</span>`
+          : '';
+        const runTitle = idle
+          ? `Run all ${feats.length} probe feature(s) on the machine`
+          : 'Connect and idle the mill with the 3D touch probe to run inspection';
+        return `<article class="fai-plan-card" data-fai-plan-id="${pid}">
+          <div class="fai-plan-head">
+            <div class="fai-plan-heading">
+              <h3>${esc(plan.name)}</h3>
+              <div class="fai-plan-meta">
+                ${plan.part_number ? `<span class="badge neutral">${esc(plan.part_number)}</span>` : ''}
+                <span class="badge">${esc(faiSourceLabel(plan.source))}</span>
+                ${yieldBadge}
+                <span class="badge neutral">${feats.length} feature${feats.length === 1 ? '' : 's'}</span>
+                ${linkedSheet ? `<span class="badge neutral">Sheet: ${esc(linkedSheet.part_number || linkedSheet.name)}</span>` : ''}
+              </div>
+            </div>
+            <div class="actions fai-plan-actions">
+              <button type="button" data-action="run-saved-fai-plan" data-plan-id="${pid}" title="${esc(runTitle)}" ${idle && !runningId ? '' : 'disabled'}>${isRunning ? 'Probing…' : 'Run inspection'}</button>
+              <button type="button" class="secondary" data-action="edit-fai-plan" data-plan-id="${pid}">Edit</button>
+              <button type="button" class="danger" data-action="delete-fai-plan" data-plan-id="${pid}">Delete</button>
+            </div>
+          </div>
+          ${plan.notes ? `<p class="fai-plan-notes">${esc(plan.notes)}</p>` : ''}
+          <div class="table-wrap"><table>
+            <thead><tr><th>Feature</th><th>Kind</th><th>WCS</th><th class="num">Nominal (mm)</th><th class="num">Tol (−/+)</th>${hasPred ? '<th class="num">Virtual FAI</th>' : ''}</tr></thead>
+            <tbody>${feats.map(f => `<tr>
+              <td><strong>${esc(f.name || f.id)}</strong>${f.notes ? `<span class="job-subline">${esc(f.notes)}</span>` : ''}</td>
+              <td class="mono nowrap">${esc(faiKindLabel(f.kind))}</td>
+              <td class="mono nowrap">${esc(f.probe_spec?.wcs || 'G54')}</td>
+              <td class="mono num">${fmt(f.nominal_mm, 3)}</td>
+              <td class="mono num">−${fmt(f.tolerance_minus_mm, 3)} / +${fmt(f.tolerance_plus_mm, 3)}</td>
+              ${hasPred ? `<td class="mono num">${esc(formatVirtualPrediction(f, fmt))}</td>` : ''}
+            </tr>`).join('')}</tbody>
+          </table></div>
+          ${plan.updated_at ? `<p class="fine fai-plan-foot">Staged ${esc(date(plan.updated_at))}</p>` : ''}
+        </article>`;
+      }).join('')}</div>`
+    : `<div class="empty compact"><strong>No inspection plans staged yet</strong>Ask your agent to derive and stage CAD features from SolidCraft or CamCraft via <code>save_fai_plan</code>, or use <em>+ New custom plan</em> above to build one from your active setup sheet.</div>`;
+
+  let builderMarkup = '';
+  if (draft) {
+    const parsedFeatures = parseFaiDraftList(state.faiFeaturesDraft);
+    const visualRows = Array.isArray(parsedFeatures)
+      ? `<div class="fai-builder-list" id="fai-visual-builder">
+          ${parsedFeatures.map((f, idx) => {
+            const kind = f.kind || 'bore_diameter';
+            const axis = f.probe_spec?.axis || 'X';
+            const wcs = f.probe_spec?.wcs || 'G54';
+            const needsAxis = kind === 'pocket_width' || kind === 'web_width' || kind === 'boss_width';
+            return `<div class="fai-feature-row" data-fai-row="${idx}">
+              <div class="fai-feature-head">
+                <strong>Feature ${idx + 1}</strong>
+                <button type="button" class="quiet" data-action="fai-remove-feature" data-index="${idx}" ${parsedFeatures.length <= 1 ? 'disabled' : ''}>Remove</button>
+              </div>
+              <div class="form-grid three">
+                <div><label for="fai-f-${idx}-name">Name</label><input id="fai-f-${idx}-name" type="text" data-fai-field="name" value="${esc(f.name || '')}" required></div>
+                <div><label for="fai-f-${idx}-kind">Kind</label><select id="fai-f-${idx}-kind" data-fai-field="kind">${FAI_KINDS.map(([id, label]) => `<option value="${id}" ${kind === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></div>
+                <div><label for="fai-f-${idx}-wcs">WCS</label><select id="fai-f-${idx}-wcs" data-fai-field="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
+              </div>
+              <div class="form-grid three">
+                <div><label for="fai-f-${idx}-nominal">Nominal (mm)</label><input id="fai-f-${idx}-nominal" type="number" step="0.001" data-fai-field="nominal_mm" value="${esc(f.nominal_mm ?? 20)}"></div>
+                <div><label for="fai-f-${idx}-tolp">+Tol (mm)</label><input id="fai-f-${idx}-tolp" type="number" min="0" step="0.001" data-fai-field="tolerance_plus_mm" value="${esc(f.tolerance_plus_mm ?? 0.05)}"></div>
+                <div><label for="fai-f-${idx}-tolm">−Tol (mm)</label><input id="fai-f-${idx}-tolm" type="number" min="0" step="0.001" data-fai-field="tolerance_minus_mm" value="${esc(f.tolerance_minus_mm ?? 0.05)}"></div>
+              </div>
+              ${needsAxis ? `<div class="form-grid"><div><label for="fai-f-${idx}-axis">Axis</label><select id="fai-f-${idx}-axis" data-fai-field="axis"><option value="X" ${axis === 'X' ? 'selected' : ''}>X axis</option><option value="Y" ${axis === 'Y' ? 'selected' : ''}>Y axis</option></select></div></div>` : ''}
+            </div>`;
+          }).join('')}
+          <div class="actions">
+            <button type="button" class="secondary" data-action="fai-add-feature">+ Add feature</button>
+          </div>
+        </div>`
+      : '<p class="fine">Custom JSON active below (fix JSON syntax to re-enable visual builder).</p>';
+
+    const saveRunTitle = idle
+      ? 'Save this plan and immediately run 3D probe inspection on the machine'
+      : 'Connect and idle the mill with the 3D touch probe to run immediately';
+    builderMarkup = `<form id="fai-run-form" class="fai-editor-box">
+      <div class="panel-head">
+        <h3>${draft.id ? 'Edit inspection plan' : 'New custom inspection plan'}</h3>
+        <button type="button" class="quiet" data-action="cancel-fai-plan">Cancel</button>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label for="fai-name">Inspection plan name</label>
+          <input id="fai-name" name="name" type="text" value="${esc(draft.name || '')}" placeholder="e.g. Op 2 Workstop First Article" required>
+        </div>
+        <div>
+          <label for="fai-part-number">Part number (optional)</label>
+          <input id="fai-part-number" name="part_number" type="text" value="${esc(draft.part_number || '')}" placeholder="e.g. CNCDECK-002">
+        </div>
+      </div>
+      <div class="field">
+        <label for="fai-notes">Notes (optional)</label>
+        <input id="fai-notes" name="notes" type="text" value="${esc(draft.notes || '')}" placeholder="CAD / probing notes or tolerances">
+      </div>
+      ${visualRows}
+      <details class="section-space" id="fai-json-details" ${parsedFeatures === null ? 'open' : ''}>
+        <summary>Advanced: edit raw features JSON</summary>
+        <div class="field">
+          <label for="fai-features-json">Features JSON array</label>
+          <textarea id="fai-features-json" name="features_json" rows="8" spellcheck="false">${esc(state.faiFeaturesDraft || '[]')}</textarea>
+        </div>
+      </details>
+      <div class="actions section-space">
+        <button type="submit">Save plan</button>
+        <button type="button" class="secondary" data-action="save-and-run-fai-plan" title="${esc(saveRunTitle)}" ${idle && !runningId ? '' : 'disabled'}>Save &amp; run now</button>
+        <button type="button" class="quiet" data-action="cancel-fai-plan">Cancel</button>
+      </div>
+    </form>`;
+  }
+
+  return `<section class="panel" id="fai-plans-panel" aria-labelledby="metro-fai-plans-title">
+    <div class="panel-head">
+      <div>
+        <h2 id="metro-fai-plans-title">Inspection Plans</h2>
+        <p class="fine fai-panel-sub">CAD-derived plans staged by your agent (or custom plans) ready for one-click 3D probe verification.</p>
+      </div>
+      <div class="actions">
+        <span class="badge neutral">${plans.length} staged</span>
+        ${draft ? '' : '<button type="button" class="secondary" data-action="new-fai-plan">+ New custom plan</button>'}
+      </div>
+    </div>
+    ${builderMarkup}
+    ${cards}
+  </section>`;
+}
+
+function faiReportsPanel(state, { fmt, date }) {
   const reports = Array.isArray(state.faiReports) ? state.faiReports : [];
   const cutters = (state.toolLibrary || []).filter(t => t.number >= 1 && t.number <= 99).sort((a, b) => a.number - b.number);
   const defaultWearTool = state.status?.report?.tool?.[0] >= 1 && state.status?.report?.tool?.[0] <= 99
     ? state.status.report.tool[0]
     : (cutters[0]?.number || 1);
 
-  const reportsMarkup = reports.length ? reports.slice(0, 6).map(rep => `
+  const visibleReports = reports.slice(0, 6);
+  const reportsMarkup = visibleReports.length ? visibleReports.map(rep => {
+    const feats = Array.isArray(rep.features) ? rep.features : [];
+    const hasPred = feats.some(f => Number.isFinite(f.predicted_deviation_mm) || Number.isFinite(f.predicted_yield_pct));
+    return `
     <div class="metro-fai-report">
       <div class="panel-head">
         <div>
@@ -651,15 +853,15 @@ function faiCard(state, { fmt, date }) {
           ${rep.part_number ? `<span class="badge neutral">${esc(rep.part_number)}</span>` : ''}
         </div>
         <div class="actions">
-          <span class="badge ${rep.passed ? '' : 'bad'}">${rep.passed ? 'PASS' : 'FAIL'} · ${rep.pass_count}/${rep.pass_count + rep.fail_count}</span>
+          <span class="badge ${rep.passed ? 'good' : 'bad'}">${rep.passed ? 'PASS' : 'FAIL'} · ${rep.pass_count}/${rep.pass_count + rep.fail_count}</span>
           <button type="button" class="quiet" data-action="export-fai-csv" data-report-id="${esc(rep.id)}">Export CSV</button>
           <button type="button" class="quiet" data-action="export-fai-md" data-report-id="${esc(rep.id)}">Export MD</button>
           <small class="fine">${esc(date(rep.completed_at || rep.created_at))}</small>
         </div>
       </div>
       <div class="table-wrap"><table>
-        <thead><tr><th>Feature</th><th>Kind</th><th>Nominal</th><th>Measured</th><th>Deviation</th><th>Tol (−/+)</th><th>Radial Comp</th><th>Result</th></tr></thead>
-        <tbody>${(rep.features || []).map((f, idx) => {
+        <thead><tr><th>Feature</th><th>Kind</th><th class="num">Nominal</th>${hasPred ? '<th class="num">Virtual Pred</th>' : ''}<th class="num">Measured</th><th class="num">Deviation</th><th class="num">Tol (−/+)</th><th class="num">Radial Comp</th><th>Result</th></tr></thead>
+        <tbody>${feats.map((f, idx) => {
           const hasComp = Number.isFinite(f.suggested_radial_comp_mm) && Math.abs(f.suggested_radial_comp_mm) >= 0.0005 && cutters.length > 0;
           const compSelectId = `fai-comp-tool-${esc(rep.id)}-${idx}`;
           const compAction = hasComp
@@ -670,87 +872,34 @@ function faiCard(state, { fmt, date }) {
             : '';
           return `<tr>
           <td><strong>${esc(f.name)}</strong>${f.error ? `<span class="job-error">${esc(sentenceCase(f.error))}</span>` : ''}</td>
-          <td class="mono">${esc(f.kind)}</td>
-          <td class="mono">${fmt(f.nominal_mm, 3)}</td>
-          <td class="mono">${fmt(f.measured_mm, 3)}</td>
-          <td class="mono ${f.pass ? 'good' : 'bad'}">${f.deviation_mm >= 0 ? '+' : ''}${fmt(f.deviation_mm, 4)}</td>
-          <td class="mono">−${fmt(f.tolerance_minus_mm, 3)} / +${fmt(f.tolerance_plus_mm, 3)}</td>
-          <td class="mono">${f.suggested_radial_comp_mm >= 0 ? '+' : ''}${fmt(f.suggested_radial_comp_mm, 4)} mm${compAction}</td>
-          <td><span class="badge ${f.pass ? '' : 'bad'}">${f.pass ? 'Pass' : 'Fail'}</span></td>
+          <td class="mono nowrap">${esc(faiKindLabel(f.kind))}</td>
+          <td class="mono num">${fmt(f.nominal_mm, 3)}</td>
+          ${hasPred ? `<td class="mono num">${esc(formatVirtualPrediction(f, fmt))}</td>` : ''}
+          <td class="mono num">${fmt(f.measured_mm, 3)}</td>
+          <td class="mono num ${f.pass ? 'good' : 'bad'}">${formatSignedMM(f.deviation_mm, fmt, 4)}</td>
+          <td class="mono num">−${fmt(f.tolerance_minus_mm, 3)} / +${fmt(f.tolerance_plus_mm, 3)}</td>
+          <td class="mono num">${formatSignedMM(f.suggested_radial_comp_mm, fmt, 4)} mm${compAction}</td>
+          <td><span class="badge ${f.pass ? 'good' : 'bad'}">${f.pass ? 'Pass' : 'Fail'}</span></td>
         </tr>`;
         }).join('')}</tbody>
       </table></div>
-    </div>
-  `).join('') : '<div class="empty compact">No FAI reports yet — define features below and run a first-article inspection to verify machined bores, bosses, webs, and pockets.</div>';
+    </div>`;
+  }).join('') + (reports.length > visibleReports.length ? `<p class="fine">Showing latest ${visibleReports.length} of ${reports.length} inspection reports.</p>` : '')
+    : '<div class="empty compact">No FAI reports yet — run any staged plan above (or trigger <code>run_fai_plan</code> over MCP) to capture live 3D probe measurements and radial wear compensation.</div>';
 
-  const parsedFeatures = parseFaiDraftList(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON);
-  const visualRows = Array.isArray(parsedFeatures)
-    ? `<div class="fai-builder-list" id="fai-visual-builder">
-        ${parsedFeatures.map((f, idx) => {
-          const kind = f.kind || 'bore_diameter';
-          const axis = f.probe_spec?.axis || 'X';
-          const wcs = f.probe_spec?.wcs || 'G54';
-          const needsAxis = kind === 'pocket_width' || kind === 'web_width';
-          return `<div class="fai-feature-row" data-fai-row="${idx}">
-            <div class="fai-feature-head">
-              <strong>Feature ${idx + 1}</strong>
-              <button type="button" class="quiet" data-action="fai-remove-feature" data-index="${idx}" ${parsedFeatures.length <= 1 ? 'disabled' : ''}>Remove</button>
-            </div>
-            <div class="form-grid three">
-              <div><label for="fai-f-${idx}-name">Name</label><input id="fai-f-${idx}-name" type="text" data-fai-field="name" value="${esc(f.name || '')}" required></div>
-              <div><label for="fai-f-${idx}-kind">Kind</label><select id="fai-f-${idx}-kind" data-fai-field="kind">${FAI_KINDS.map(([id, label]) => `<option value="${id}" ${kind === id ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select></div>
-              <div><label for="fai-f-${idx}-wcs">WCS</label><select id="fai-f-${idx}-wcs" data-fai-field="wcs">${WCS_OPTIONS.map(w => `<option value="${w}" ${wcs === w ? 'selected' : ''}>${w}</option>`).join('')}</select></div>
-            </div>
-            <div class="form-grid three">
-              <div><label for="fai-f-${idx}-nominal">Nominal (mm)</label><input id="fai-f-${idx}-nominal" type="number" step="0.001" data-fai-field="nominal_mm" value="${esc(f.nominal_mm ?? 20)}"></div>
-              <div><label for="fai-f-${idx}-tolp">+Tol (mm)</label><input id="fai-f-${idx}-tolp" type="number" min="0" step="0.001" data-fai-field="tolerance_plus_mm" value="${esc(f.tolerance_plus_mm ?? 0.05)}"></div>
-              <div><label for="fai-f-${idx}-tolm">−Tol (mm)</label><input id="fai-f-${idx}-tolm" type="number" min="0" step="0.001" data-fai-field="tolerance_minus_mm" value="${esc(f.tolerance_minus_mm ?? 0.05)}"></div>
-            </div>
-            ${needsAxis ? `<div class="form-grid"><div><label for="fai-f-${idx}-axis">Axis</label><select id="fai-f-${idx}-axis" data-fai-field="axis"><option value="X" ${axis === 'X' ? 'selected' : ''}>X axis</option><option value="Y" ${axis === 'Y' ? 'selected' : ''}>Y axis</option></select></div></div>` : ''}
-          </div>`;
-        }).join('')}
-        <div class="actions">
-          <button type="button" class="secondary" data-action="fai-add-feature">+ Add feature</button>
-          <button type="button" class="quiet" data-action="load-sample-fai">Reset sample features</button>
-        </div>
-      </div>`
-    : '<p class="fine">Custom JSON active below (fix JSON syntax to re-enable visual builder).</p>';
-
-  return `<section class="panel" aria-labelledby="metro-fai-title">
+  return `<section class="panel" id="fai-reports-panel" aria-labelledby="metro-fai-title">
     <div class="panel-head">
-      <h2 id="metro-fai-title">First-Article Inspection (FAI)</h2>
-      <span class="badge neutral">${reports.length} reports</span>
+      <h2 id="metro-fai-title">Inspection Reports</h2>
+      <span class="badge neutral">${reports.length} report${reports.length === 1 ? '' : 's'}</span>
     </div>
     ${reportsMarkup}
-    <form id="fai-run-form" class="section-space">
-      <div class="form-grid">
-        <div>
-          <label for="fai-name">Inspection plan name</label>
-          <input id="fai-name" name="name" type="text" value="Motor Mount First Article" required>
-        </div>
-        <div>
-          <label for="fai-part-number">Part number (optional)</label>
-          <input id="fai-part-number" name="part_number" type="text" placeholder="e.g. MM-204-REV-B">
-        </div>
-      </div>
-      ${visualRows}
-      <details class="section-space" id="fai-json-details">
-        <summary>Advanced: edit raw features JSON</summary>
-        <div class="field">
-          <label for="fai-features-json">Features JSON array</label>
-          <textarea id="fai-features-json" name="features_json" rows="8" spellcheck="false" required>${esc(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON)}</textarea>
-        </div>
-      </details>
-      <div class="actions section-space">
-        <button type="submit" ${idle ? '' : 'disabled'}>Run FAI inspection</button>
-      </div>
-    </form>
   </section>`;
 }
 
 export function metrologyView(state, helpers) {
   return `<div class="metrology-console">
-    ${faiCard(state, helpers)}
+    ${stagedPlansPanel(state, helpers)}
+    ${faiReportsPanel(state, helpers)}
     <section class="panel metro-workflow-callout">
       <p class="fine">Looking for 3D probing, stock skew, or Z height maps? Open <a href="#setup?tab=probe">Setup &amp; stock → Locate &amp; 3D Probe</a>. For G-code XY rotation or Z-warp transforms, open <a href="#prepare">Prepare &amp; simulate</a>.</p>
     </section>

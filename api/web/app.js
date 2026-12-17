@@ -6,7 +6,7 @@ import {blankToolDefinition,syncToolDraftFromForm,toolLibraryPanel,toolLibraryTa
 import {fetchCameraDataURL,fetchImageAsDataURL,machineExtrasView,updateOverrideLive} from './probing.js';
 import {attachReplayControllers,flightReplayMarkup,telemetryPanelView,updateTelemetryCharts,vacuumPolicyView} from './telemetry.js';
 import {chatterPanelMarkup,createChatterMonitor} from './chatter.js';
-import {attachHeatmapInteractions,blankFaiFeature,buildFaiProbeSpecFromRow,metrologyView,SAMPLE_FAI_FEATURES_JSON} from './metrology.js';
+import {attachHeatmapInteractions,blankFaiFeature,blankFaiPlanFromContext,buildFaiProbeSpecFromRow,metrologyView} from './metrology.js';
 import {createGamepadController,pendantView} from './pendant.js';
 import {createCameraPiPController} from './camera-stream.js';
 const $ = (selector, root = document) => root.querySelector(selector);
@@ -65,7 +65,7 @@ function readStoredFollowPref() {
 function saveStoredFollowPref(on) {
   try { localStorage.setItem(FOLLOW_STORAGE_KEY, on ? '1' : '0'); } catch {}
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],agentActivity:[],followAgent:readStoredFollowPref(),followPaused:false,followNavigating:false,setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiFeaturesDraft:SAMPLE_FAI_FEATURES_JSON,busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],agentActivity:[],followAgent:readStoredFollowPref(),followPaused:false,followNavigating:false,setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiPlans:[],faiPlanDraft:null,faiFeaturesDraft:'[]',faiRunningPlanId:'',busy:false,offline:false,authenticated:false,token:'',source:'community'};
 const isPendingAction = (action, id = '') =>
   !!state.pendingAction && state.pendingAction.action === action && (!id || !state.pendingAction.id || String(state.pendingAction.id) === String(id));
 async function withPendingAction(action, id, label, fn) {
@@ -270,7 +270,7 @@ function restoreFields() {
 function headers() { return {'X-CNCdeck-Client':'web', ...(state.token ? {Authorization:`Bearer ${state.token}`} : {})}; }
 const newRequestKey=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
 async function api(path, method = 'GET', body = undefined, raw = false) {
-  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run' || path === '/metrology/fai/run') ? 370000 : path.endsWith('/timelapse') ? 210000 : 145000;
+  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run' || path === '/metrology/fai/run' || /^\/metrology\/fai\/plans\/[^/]+\/run$/.test(path)) ? 370000 : path.endsWith('/timelapse') ? 210000 : 145000;
   const res = await fetch(path, {method, credentials:'omit', redirect:'error', headers:{...headers(), ...(body !== undefined ? {'Content-Type':raw ? 'application/octet-stream' : 'application/json'} : {}), ...(method==='POST' && (path.startsWith('/jobs?') || path.startsWith('/machining/manual/') || path === '/machining/restart/prepare' || /^\/machining\/jobs\/[^/]+\/start$/.test(path)) ? {'Idempotency-Key':newRequestKey()} : {})}, body:body === undefined ? undefined : raw ? body : JSON.stringify(body), signal:AbortSignal.timeout(timeoutMs)});
   if (res.status === 401) { showLogin(); throw new Error('The API token was not accepted. Enter the token configured on the daemon.'); }
   const text = await res.text();
@@ -528,8 +528,12 @@ async function readVacuumAndTelemetry(includeRecordings = false, refreshVacuum =
   await Promise.all(tasks);
 }
 async function readMetrology() {
-  const fai = await api('/metrology/fai').catch(() => []);
+  const [fai, plans] = await Promise.all([
+    api('/metrology/fai').catch(() => []),
+    api('/metrology/fai/plans').catch(() => []),
+  ]);
   state.faiReports = Array.isArray(fai) ? fai : [];
+  state.faiPlans = Array.isArray(plans) ? plans : [];
 }
 async function readPendant(includeReadiness = true) {
   const tasks = [
@@ -1941,6 +1945,106 @@ async function copyText(value) {
   try { document.execCommand('copy'); notify('Copied to clipboard.'); } catch { showError(new Error('Clipboard copy is unavailable in this browser.')); }
   finally { ta.remove(); }
 }
+async function ensureProbeToolReady(nextStepLabel) {
+  if (state.status?.report?.tool?.[0] === 999990 && state.status?.report?.state === 'Idle') return true;
+  await readMachine().catch(() => {});
+  if (state.machining?.cutter?.state === 'tool_change_wait' || state.status?.report?.state === 'Tool') {
+    notify(`3D Touch Probe (T999990) load is waiting — install the probe and confirm installation, then ${nextStepLabel}.`);
+    return false;
+  }
+  await api('/machining/cutter', 'POST', { tool: 999990, confirmed: true });
+  for (let i = 0; i < 4; i++) {
+    await new Promise(r => setTimeout(r, 150));
+    state.status = await api('/status');
+    await readMachine().catch(() => {});
+    if (state.status?.report?.tool?.[0] === 999990 && state.status?.report?.state === 'Idle') return true;
+    if (state.machining?.cutter?.state === 'tool_change_wait' || state.status?.report?.state === 'Tool') break;
+  }
+  notify(`3D Touch Probe (T999990) load started — install probe and confirm installation, then ${nextStepLabel}.`);
+  return false;
+}
+function faiRunSummaryNotice(report) {
+  const passCount = Number(report?.pass_count ?? 0);
+  const failCount = Number(report?.fail_count ?? 0);
+  const total = passCount + failCount;
+  if (!total) return 'First-article inspection completed.';
+  if (report?.passed) return `First-article inspection passed (${passCount}/${total} features within tolerance).`;
+  return `First-article inspection finished: ${passCount}/${total} passed (${failCount} failed — inspect report below).`;
+}
+function canRenderLiveStateChange() {
+  if (state.busy || editingFormInsideContent()) return false;
+  return state.page === 'run'
+    || state.page === 'tools'
+    || (state.page === 'inspect' && state.subtabs.inspect === 'metrology' && !state.faiPlanDraft);
+}
+function syncFaiDraftHeaderFields() {
+  if (!state.faiPlanDraft) return;
+  const nameEl = $('#fai-name');
+  const pnEl = $('#fai-part-number');
+  const notesEl = $('#fai-notes');
+  if (nameEl) state.faiPlanDraft.name = nameEl.value;
+  if (pnEl) state.faiPlanDraft.part_number = pnEl.value;
+  if (notesEl) state.faiPlanDraft.notes = notesEl.value;
+}
+function syncFaiVisualRowToDraft(changedEl) {
+  const builder = $('#fai-visual-builder');
+  if (!builder) return;
+  const row = changedEl.closest('[data-fai-row]');
+  if (!row) return;
+  const idx = Number(row.dataset.faiRow);
+  let list; try { list = JSON.parse(state.faiFeaturesDraft || '[]'); } catch { list = []; }
+  if (!Array.isArray(list)) list = [];
+  if (!Number.isInteger(idx) || idx < 0 || idx >= list.length) return;
+  const prev = list[idx] || blankFaiFeature(idx + 1);
+  const val = k => row.querySelector(`[data-fai-field="${k}"]`)?.value ?? '';
+  const parseFinite = (raw, fallback) => {
+    const trimmed = String(raw ?? '').trim();
+    if (trimmed === '') return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const kind = val('kind') || prev.kind || 'bore_diameter';
+  const nominal = parseFinite(val('nominal_mm'), Number.isFinite(prev.nominal_mm) ? prev.nominal_mm : 20);
+  const tolP = parseFinite(val('tolerance_plus_mm'), Number.isFinite(prev.tolerance_plus_mm) ? prev.tolerance_plus_mm : 0.05);
+  const tolM = parseFinite(val('tolerance_minus_mm'), Number.isFinite(prev.tolerance_minus_mm) ? prev.tolerance_minus_mm : 0.05);
+  const wcs = val('wcs') || prev.probe_spec?.wcs || 'G54';
+  const axis = val('axis') || prev.probe_spec?.axis || 'X';
+  list[idx] = {
+    ...prev,
+    id: prev.id || `feat-${idx + 1}`,
+    name: val('name') || `Feature ${idx + 1}`,
+    kind,
+    nominal_mm: nominal,
+    tolerance_plus_mm: tolP,
+    tolerance_minus_mm: tolM,
+    probe_spec: buildFaiProbeSpecFromRow(kind, nominal, wcs, axis, prev.probe_spec),
+  };
+  state.faiFeaturesDraft = JSON.stringify(list, null, 2);
+  const ta = $('#fai-features-json');
+  if (ta) ta.value = state.faiFeaturesDraft;
+}
+function buildFaiPlanPayloadFromForm(data) {
+  const rawJson = String(data.get('features_json') || state.faiFeaturesDraft || '').trim();
+  state.faiFeaturesDraft = rawJson;
+  let features;
+  try { features = JSON.parse(rawJson); } catch { throw new Error('Features JSON is not valid JSON.'); }
+  if (!Array.isArray(features) || !features.length) throw new Error('Features JSON must be a non-empty array.');
+  const prev = state.faiPlanDraft || {};
+  const plan = {
+    id: prev.id || '',
+    name: String(data.get('name') || 'First-Article Inspection').trim(),
+    part_number: String(data.get('part_number') || '').trim(),
+    setup_sheet_id: prev.setup_sheet_id || '',
+    job_id: prev.job_id || '',
+    source: prev.source || 'manual',
+    notes: String(data.get('notes') || '').trim(),
+    features,
+  };
+  if (Number.isFinite(prev.virtual_yield_pct)) {
+    plan.virtual_yield_pct = prev.virtual_yield_pct;
+  }
+  return plan;
+}
 document.addEventListener('submit',event=>{
   const form=event.target;
   if(form.classList?.contains('setup-op-link-form')){
@@ -2053,24 +2157,6 @@ document.addEventListener('submit',event=>{
     await readVacuumAndTelemetry(false);
     notify('Spindle watchdog policy saved.');
   });
-  async function ensureProbeToolReady(nextStepLabel) {
-    if (state.status?.report?.tool?.[0] === 999990 && state.status?.report?.state === 'Idle') return true;
-    await readMachine().catch(() => {});
-    if (state.machining?.cutter?.state === 'tool_change_wait' || state.status?.report?.state === 'Tool') {
-      notify(`3D Touch Probe (T999990) load is waiting — install the probe and confirm installation, then ${nextStepLabel}.`);
-      return false;
-    }
-    await api('/machining/cutter', 'POST', { tool: 999990, confirmed: true });
-    for (let i = 0; i < 4; i++) {
-      await new Promise(r => setTimeout(r, 150));
-      state.status = await api('/status');
-      await readMachine().catch(() => {});
-      if (state.status?.report?.tool?.[0] === 999990 && state.status?.report?.state === 'Idle') return true;
-      if (state.machining?.cutter?.state === 'tool_change_wait' || state.status?.report?.state === 'Tool') break;
-    }
-    notify(`3D Touch Probe (T999990) load started — install probe and confirm installation, then ${nextStepLabel}.`);
-    return false;
-  }
   if(form.id==='probe-cal-form') runAction(async()=>{
     if(!await ensureProbeToolReady('run calibration')) return;
     const spec={
@@ -2087,20 +2173,11 @@ document.addEventListener('submit',event=>{
     notify('3D probe calibration saved.');
   });
   if(form.id==='fai-run-form') runAction(async()=>{
-    const rawJson=String(data.get('features_json')||'').trim();
-    state.faiFeaturesDraft=rawJson;
-    let features;
-    try{features=JSON.parse(rawJson);}catch{throw new Error('Features JSON is not valid JSON.');}
-    if(!Array.isArray(features)||!features.length)throw new Error('Features JSON must be a non-empty array.');
-    if(!await ensureProbeToolReady('run FAI inspection')) return;
-    const plan={
-      name:String(data.get('name')||'First-Article Inspection').trim(),
-      part_number:String(data.get('part_number')||'').trim(),
-      features,
-    };
-    await api('/metrology/fai/run','POST',{plan,confirmed:true});
+    const plan = buildFaiPlanPayloadFromForm(data);
+    const saved = await api('/metrology/fai/plans','POST',plan);
+    state.faiPlanDraft = null;
     await readMetrology();
-    notify('First-article inspection completed.');
+    notify(`Saved inspection plan "${saved.name}".`);
   });
   if(form.id==='media-policy-form') runAction(async()=>{
     const cur=state.mediaPolicy?.policy || {};
@@ -2202,6 +2279,15 @@ document.addEventListener('click',event=>{
       }
       render();
       window.scrollTo(0, 0);
+      if (group === 'inspect' && tab === 'metrology' && !state.busy) {
+        readMetrology().then(() => {
+          if (state.page === 'inspect' && state.subtabs.inspect === 'metrology' && !state.faiPlanDraft) render();
+        }).catch(() => {});
+      } else if (group === 'inspect' && tab === 'sheets' && !state.busy) {
+        Promise.all([readSetupSheets(), readMetrology()]).then(() => {
+          if (state.page === 'inspect' && state.subtabs.inspect === 'sheets' && !state.setupSheetDraft) render();
+        }).catch(() => {});
+      }
     }
     return;
   }
@@ -2429,16 +2515,96 @@ document.addEventListener('click',event=>{
     }
     return;
   }
+  if(action==='new-fai-plan') {
+    const draft = blankFaiPlanFromContext(state.setupSheets);
+    state.faiPlanDraft = draft;
+    state.faiFeaturesDraft = JSON.stringify(draft.features, null, 2);
+    render();
+    $('#fai-name')?.focus();
+    return;
+  }
+  if(action==='edit-fai-plan') {
+    const existing = (state.faiPlans || []).find(p => p.id === b.dataset.planId);
+    if (!existing) return;
+    state.faiPlanDraft = structuredClone(existing);
+    state.faiFeaturesDraft = JSON.stringify(existing.features || [], null, 2);
+    render();
+    $('#fai-name')?.focus();
+    return;
+  }
+  if(action==='cancel-fai-plan') {
+    state.faiPlanDraft = null;
+    render();
+    return;
+  }
+  if(action==='delete-fai-plan') {
+    const pid = b.dataset.planId;
+    if (!pid) return;
+    const target = (state.faiPlans || []).find(p => p.id === pid);
+    runAction(async () => {
+      if (!await confirmAction('Delete inspection plan?', `Remove staged inspection plan "${target?.name || pid}"? Saved FAI reports are kept.`)) return;
+      await api(`/metrology/fai/plans/${encodeURIComponent(pid)}`, 'DELETE');
+      if (state.faiPlanDraft?.id === pid) state.faiPlanDraft = null;
+      await readMetrology();
+      notify('Deleted staged inspection plan.');
+    });
+    return;
+  }
+  if(action==='run-saved-fai-plan') {
+    const pid = b.dataset.planId;
+    if (!pid) return;
+    runAction(async () => {
+      if (!await ensureProbeToolReady('run FAI inspection')) return;
+      state.faiRunningPlanId = pid;
+      render();
+      try {
+        const rep = await api(`/metrology/fai/plans/${encodeURIComponent(pid)}/run`, 'POST', { confirmed: true });
+        await readMetrology();
+        notify(faiRunSummaryNotice(rep));
+      } finally {
+        state.faiRunningPlanId = '';
+      }
+    });
+    return;
+  }
+  if(action==='save-and-run-fai-plan') {
+    const form = $('#fai-run-form');
+    if (!form) return;
+    const data = new FormData(form);
+    runAction(async () => {
+      const plan = buildFaiPlanPayloadFromForm(data);
+      if (!await ensureProbeToolReady('run FAI inspection')) return;
+      const saved = await api('/metrology/fai/plans', 'POST', plan);
+      state.faiPlanDraft = null;
+      state.faiRunningPlanId = saved.id;
+      await readMetrology();
+      render();
+      try {
+        const rep = await api(`/metrology/fai/plans/${encodeURIComponent(saved.id)}/run`, 'POST', { confirmed: true });
+        await readMetrology();
+        notify(faiRunSummaryNotice(rep));
+      } finally {
+        state.faiRunningPlanId = '';
+      }
+    });
+    return;
+  }
   if(action==='fai-add-feature') {
-    let list; try { list = JSON.parse(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON); } catch { list = []; }
+    syncFaiDraftHeaderFields();
+    let list; try { list = JSON.parse(state.faiFeaturesDraft || '[]'); } catch { list = []; }
     if (!Array.isArray(list)) list = [];
-    list.push(blankFaiFeature(list.length + 1));
+    const defaultWcs = list[list.length - 1]?.probe_spec?.wcs || 'G54';
+    const usedIds = new Set(list.map(f => String(f?.id || '')));
+    let nextIdx = list.length + 1;
+    while (usedIds.has(`feat-${nextIdx}`)) nextIdx++;
+    list.push(blankFaiFeature(nextIdx, defaultWcs));
     state.faiFeaturesDraft = JSON.stringify(list, null, 2);
     render();
     return;
   }
   if(action==='fai-remove-feature') {
-    let list; try { list = JSON.parse(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON); } catch { list = []; }
+    syncFaiDraftHeaderFields();
+    let list; try { list = JSON.parse(state.faiFeaturesDraft || '[]'); } catch { list = []; }
     const idx = Number(b.dataset.index);
     if (Array.isArray(list) && list.length > 1 && idx >= 0 && idx < list.length) {
       list.splice(idx, 1);
@@ -2448,7 +2614,6 @@ document.addEventListener('click',event=>{
     return;
   }
   if(action==='refresh-camera') {refreshCameraSnapshot();return;}
-  if(action==='load-sample-fai') {state.faiFeaturesDraft=SAMPLE_FAI_FEATURES_JSON;render();return;}
   if(action==='open-restart-job') {openRestartModal(b.dataset.id||'');return;}
   if(action==='open-restart-program') {openRestartModal('');return;}
   if(action==='toggle-probe-cal') {
@@ -2916,36 +3081,13 @@ document.addEventListener('change',event=>{
   if(t.id==='chatter-flutes') t.dataset.userEdited='1';
   if(chatterMonitor.handleInputOrChange(t,'change')) return;
   if(t.dataset?.faiField){
-    const builder=$('#fai-visual-builder');
-    if(builder){
-      let list; try { list = JSON.parse(state.faiFeaturesDraft || SAMPLE_FAI_FEATURES_JSON); } catch { list = []; }
-      if(!Array.isArray(list)) list = [];
-      const rows=[...builder.querySelectorAll('[data-fai-row]')];
-      const next=rows.map((row, idx)=>{
-        const prev=list[idx] || blankFaiFeature(idx + 1);
-        const val=k=>row.querySelector(`[data-fai-field="${k}"]`)?.value ?? '';
-        const kind=val('kind') || prev.kind || 'bore_diameter';
-        const nominal=Number(val('nominal_mm'));
-        const tolP=Number(val('tolerance_plus_mm'));
-        const tolM=Number(val('tolerance_minus_mm'));
-        const wcs=val('wcs') || prev.probe_spec?.wcs || 'G54';
-        const axis=val('axis') || prev.probe_spec?.axis || 'X';
-        return {
-          ...prev,
-          id: prev.id || `feat-${idx+1}`,
-          name: val('name') || `Feature ${idx+1}`,
-          kind,
-          nominal_mm: Number.isFinite(nominal) ? nominal : 20,
-          tolerance_plus_mm: Number.isFinite(tolP) ? tolP : 0.05,
-          tolerance_minus_mm: Number.isFinite(tolM) ? tolM : 0.05,
-          probe_spec: buildFaiProbeSpecFromRow(kind, Number.isFinite(nominal) ? nominal : 20, wcs, axis),
-        };
-      });
-      state.faiFeaturesDraft=JSON.stringify(next, null, 2);
-      const ta=$('#fai-features-json');
-      if(ta) ta.value=state.faiFeaturesDraft;
-      if(t.dataset.faiField==='kind') render();
-    }
+    syncFaiDraftHeaderFields();
+    syncFaiVisualRowToDraft(t);
+    if(t.dataset.faiField==='kind') render();
+    return;
+  }
+  if(t.id==='fai-features-json'){
+    state.faiFeaturesDraft=t.value;
     return;
   }
   if(t.id==='tl-import-auto-assign'){
@@ -2965,6 +3107,7 @@ document.addEventListener('change',event=>{
   if(t.closest?.('#tool-library-form') && state.toolDraft){
     state.toolDraft=syncToolDraftFromForm($('#tool-library-form'),state.toolDraft);
   }
+  if(t.closest?.('#fai-run-form')) syncFaiDraftHeaderFields();
   if(t.name==='jog-step'){
     state.jogStep=Number(t.value);
     const readout=$('#pendant-step-readout');
@@ -2985,6 +3128,11 @@ document.addEventListener('input',event=>{
   if(chatterMonitor.handleInputOrChange(t,'input')) return;
   if(t.closest?.('#tool-library-form') && state.toolDraft){
     state.toolDraft=syncToolDraftFromForm($('#tool-library-form'),state.toolDraft);
+  }
+  if(t.closest?.('#fai-run-form')){
+    if(t.id==='fai-features-json'){ state.faiFeaturesDraft=t.value; return; }
+    if(t.dataset?.faiField){ syncFaiVisualRowToDraft(t); return; }
+    syncFaiDraftHeaderFields();
   }
   if(t.id==='tl-search'){
     state.toolSearch=t.value;
@@ -3062,10 +3210,12 @@ async function followEvents(signal) {
                 if((curState==='Tool'||prevState==='Tool') && machiningEnabled()){
                   api('/machining/setup').then(m=>{
                     if(m) state.machining=m;
-                    if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
+                    if(canRenderLiveStateChange()) render();
                   }).catch(()=>{
-                    if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
+                    if(canRenderLiveStateChange()) render();
                   });
+                } else if(canRenderLiveStateChange()){
+                  render();
                 }
               }
             }
@@ -3080,7 +3230,7 @@ async function followEvents(signal) {
                 if(m) state.machining=m;
                 if(st){state.status=st;state.offline=false;if(!st.connected)state.readiness=null;}
                 updateLive();
-                if(state.page==='run'&&!state.busy&&!editingFormInsideContent()) render();
+                if(canRenderLiveStateChange()) render();
               }).catch(()=>{});
             }
             if(e.kind==='connected'||e.kind==='disconnected'){
@@ -3146,7 +3296,15 @@ async function followEvents(signal) {
           }
           else if(e.kind==='setup_sheet'||e.kind==='setup_sheet_deleted'){
             addEvent(e.kind==='setup_sheet_deleted'?'setup sheet deleted':'setup sheet updated',e.at);
-            if(state.page==='inspect'&&state.subtabs.inspect==='sheets'&&!state.busy&&!state.setupSheetDraft)readSetupSheets().then(()=>render()).catch(()=>{});
+            readSetupSheets().then(()=>{
+              if(state.page==='inspect'&&!state.busy&&!(state.subtabs.inspect==='sheets'&&state.setupSheetDraft)&&!(state.subtabs.inspect==='metrology'&&state.faiPlanDraft))render();
+            }).catch(()=>{});
+          }
+          else if(e.kind==='fai_plan'||e.kind==='fai_plan_deleted'||e.kind==='fai_report'){
+            addEvent(e.kind==='fai_report'?'FAI inspection report recorded':e.kind==='fai_plan_deleted'?'FAI inspection plan deleted':'FAI inspection plan updated',e.at);
+            readMetrology().then(()=>{
+              if(state.page==='inspect'&&!state.busy&&!(state.subtabs.inspect==='metrology'&&state.faiPlanDraft)&&!(state.subtabs.inspect==='sheets'&&state.setupSheetDraft))render();
+            }).catch(()=>{});
           }
         }
       }
@@ -3283,7 +3441,7 @@ async function poll() {
       const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
       chatterMonitor.maybeAutoStartForJob(activeJob);
       const newLiveKey=JSON.stringify([state.status?.connected,state.status?.stale,state.status?.report?.state,state.status?.report?.tool?.[0],state.machining?.cutter?.state]);
-      const liveReactivePage = state.page==='tools' || (state.page==='inspect' && state.subtabs.inspect==='metrology');
+      const liveReactivePage = state.page==='tools' || (state.page==='inspect' && state.subtabs.inspect==='metrology' && !state.faiPlanDraft);
       if(liveReactivePage && !editingFormInsideContent() && oldLiveKey!==newLiveKey) render();
     }
   }catch(e){state.offline=true;if(state.authenticated)updateLive();}

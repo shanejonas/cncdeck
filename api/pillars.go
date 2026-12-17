@@ -444,6 +444,38 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 		v, err := s.Machine.ListFAIReports()
 		respond(w, v, err)
 	})
+	mux.HandleFunc("GET /metrology/fai/plans", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.ListFAIPlans()
+		respond(w, v, err)
+	})
+	mux.HandleFunc("POST /metrology/fai/plans", func(w http.ResponseWriter, r *http.Request) {
+		var plan carvera.FAIPlan
+		if err := decodeMax(w, r, &plan, 1<<20); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.SaveFAIPlan(plan)
+		respond(w, v, err)
+	})
+	mux.HandleFunc("GET /metrology/fai/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		v, err := s.Machine.GetFAIPlan(r.PathValue("id"))
+		respond(w, v, err)
+	})
+	mux.HandleFunc("DELETE /metrology/fai/plans/{id}", func(w http.ResponseWriter, r *http.Request) {
+		err := s.Machine.DeleteFAIPlan(r.PathValue("id"))
+		respond(w, map[string]bool{"deleted": err == nil}, err)
+	})
+	mux.HandleFunc("POST /metrology/fai/plans/{id}/run", func(w http.ResponseWriter, r *http.Request) {
+		var q struct {
+			Confirmed bool `json:"confirmed"`
+		}
+		if err := decode(w, r, &q); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		v, err := s.Machine.RunSavedFAIPlan(r.Context(), r.PathValue("id"), q.Confirmed)
+		respond(w, v, err)
+	})
 	mux.HandleFunc("GET /metrology/fai/{id}", func(w http.ResponseWriter, r *http.Request) {
 		v, err := s.Machine.GetFAIReport(r.PathValue("id"))
 		respond(w, v, err)

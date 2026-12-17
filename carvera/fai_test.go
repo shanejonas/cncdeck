@@ -360,3 +360,79 @@ func TestFAIHaltBetweenFeaturesValidationAndAuth(t *testing.T) {
 		t.Fatalf("expected ErrForbidden under ReadOnly, got %v", err)
 	}
 }
+
+func TestStagedFAIPlansCRUDAndVirtualFAICarryover(t *testing.T) {
+	ctx := context.Background()
+	surfaceZ := -20.0
+	c, _ := openMachiningController(t, simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(0),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			SurfaceZ:   &surfaceZ,
+		},
+	})
+
+	predDev := 0.004
+	predYield := 99.6
+	overallYield := 99.4
+	saved, err := c.SaveFAIPlan(FAIPlan{
+		ID:              "plan-option3-002",
+		Name:            "Option 3 Workstop FAI",
+		PartNumber:      "CNCDECK-002",
+		SetupSheetID:    "option3-smw20-workstop-002",
+		Source:          "solidcraft",
+		Notes:           "Derived from SolidCraft STEP + CamCraft Op 2",
+		VirtualYieldPct: &overallYield,
+		Features: []FAIFeatureSpec{
+			{
+				ID:                   "top-z",
+				Name:                 "Top Mirror Deck Z",
+				Kind:                 "surface_z",
+				NominalMM:            -20.0,
+				TolerancePlusMM:      0.5,
+				ToleranceMinusMM:     0.5,
+				Source:               "solidcraft",
+				PredictedDeviationMM: &predDev,
+				PredictedYieldPct:    &predYield,
+				ProbeSpec:            GeneralProbeSpec{Routine: "z_surface", WCS: "G54", FeedMMMin: 60},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveFAIPlan: %v", err)
+	}
+	if saved.ID != "plan-option3-002" || saved.Source != "solidcraft" || saved.VirtualYieldPct == nil || *saved.VirtualYieldPct != 99.4 {
+		t.Fatalf("unexpected saved plan: %+v", saved)
+	}
+
+	list, err := c.ListFAIPlans()
+	if err != nil || len(list) != 1 || list[0].ID != "plan-option3-002" {
+		t.Fatalf("ListFAIPlans = %+v err=%v", list, err)
+	}
+	got, err := c.GetFAIPlan("plan-option3-002")
+	if err != nil || got.Name != "Option 3 Workstop FAI" {
+		t.Fatalf("GetFAIPlan = %+v err=%v", got, err)
+	}
+	if _, err := c.GetFAIPlan("missing"); !errors.Is(err, ErrFAIPlanNotFound) {
+		t.Fatalf("expected ErrFAIPlanNotFound, got %v", err)
+	}
+
+	// Execute saved plan and verify Virtual FAI prediction carries onto report feature.
+	rep, err := c.RunSavedFAIPlan(ctx, "plan-option3-002", true)
+	if err != nil {
+		t.Fatalf("RunSavedFAIPlan: %v", err)
+	}
+	if len(rep.Features) != 1 || rep.Features[0].PredictedDeviationMM == nil || *rep.Features[0].PredictedDeviationMM != predDev {
+		t.Fatalf("expected PredictedDeviationMM carried onto FAIReport feature, got %+v", rep.Features)
+	}
+
+	if err := c.DeleteFAIPlan("plan-option3-002"); err != nil {
+		t.Fatalf("DeleteFAIPlan: %v", err)
+	}
+	if err := c.DeleteFAIPlan("plan-option3-002"); !errors.Is(err, ErrFAIPlanNotFound) {
+		t.Fatalf("expected ErrFAIPlanNotFound on second delete, got %v", err)
+	}
+}

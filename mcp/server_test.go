@@ -207,6 +207,7 @@ func TestMCPHandshakeToolsAndResources(t *testing.T) {
 		"cncdeck://jobs",
 		"cncdeck://vacuum",
 		"cncdeck://telemetry",
+		"cncdeck://fai-plans",
 		"cncdeck://fai-reports",
 		"cncdeck://surface-maps",
 		"cncdeck://camcraft/context",

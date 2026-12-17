@@ -330,10 +330,16 @@ function sheetCard(sheet, state, fmt, date) {
   const doneCount = ops.filter(o => o.status === 'completed').length;
   const id = esc(sheet.id);
   const linkedFai = (state.faiReports || []).filter(r => r.setup_sheet_id === sheet.id || (sheet.part_number && r.part_number === sheet.part_number));
+  const linkedFaiPlans = (state.faiPlans || []).filter(p => p.setup_sheet_id === sheet.id || (sheet.part_number && p.part_number === sheet.part_number));
   const linkedVision = (state.visionCheckpoints || []).filter(c => c.setup_sheet_id === sheet.id);
-  const linkedSummary = (linkedFai.length || linkedVision.length)
+  const firstPlanFeats = linkedFaiPlans[0]?.features?.length || 0;
+  const planLinkLabel = linkedFaiPlans.length > 1
+    ? `${linkedFaiPlans.length} FAI plans ready →`
+    : `FAI plan ready (${firstPlanFeats} feature${firstPlanFeats === 1 ? '' : 's'}) →`;
+  const linkedSummary = (linkedFai.length || linkedFaiPlans.length || linkedVision.length)
     ? `<div class="setup-sheet-links fine">
-        ${linkedFai.length ? `<span class="badge ${linkedFai[0].passed ? '' : 'bad'}">FAI: ${linkedFai.length} report${linkedFai.length === 1 ? '' : 's'} (${linkedFai[0].passed ? 'Pass' : 'Fail'})</span>` : ''}
+        ${linkedFaiPlans.length ? `<a class="badge good" href="#inspect?tab=metrology">${esc(planLinkLabel)}</a>` : ''}
+        ${linkedFai.length ? `<a class="badge ${linkedFai[0].passed ? 'good' : 'bad'}" href="#inspect?tab=metrology">FAI: ${linkedFai.length} report${linkedFai.length === 1 ? '' : 's'} (${linkedFai[0].passed ? 'Pass' : 'Fail'})</a>` : ''}
         ${linkedVision.length ? `<span class="badge neutral">Vision checkpoints: ${linkedVision.length}</span>` : ''}
       </div>`
     : '';

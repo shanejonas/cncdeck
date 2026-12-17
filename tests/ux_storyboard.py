@@ -295,11 +295,68 @@ def capture_storyboard(out_dir: pathlib.Path) -> list[dict]:
                 page.wait_for_timeout(350)
                 snap("08-inspect-sheets-1440.png", "Inspect & ops · Executable Setup Sheets")
 
-                # 9. Inspect & ops -> Metrology & FAI
+                # 9. Inspect & ops -> Metrology & FAI (with agent-staged CAD inspection plan)
+                page.request.post(
+                    f"{base}/metrology/fai/plans",
+                    data={
+                        "id": "storyboard-option3-fai",
+                        "name": "Option 3 Workstop — Op 2 First Article",
+                        "part_number": "CNCDECK-002",
+                        "source": "solidcraft",
+                        "notes": "Auto-staged from SolidCraft STEP + CamCraft Op 2 G55 with Virtual FAI predictions.",
+                        "virtual_yield_pct": 99.6,
+                        "features": [
+                            {
+                                "id": "outer-x",
+                                "name": "Outer Profile Width X",
+                                "kind": "boss_width",
+                                "nominal_mm": 56.0,
+                                "tolerance_plus_mm": 0.05,
+                                "tolerance_minus_mm": 0.05,
+                                "predicted_deviation_mm": 0.006,
+                                "predicted_yield_pct": 99.8,
+                                "probe_spec": {"routine": "boss_center", "wcs": "G55", "axis": "X", "expected_width_mm": 56.0, "expected_length_mm": 70.0},
+                            },
+                            {
+                                "id": "outer-y",
+                                "name": "Outer Profile Length Y",
+                                "kind": "boss_width",
+                                "nominal_mm": 70.0,
+                                "tolerance_plus_mm": 0.05,
+                                "tolerance_minus_mm": 0.05,
+                                "predicted_deviation_mm": 0.005,
+                                "predicted_yield_pct": 99.9,
+                                "probe_spec": {"routine": "boss_center", "wcs": "G55", "axis": "Y", "expected_width_mm": 56.0, "expected_length_mm": 70.0},
+                            },
+                            {
+                                "id": "slot-width",
+                                "name": "M6 Mounting Slot Width",
+                                "kind": "pocket_width",
+                                "nominal_mm": 6.4,
+                                "tolerance_plus_mm": 0.05,
+                                "tolerance_minus_mm": 0.03,
+                                "predicted_deviation_mm": -0.008,
+                                "predicted_yield_pct": 99.4,
+                                "probe_spec": {"routine": "web_pocket", "wcs": "G55", "axis": "X", "feature": "pocket", "expected_diameter_mm": 6.4},
+                            },
+                            {
+                                "id": "deck-z",
+                                "name": "Finished Top Mirror Deck Z",
+                                "kind": "surface_z",
+                                "nominal_mm": 0.0,
+                                "tolerance_plus_mm": 0.03,
+                                "tolerance_minus_mm": 0.03,
+                                "predicted_deviation_mm": 0.002,
+                                "predicted_yield_pct": 99.7,
+                                "probe_spec": {"routine": "z_surface", "wcs": "G55"},
+                            },
+                        ],
+                    },
+                )
                 page.locator('[data-action="set-subtab"][data-tab="metrology"]').click()
-                page.wait_for_selector("#fai-visual-builder")
+                page.wait_for_selector(".fai-plan-card")
                 page.wait_for_timeout(350)
-                snap("09-inspect-metrology-1440.png", "Inspect & ops · Metrology & Visual FAI")
+                snap("09-inspect-metrology-1440.png", "Inspect & ops · Metrology & FAI (Agent-Staged CAD Plan)")
 
                 # 10-11. Shop-tablet (1024x768) responsive captures
                 page.set_viewport_size({"width": 1024, "height": 768})

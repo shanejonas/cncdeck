@@ -790,6 +790,94 @@ func (s *Server) registerPillarTools() {
 	)
 
 	s.addTool(
+		"list_fai_plans",
+		"List all staged first-article inspection (FAI) plans ordered newest first.",
+		nil,
+		func(_ context.Context, _ json.RawMessage) toolCallResult {
+			if ok, res := s.gateAction(carvera.ActionRead, "", "", "", nil, nil); !ok {
+				return res
+			}
+			v, err := s.ctrl.ListFAIPlans()
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(v)
+		},
+	)
+
+	s.addTool(
+		"save_fai_plan",
+		"Stage or update a CAD-derived first-article inspection (FAI) plan with nominal dimensions, tolerances, probe specs, and optional Virtual FAI predictions so it appears ready to run in Inspect & ops.",
+		objSchema(map[string]any{
+			"id":                map[string]any{"type": "string"},
+			"name":              map[string]any{"type": "string"},
+			"part_number":       map[string]any{"type": "string"},
+			"setup_sheet_id":    map[string]any{"type": "string"},
+			"job_id":            map[string]any{"type": "string"},
+			"source":            map[string]any{"type": "string", "description": "Origin tag such as solidcraft, camcraft, agent, or manual."},
+			"notes":             map[string]any{"type": "string"},
+			"virtual_yield_pct": map[string]any{"type": "number", "description": "Optional overall predicted in-tolerance yield percentage (0-100) from Virtual FAI."},
+			"features": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"id":                     map[string]any{"type": "string"},
+						"name":                   map[string]any{"type": "string"},
+						"kind":                   map[string]any{"type": "string", "enum": []string{"bore_diameter", "boss_width", "web_width", "pocket_width", "surface_z"}},
+						"nominal_mm":             map[string]any{"type": "number"},
+						"tolerance_plus_mm":      map[string]any{"type": "number"},
+						"tolerance_minus_mm":     map[string]any{"type": "number"},
+						"probe_spec":             map[string]any{"type": "object"},
+						"source":                 map[string]any{"type": "string"},
+						"notes":                  map[string]any{"type": "string"},
+						"predicted_deviation_mm": map[string]any{"type": "number"},
+						"predicted_yield_pct":    map[string]any{"type": "number"},
+					},
+					"required": []string{"name", "kind", "nominal_mm"},
+				},
+			},
+		}, "name", "features"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			var plan carvera.FAIPlan
+			if err := decodeArgs(raw, &plan); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			v, err := s.ctrl.SaveFAIPlan(plan)
+			if err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(v)
+		},
+	)
+
+	s.addTool(
+		"delete_fai_plan",
+		"Delete a staged first-article inspection (FAI) plan by ID.",
+		objSchema(map[string]any{
+			"id": map[string]any{"type": "string"},
+		}, "id"),
+		func(_ context.Context, raw json.RawMessage) toolCallResult {
+			var args struct {
+				ID string `json:"id"`
+			}
+			if err := decodeArgs(raw, &args); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			if ok, res := s.gateAction(carvera.ActionPlan, "", "", "", nil, nil); !ok {
+				return res
+			}
+			if err := s.ctrl.DeleteFAIPlan(strings.TrimSpace(args.ID)); err != nil {
+				return toolErrMsg(err.Error())
+			}
+			return toolJSON(map[string]any{"deleted": true, "id": strings.TrimSpace(args.ID)})
+		},
+	)
+
+	s.addTool(
 		"list_surface_maps",
 		"List all completed Z auto-leveling surface probe maps ordered newest first.",
 		nil,
@@ -1213,6 +1301,7 @@ func (s *Server) registerPillarTools() {
 		"run_fai_plan",
 		"Execute a multi-feature first-article inspection (FAI) probing plan and persist the tolerance report.",
 		objSchema(map[string]any{
+			"plan_id":        map[string]any{"type": "string", "description": "Optional staged FAI plan ID from save_fai_plan / list_fai_plans (runs that plan directly without repeating features)."},
 			"id":             map[string]any{"type": "string"},
 			"name":           map[string]any{"type": "string"},
 			"part_number":    map[string]any{"type": "string"},
@@ -1223,22 +1312,35 @@ func (s *Server) registerPillarTools() {
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"id":                 map[string]any{"type": "string"},
-						"name":               map[string]any{"type": "string"},
-						"kind":               map[string]any{"type": "string", "enum": []string{"bore_diameter", "boss_width", "web_width", "pocket_width", "surface_z"}},
-						"nominal_mm":         map[string]any{"type": "number"},
-						"tolerance_plus_mm":  map[string]any{"type": "number"},
-						"tolerance_minus_mm": map[string]any{"type": "number"},
-						"probe_spec":         map[string]any{"type": "object"},
+						"id":                     map[string]any{"type": "string"},
+						"name":                   map[string]any{"type": "string"},
+						"kind":                   map[string]any{"type": "string", "enum": []string{"bore_diameter", "boss_width", "web_width", "pocket_width", "surface_z"}},
+						"nominal_mm":             map[string]any{"type": "number"},
+						"tolerance_plus_mm":      map[string]any{"type": "number"},
+						"tolerance_minus_mm":     map[string]any{"type": "number"},
+						"probe_spec":             map[string]any{"type": "object"},
+						"predicted_deviation_mm": map[string]any{"type": "number"},
+						"predicted_yield_pct":    map[string]any{"type": "number"},
 					},
 					"required": []string{"name", "kind", "nominal_mm"},
 				},
 			},
-		}, "name", "features"),
+		}),
 		func(ctx context.Context, raw json.RawMessage) toolCallResult {
-			var plan carvera.FAIPlan
-			if err := decodeArgs(raw, &plan); err != nil {
+			var req struct {
+				PlanID string `json:"plan_id"`
+				carvera.FAIPlan
+			}
+			if err := decodeArgs(raw, &req); err != nil {
 				return toolErrMsg(err.Error())
+			}
+			plan := req.FAIPlan
+			if pid := strings.TrimSpace(req.PlanID); pid != "" {
+				loaded, err := s.ctrl.GetFAIPlan(pid)
+				if err != nil {
+					return toolErrMsg(err.Error())
+				}
+				plan = loaded
 			}
 			if ok, res := s.gateAction(
 				carvera.ActionProbe,

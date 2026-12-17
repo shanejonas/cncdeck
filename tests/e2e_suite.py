@@ -1176,8 +1176,32 @@ def scenario_metrology_tools_sheets(pw) -> None:
             page.locator('a[href*="#setup?tab=probe&wcs=G55"]').first.click()
             expect(page.locator("#sp-probe-wcs")).to_have_value("G55", timeout=8000)
 
-            # 3. #inspect (Metrology & FAI sub-tab): Visual FAI builder only (zero legacy duplicate forms)
+            # 3. #inspect (Metrology & FAI sub-tab): Agent-staged FAI plans + collapsible custom builder
             # Probe calibration lives exclusively on #tools (T999990 row), NOT on #inspect.
+            staged_plan_res = page.request.post(
+                f"{base}/metrology/fai/plans",
+                data={
+                    "id": "e2e-staged-fai",
+                    "name": "E2E Part First Article",
+                    "part_number": "E2E-001",
+                    "source": "solidcraft",
+                    "virtual_yield_pct": 99.4,
+                    "features": [
+                        {
+                            "id": "bore-1",
+                            "name": "Bearing Bore Ø20",
+                            "kind": "bore_diameter",
+                            "nominal_mm": 20.0,
+                            "tolerance_plus_mm": 0.025,
+                            "tolerance_minus_mm": 0.025,
+                            "predicted_deviation_mm": 0.004,
+                            "predicted_yield_pct": 99.6,
+                            "probe_spec": {"routine": "bore_center", "wcs": "G54", "expected_diameter_mm": 20.0},
+                        }
+                    ],
+                },
+            )
+            assert staged_plan_res.status == 200, f"POST /metrology/fai/plans failed: {staged_plan_res.status}"
             page.locator('nav a[href="#inspect"]').click()
             page.locator('[data-action="set-subtab"][data-tab="metrology"]').click()
             expect(page.locator("#probe-cal-form")).to_have_count(0)
@@ -1185,8 +1209,15 @@ def scenario_metrology_tools_sheets(pw) -> None:
             expect(page.locator("#gcode-rotate-form")).to_have_count(0)
             expect(page.locator("#surface-map-review-form")).to_have_count(0)
             expect(page.locator("#surface-warp-form")).to_have_count(0)
+            expect(page.locator('.fai-plan-card[data-fai-plan-id="e2e-staged-fai"]')).to_be_visible()
+            expect(page.locator('.fai-plan-card[data-fai-plan-id="e2e-staged-fai"]')).to_contain_text("Virtual FAI 99.4%")
+            expect(page.locator("#fai-run-form")).to_have_count(0)
+            page.locator('[data-action="new-fai-plan"]').click()
             expect(page.locator("#fai-visual-builder")).to_be_visible()
             expect(page.locator("#fai-run-form")).to_be_visible()
+            expect(page.locator("#fai-name")).not_to_have_value("Motor Mount First Article")
+            page.locator('[data-action="cancel-fai-plan"]').first.click()
+            expect(page.locator("#fai-run-form")).to_have_count(0)
 
             # Verify 3D Probe Calibration opens directly from T999990 row on #tools
             page.locator('nav a[href="#tools"]').click()

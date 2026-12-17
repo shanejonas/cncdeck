@@ -13,50 +13,67 @@ import (
 	"unicode/utf8"
 )
 
-const faiReportRecordKind = "fai-report"
+const (
+	faiReportRecordKind = "fai-report"
+	faiPlanRecordKind   = "fai-plan"
+)
 
 // ErrFAIReportNotFound is returned when a requested FAI report ID does not exist.
 var ErrFAIReportNotFound = errors.New("FAI report not found")
+
+// ErrFAIPlanNotFound is returned when a requested staged FAI plan ID does not exist.
+var ErrFAIPlanNotFound = errors.New("FAI plan not found")
 
 // FAIFeatureSpec defines one CAD feature to inspect during a first-article
 // inspection plan. TolerancePlusMM and ToleranceMinusMM are non-negative
 // limits around NominalMM (-ToleranceMinusMM <= MeasuredMM - NominalMM <= TolerancePlusMM).
 type FAIFeatureSpec struct {
-	ID               string           `json:"id"`
-	Name             string           `json:"name"`
-	Kind             string           `json:"kind"` // "bore_diameter", "boss_width", "web_width", "pocket_width", "surface_z"
-	NominalMM        float64          `json:"nominal_mm"`
-	TolerancePlusMM  float64          `json:"tolerance_plus_mm"`
-	ToleranceMinusMM float64          `json:"tolerance_minus_mm"`
-	ProbeSpec        GeneralProbeSpec `json:"probe_spec"`
+	ID                   string           `json:"id"`
+	Name                 string           `json:"name"`
+	Kind                 string           `json:"kind"` // "bore_diameter", "boss_width", "web_width", "pocket_width", "surface_z"
+	NominalMM            float64          `json:"nominal_mm"`
+	TolerancePlusMM      float64          `json:"tolerance_plus_mm"`
+	ToleranceMinusMM     float64          `json:"tolerance_minus_mm"`
+	ProbeSpec            GeneralProbeSpec `json:"probe_spec"`
+	Source               string           `json:"source,omitempty"`
+	Notes                string           `json:"notes,omitempty"`
+	PredictedDeviationMM *float64         `json:"predicted_deviation_mm,omitempty"`
+	PredictedYieldPct    *float64         `json:"predicted_yield_pct,omitempty"`
 }
 
 // FAIPlan defines a multi-feature first-article inspection routine tied to a
 // part, setup sheet, or machining job.
 type FAIPlan struct {
-	ID           string           `json:"id,omitempty"`
-	Name         string           `json:"name"`
-	PartNumber   string           `json:"part_number,omitempty"`
-	SetupSheetID string           `json:"setup_sheet_id,omitempty"`
-	JobID        string           `json:"job_id,omitempty"`
-	Features     []FAIFeatureSpec `json:"features"`
+	ID              string           `json:"id,omitempty"`
+	Name            string           `json:"name"`
+	PartNumber      string           `json:"part_number,omitempty"`
+	SetupSheetID    string           `json:"setup_sheet_id,omitempty"`
+	JobID           string           `json:"job_id,omitempty"`
+	Source          string           `json:"source,omitempty"`
+	Notes           string           `json:"notes,omitempty"`
+	VirtualYieldPct *float64         `json:"virtual_yield_pct,omitempty"`
+	Features        []FAIFeatureSpec `json:"features"`
+	CreatedAt       time.Time        `json:"created_at,omitempty"`
+	UpdatedAt       time.Time        `json:"updated_at,omitempty"`
 }
 
 // FAIFeatureResult records the measured value, tolerance verdict, and
 // suggested radial compensation for one inspected feature.
 type FAIFeatureResult struct {
-	ID                    string  `json:"id"`
-	Name                  string  `json:"name"`
-	Kind                  string  `json:"kind"`
-	NominalMM             float64 `json:"nominal_mm"`
-	MeasuredMM            float64 `json:"measured_mm"`
-	DeviationMM           float64 `json:"deviation_mm"`
-	TolerancePlusMM       float64 `json:"tolerance_plus_mm"`
-	ToleranceMinusMM      float64 `json:"tolerance_minus_mm"`
-	Pass                  bool    `json:"pass"`
-	SuggestedRadialCompMM float64 `json:"suggested_radial_comp_mm"`
-	ProbeRecordID         string  `json:"probe_record_id,omitempty"`
-	Error                 string  `json:"error,omitempty"`
+	ID                    string   `json:"id"`
+	Name                  string   `json:"name"`
+	Kind                  string   `json:"kind"`
+	NominalMM             float64  `json:"nominal_mm"`
+	MeasuredMM            float64  `json:"measured_mm"`
+	DeviationMM           float64  `json:"deviation_mm"`
+	TolerancePlusMM       float64  `json:"tolerance_plus_mm"`
+	ToleranceMinusMM      float64  `json:"tolerance_minus_mm"`
+	PredictedDeviationMM  *float64 `json:"predicted_deviation_mm,omitempty"`
+	PredictedYieldPct     *float64 `json:"predicted_yield_pct,omitempty"`
+	Pass                  bool     `json:"pass"`
+	SuggestedRadialCompMM float64  `json:"suggested_radial_comp_mm"`
+	ProbeRecordID         string   `json:"probe_record_id,omitempty"`
+	Error                 string   `json:"error,omitempty"`
 }
 
 // FAIReport summarizes the outcome of executing an FAIPlan.
@@ -86,6 +103,17 @@ func normalizeFAIPlan(plan FAIPlan, calibratedBallMM float64) (FAIPlan, error) {
 	}
 	plan.SetupSheetID = strings.TrimSpace(plan.SetupSheetID)
 	plan.JobID = strings.TrimSpace(plan.JobID)
+	plan.Source = strings.TrimSpace(plan.Source)
+	if utf8.RuneCountInString(plan.Source) > 40 {
+		return plan, errors.New("FAI plan source must be at most 40 characters")
+	}
+	plan.Notes = strings.TrimSpace(plan.Notes)
+	if utf8.RuneCountInString(plan.Notes) > 800 {
+		return plan, errors.New("FAI plan notes must be at most 800 characters")
+	}
+	if plan.VirtualYieldPct != nil && (!finite(*plan.VirtualYieldPct) || *plan.VirtualYieldPct < 0 || *plan.VirtualYieldPct > 100) {
+		return plan, errors.New("virtual_yield_pct must be between 0 and 100")
+	}
 	plan.ID = strings.TrimSpace(plan.ID)
 	if plan.ID == "" {
 		plan.ID = newID()
@@ -118,6 +146,20 @@ func normalizeFAIPlan(plan FAIPlan, calibratedBallMM float64) (FAIPlan, error) {
 		}
 		if !finite(feat.ToleranceMinusMM) || feat.ToleranceMinusMM < 0 || feat.ToleranceMinusMM > 50 {
 			return plan, fmt.Errorf("feature %q tolerance_minus_mm must be 0–50 mm", feat.Name)
+		}
+		feat.Source = strings.TrimSpace(feat.Source)
+		if utf8.RuneCountInString(feat.Source) > 40 {
+			return plan, fmt.Errorf("feature %q source must be at most 40 characters", feat.Name)
+		}
+		feat.Notes = strings.TrimSpace(feat.Notes)
+		if utf8.RuneCountInString(feat.Notes) > 300 {
+			return plan, fmt.Errorf("feature %q notes must be at most 300 characters", feat.Name)
+		}
+		if feat.PredictedDeviationMM != nil && (!finite(*feat.PredictedDeviationMM) || math.Abs(*feat.PredictedDeviationMM) > 50) {
+			return plan, fmt.Errorf("feature %q predicted_deviation_mm must be within +/-50 mm", feat.Name)
+		}
+		if feat.PredictedYieldPct != nil && (!finite(*feat.PredictedYieldPct) || *feat.PredictedYieldPct < 0 || *feat.PredictedYieldPct > 100) {
+			return plan, fmt.Errorf("feature %q predicted_yield_pct must be between 0 and 100", feat.Name)
 		}
 
 		ps := feat.ProbeSpec
@@ -318,12 +360,14 @@ func (c *Controller) RunFAIPlan(ctx context.Context, plan FAIPlan, confirmed boo
 		}
 
 		fRes := FAIFeatureResult{
-			ID:               feat.ID,
-			Name:             feat.Name,
-			Kind:             feat.Kind,
-			NominalMM:        feat.NominalMM,
-			TolerancePlusMM:  feat.TolerancePlusMM,
-			ToleranceMinusMM: feat.ToleranceMinusMM,
+			ID:                   feat.ID,
+			Name:                 feat.Name,
+			Kind:                 feat.Kind,
+			NominalMM:            feat.NominalMM,
+			TolerancePlusMM:      feat.TolerancePlusMM,
+			ToleranceMinusMM:     feat.ToleranceMinusMM,
+			PredictedDeviationMM: feat.PredictedDeviationMM,
+			PredictedYieldPct:    feat.PredictedYieldPct,
 		}
 
 		review, err := c.ReviewGeneralProbe(ctx, feat.ProbeSpec)
@@ -526,4 +570,170 @@ func (c *Controller) GetFAIReport(id string) (FAIReport, error) {
 		rep.Features = []FAIFeatureResult{}
 	}
 	return rep, nil
+}
+
+// SaveFAIPlan validates and persists a staged first-article inspection plan
+// (typically derived by an agent from SolidCraft/CamCraft CAD geometry or
+// created by the operator) and publishes an "fai_plan" event.
+func (c *Controller) SaveFAIPlan(plan FAIPlan) (FAIPlan, error) {
+	if c == nil || c.store == nil {
+		return FAIPlan{}, errors.New("controller store is not initialized")
+	}
+	var calibratedBallMM float64
+	if cal, err := c.GetProbeCalibration(); err == nil && cal.CalibratedBallDiameterMM > 0 {
+		calibratedBallMM = cal.CalibratedBallDiameterMM
+	}
+	normalized, err := normalizeFAIPlan(plan, calibratedBallMM)
+	if err != nil {
+		return FAIPlan{}, err
+	}
+
+	now := time.Now().UTC()
+	createdAt := now
+	c.mu.Lock()
+	if existing, getErr := c.store.get(normalized.ID); getErr == nil && existing.Kind == faiPlanRecordKind {
+		var prev FAIPlan
+		if json.Unmarshal(existing.Result, &prev) == nil && !prev.CreatedAt.IsZero() {
+			createdAt = prev.CreatedAt
+		} else if !existing.CreatedAt.IsZero() {
+			createdAt = existing.CreatedAt
+		}
+	}
+	normalized.CreatedAt = createdAt
+	normalized.UpdatedAt = now
+	if normalized.Source == "" {
+		normalized.Source = "agent"
+	}
+
+	raw, marshalErr := json.Marshal(normalized)
+	if marshalErr != nil {
+		c.mu.Unlock()
+		return FAIPlan{}, marshalErr
+	}
+	rec := Record{
+		ID:              normalized.ID,
+		Kind:            faiPlanRecordKind,
+		State:           "saved",
+		RequestedAction: "save FAI plan " + normalized.Name,
+		Name:            normalized.Name,
+		JobID:           normalized.JobID,
+		Result:          raw,
+		CreatedAt:       createdAt,
+		UpdatedAt:       now,
+	}
+	if saveErr := c.store.save(&rec); saveErr != nil {
+		c.fatal = saveErr
+		c.mu.Unlock()
+		c.Events.Publish("storage_error", saveErr.Error())
+		return FAIPlan{}, saveErr
+	}
+	c.mu.Unlock()
+
+	if c.Events != nil {
+		c.Events.Publish("fai_plan", normalized)
+	}
+	return normalized, nil
+}
+
+// ListFAIPlans returns all staged first-article inspection plans ordered newest first.
+func (c *Controller) ListFAIPlans() ([]FAIPlan, error) {
+	c.mu.Lock()
+	rows, err := c.store.list(faiPlanRecordKind)
+	c.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FAIPlan, 0, len(rows))
+	for _, rec := range rows {
+		var plan FAIPlan
+		if err := json.Unmarshal(rec.Result, &plan); err != nil {
+			return nil, err
+		}
+		if plan.ID == "" {
+			plan.ID = rec.ID
+		}
+		if plan.CreatedAt.IsZero() {
+			plan.CreatedAt = rec.CreatedAt
+		}
+		if plan.UpdatedAt.IsZero() {
+			plan.UpdatedAt = rec.UpdatedAt
+		}
+		if plan.Features == nil {
+			plan.Features = []FAIFeatureSpec{}
+		}
+		out = append(out, plan)
+	}
+	slices.SortFunc(out, func(a, b FAIPlan) int {
+		if a.UpdatedAt.After(b.UpdatedAt) {
+			return -1
+		}
+		if a.UpdatedAt.Before(b.UpdatedAt) {
+			return 1
+		}
+		return strings.Compare(b.ID, a.ID)
+	})
+	return out, nil
+}
+
+// GetFAIPlan retrieves a single staged first-article inspection plan by ID.
+func (c *Controller) GetFAIPlan(id string) (FAIPlan, error) {
+	c.mu.Lock()
+	rec, err := c.store.get(id)
+	c.mu.Unlock()
+	if errors.Is(err, sql.ErrNoRows) {
+		return FAIPlan{}, ErrFAIPlanNotFound
+	}
+	if err != nil {
+		return FAIPlan{}, err
+	}
+	if rec.Kind != faiPlanRecordKind {
+		return FAIPlan{}, ErrFAIPlanNotFound
+	}
+	var plan FAIPlan
+	if err := json.Unmarshal(rec.Result, &plan); err != nil {
+		return FAIPlan{}, err
+	}
+	if plan.ID == "" {
+		plan.ID = rec.ID
+	}
+	if plan.CreatedAt.IsZero() {
+		plan.CreatedAt = rec.CreatedAt
+	}
+	if plan.UpdatedAt.IsZero() {
+		plan.UpdatedAt = rec.UpdatedAt
+	}
+	if plan.Features == nil {
+		plan.Features = []FAIFeatureSpec{}
+	}
+	return plan, nil
+}
+
+// DeleteFAIPlan deletes a staged first-article inspection plan by ID.
+func (c *Controller) DeleteFAIPlan(id string) error {
+	c.mu.Lock()
+	res, err := c.store.db.Exec(`DELETE FROM records WHERE id=? AND target=? AND kind=?`, id, c.store.target, faiPlanRecordKind)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrFAIPlanNotFound
+	}
+	if c.Events != nil {
+		c.Events.Publish("fai_plan_deleted", map[string]string{"id": id})
+	}
+	return nil
+}
+
+// RunSavedFAIPlan loads a staged FAIPlan by ID and executes it on the machine.
+func (c *Controller) RunSavedFAIPlan(ctx context.Context, id string, confirmed bool) (FAIReport, error) {
+	plan, err := c.GetFAIPlan(strings.TrimSpace(id))
+	if err != nil {
+		return FAIReport{}, err
+	}
+	return c.RunFAIPlan(ctx, plan, confirmed)
 }
