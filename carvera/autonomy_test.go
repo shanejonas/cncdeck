@@ -148,17 +148,19 @@ func TestAutonomyFullSimForbiddenOnHardware(t *testing.T) {
 		t.Fatalf("expected safety-auto-downgrade AgentAction recorded, got %+v", acts)
 	}
 
-	// Re-arm autonomous and verify disconnect also auto-downgrades.
+	// Re-arm autonomous and verify normal machine disconnect / power-off does NOT downgrade autonomous.
 	if _, err := hw.SetAutonomy(DefaultAutonomyPolicyFor(AutonomyFull)); err != nil {
 		t.Fatal(err)
 	}
-	hw.session.onDrop(ErrDisconnected)
+	if hw.session.onDrop != nil {
+		hw.session.onDrop(ErrDisconnected)
+	}
 	afterDrop, err := hw.Autonomy()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if afterDrop.Level != AutonomySupervisedRun || afterDrop.AllowMDI || afterDrop.MaxAgentJogMM > 5.0 {
-		t.Fatalf("expected disconnect to auto-downgrade autonomous -> supervised_run, got %+v", afterDrop)
+	if afterDrop.Level != AutonomyFull || !afterDrop.AllowMDI || afterDrop.MaxAgentJogMM != 25.0 {
+		t.Fatalf("expected normal disconnect to preserve autonomous policy, got %+v", afterDrop)
 	}
 
 	// Re-arm autonomous and verify a watchdog safety hold fault also auto-downgrades.

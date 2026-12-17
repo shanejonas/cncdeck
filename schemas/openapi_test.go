@@ -209,7 +209,7 @@ func TestOpenAPIRequiredComponentsRefsAndUniqueOperationIDs(t *testing.T) {
 	// Verify AutonomyPolicy includes all 5 levels.
 	autonomyProps := schemasMap["AutonomyPolicy"].(map[string]any)["properties"].(map[string]any)
 	levels := toStringSlice(autonomyProps["level"].(map[string]any)["enum"])
-	for _, want := range []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous_sim"} {
+	for _, want := range []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous"} {
 		if !slices.Contains(levels, want) {
 			t.Fatalf("AutonomyPolicy.level enum missing %q: %v", want, levels)
 		}

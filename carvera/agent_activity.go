@@ -1,6 +1,7 @@
 package carvera
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -135,6 +136,88 @@ func (c *Controller) FinishAgentAction(id, status, summary, targetRoute, errMsg 
 	if found && c.Events != nil {
 		c.Events.Publish("agent_action", updated)
 	}
+}
+
+// UpdateAgentActionStatus updates an in-flight action's status without marking
+// it finished (for example switching between "running" and "waiting_human").
+func (c *Controller) UpdateAgentActionStatus(id, status, targetRoute string) {
+	if c == nil || strings.TrimSpace(id) == "" || strings.TrimSpace(status) == "" {
+		return
+	}
+	hub := agentActivityHubFor(c)
+	hub.mu.Lock()
+	var updated AgentAction
+	changed := false
+	for i := range hub.entries {
+		if hub.entries[i].ID == id {
+			if hub.entries[i].Status != status || (strings.TrimSpace(targetRoute) != "" && hub.entries[i].TargetRoute != targetRoute) {
+				hub.entries[i].Status = status
+				if strings.TrimSpace(targetRoute) != "" {
+					hub.entries[i].TargetRoute = targetRoute
+				}
+				updated = hub.entries[i]
+				changed = true
+			}
+			break
+		}
+	}
+	hub.mu.Unlock()
+
+	if changed && c.Events != nil {
+		c.Events.Publish("agent_action", updated)
+	}
+}
+
+// TrackAgentActionRecord watches an asynchronous controller record (such as
+// manual_home, calibrate_tool, probe_stock, or start_job) and updates the
+// corresponding AgentAction through waiting_human -> done/error once the
+// physical machine operation actually finishes.
+func (c *Controller) TrackAgentActionRecord(actionID, recordID string) {
+	if c == nil || strings.TrimSpace(actionID) == "" || strings.TrimSpace(recordID) == "" {
+		return
+	}
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		check := func() bool {
+			rec, err := c.Record(recordID)
+			if err != nil {
+				c.FinishAgentAction(actionID, "done", "", "", "")
+				return true
+			}
+			switch strings.ToLower(strings.TrimSpace(rec.State)) {
+			case "completed", "succeeded":
+				c.FinishAgentAction(actionID, "done", "", "", "")
+				return true
+			case "failed", "halted", "canceled", "cancelled", "aborted", "error", "unknown":
+				c.FinishAgentAction(actionID, "error", "", "", rec.Error)
+				return true
+			case "tool_change_wait", "waiting_for_cutter", "paused", "hold":
+				c.UpdateAgentActionStatus(actionID, "waiting_human", "#run")
+				return false
+			default:
+				c.UpdateAgentActionStatus(actionID, "running", "")
+				return false
+			}
+		}
+		if check() {
+			return
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if check() {
+					return
+				}
+			}
+		}
+	}()
 }
 
 // RecordAgentAction records a single completed/instantaneous agent action

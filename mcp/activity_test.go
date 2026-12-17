@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"cncdeck/carvera"
 )
@@ -74,4 +75,16 @@ func TestMCPAgentActivityClassificationAndRecording(t *testing.T) {
 			t.Fatalf("classifyMCPTool(%s) = %+v, want phase=%s route=%s", tc.tool, meta, tc.wantPhase, tc.wantRoute)
 		}
 	}
+
+	// Async physical tool (manual_home) stays tracked until the underlying operation completes.
+	invoke("manual_home", map[string]any{})
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		got := ctrl.AgentActivity(5)
+		if len(got) > 0 && got[0].Tool == "manual_home" && got[0].Status == "done" && got[0].EndedAt != nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("expected async manual_home agent action to finish as done, got %+v", ctrl.AgentActivity(5))
 }

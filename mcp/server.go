@@ -407,9 +407,16 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest) *rpcRespon
 	}
 	result := entry.handler(ctx, args)
 	if s.ctrl != nil {
-		status, routeOverride, errMsg := summarizeToolResultStatus(result)
+		status, routeOverride, errMsg, asyncRecordID := summarizeToolResultStatus(result)
 		if actionID != "" {
-			s.ctrl.FinishAgentAction(actionID, status, "", routeOverride, errMsg)
+			if asyncRecordID != "" {
+				if status == "waiting_human" {
+					s.ctrl.UpdateAgentActionStatus(actionID, status, routeOverride)
+				}
+				s.ctrl.TrackAgentActionRecord(actionID, asyncRecordID)
+			} else {
+				s.ctrl.FinishAgentAction(actionID, status, "", routeOverride, errMsg)
+			}
 		} else if deferRecord {
 			route := meta.targetRoute
 			if routeOverride != "" {

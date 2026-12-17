@@ -14,28 +14,28 @@ cncdeck autonomy show
 cncdeck autonomy set --level supervised_probe --max-jog 5 --allow-feed-override=false --allow-mdi=false
 ```
 
-| Action Class | `observe` | `propose` (default) | `supervised_probe` | `supervised_run` | `autonomous_sim` (simulator only) |
+| Action Class | `observe` | `propose` (default) | `supervised_probe` | `supervised_run` | `autonomous` |
 | --- | --- | --- | --- | --- | --- |
 | Read (`get_status`, `get_readiness`, `get_workspace`, tool library, camera, etc.) | Allowed | Allowed | Allowed | Allowed | Allowed |
 | Plan & Review (`inspect_gcode`, `preflight_*`, `review_*`, tool library & setup sheet edits) | Allowed | Allowed | Allowed | Allowed | Allowed |
 | Upload / Stage (`prepare_job`) | Blocked | Allowed | Allowed | Allowed | Allowed |
-| Manual Motion (`manual_jog`, `manual_home`, `manual_clear_alarm`, `manual_ext`) | Blocked | Approval | Allowed* | Allowed* | Allowed |
+| Manual Motion (`manual_jog`, `manual_home`, `manual_clear_alarm`, `manual_ext`) | Blocked | Approval | Allowed* | Allowed* | Allowed* |
 | Probing (`run_jaw_sweep`, `probe_stock`, `run_general_probe`) | Blocked | Approval | Allowed | Allowed | Allowed |
 | Set WCS (`set_g54`) | Blocked | Approval | Allowed | Allowed | Allowed |
 | Job Start (`start_job`) | Blocked | Approval | Approval | Allowed | Allowed |
 | Tool Change / Calibration (`prepare_tool`, `calibrate_tool`) | Blocked | Approval | Approval | Approval | Allowed |
 | Feed / Spindle Override (`set_feed_override`, `set_spindle_override`) | Blocked | Approval | Approval unless `allow_feed_override` | Allowed by default (`allow_feed_override`) | Allowed by default (`allow_feed_override`) |
-| Single-Line MDI (`run_mdi`) | Blocked | Blocked unless `allow_mdi` (then Approval) | Blocked unless `allow_mdi` (then Allowed) | Blocked unless `allow_mdi` (then Allowed) | Blocked unless `allow_mdi` (then Allowed) |
-| Firmware Maintenance | Blocked | Approval | Approval | Approval | Allowed |
+| Single-Line MDI (`run_mdi`) | Blocked | Blocked unless `allow_mdi` (then Approval) | Blocked unless `allow_mdi` (then Allowed) | Blocked unless `allow_mdi` (then Allowed) | Allowed by default (`allow_mdi`) |
+| Firmware Maintenance | Blocked | Approval | Approval | Approval | Approval |
 
-\* **Jog distance limit (`max_agent_jog_mm`)**: Defaults to `5.0 mm` (configurable from `0.1` to `25.0 mm`). In `supervised_probe`, `supervised_run`, and `autonomous_sim`, any `manual_jog` request whose absolute distance exceeds `max_agent_jog_mm` is downgraded to require human approval.
+\* **Jog distance limit (`max_agent_jog_mm`)**: Defaults to `5.0 mm` (`25.0 mm` in `autonomous`, configurable from `0.1` to `25.0 mm`). In `supervised_probe`, `supervised_run`, and `autonomous`, any `manual_jog` request whose absolute distance exceeds `max_agent_jog_mm` is downgraded to require human approval.
 
 Additional policy rules:
 
-- **`autonomous_sim` is simulator-only.** Setting `autonomous_sim` against physical hardware is rejected. If a database containing `autonomous_sim` is opened against physical hardware, CNCdeck downgrades the effective level to `propose`.
+- **Fault auto-downgrade in `autonomous`:** Any machine `Alarm`, emergency halt, or watchdog safety hold/halt automatically steps `autonomous` down to `supervised_run` (resetting `allow_mdi=false` and clamping `max_agent_jog_mm <= 5.0 mm`). Normal machine power-offs / disconnects do not trigger a downgrade. Legacy `autonomous_sim` remains accepted on the simulator as a backwards-compatible alias and is rejected on physical hardware.
 - **Policy flags:**
-  - `allow_feed_override` defaults to `true` for `supervised_run` and `autonomous_sim`, and `false` for all other levels.
-  - `allow_mdi` defaults to `false` for every level and must be explicitly enabled.
+  - `allow_feed_override` defaults to `true` for `supervised_run` and `autonomous`, and `false` for all other levels.
+  - `allow_mdi` defaults to `true` for `autonomous` and `false` for all other levels.
 - **Human operators:** Actions initiated directly by a human operator (`human`, `web`, or `operator`) bypass the agent approval gate and remain subject to standard controller capability, confirmation, and machine-state checks.
 - **Emergency stop and job controls:** `halt_machine`, `pause_job`, `resume_job`, and `cancel_job` are always callable via MCP so an agent or operator can stop or pause the machine immediately without waiting for approval.
 
@@ -63,7 +63,7 @@ For MCP clients that launch a local stdio subprocess:
 
 - **Standalone embedded simulator** (no separate daemon required; uses an in-memory SQLite database unless `--db` is provided):
   ```sh
-  cncdeck mcp --simulator --autonomy autonomous_sim
+  cncdeck mcp --simulator --autonomy autonomous
   ```
   Optional flags: `--db PATH` to persist state and `--camera-url URL` for snapshot testing.
 

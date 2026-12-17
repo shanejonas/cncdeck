@@ -318,11 +318,12 @@ func (c *Controller) EvaluateAutonomy(action ActionClass, actor string) (PolicyD
 	return decision, nil
 }
 
-// downgradeAutonomousOnFault automatically steps an active real-hardware
-// autonomous policy back down to supervised_run (resetting AllowMDI=false and
-// clamping MaxAgentJogMM <= 5.0 mm) whenever an alarm, watchdog halt/hold,
-// emergency halt, or disconnect occurs, so a recovering machine never resumes
-// unattended autonomous motion without explicit operator re-arming.
+// downgradeAutonomousOnFault automatically steps an active autonomous policy
+// back down to supervised_run (resetting AllowMDI=false and clamping
+// MaxAgentJogMM <= 5.0 mm) whenever an alarm, watchdog halt/hold, or emergency
+// halt occurs, so a faulted machine never resumes unattended autonomous motion
+// without explicit operator re-arming. Normal machine power-offs / disconnects
+// do not trigger a downgrade.
 func (c *Controller) downgradeAutonomousOnFault(reason string) bool {
 	if c == nil {
 		return false

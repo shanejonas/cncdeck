@@ -32,20 +32,14 @@ export const AUTONOMY_TIERS = [
   {
     id: 'autonomous',
     label: 'Autonomous',
-    short: 'Live hardware',
-    detail: 'Agents may execute probing, WCS updates, tool-change staging, Digital-Twin-checked jobs, overrides, and MDI on live hardware without approval prompts. Physical tool swaps and firmware remain human-gated, and any alarm, halt, or disconnect automatically drops back to Supervised Run.',
-  },
-  {
-    id: 'autonomous_sim',
-    label: 'Autonomous Sim',
-    short: 'Simulator only',
-    detail: 'Allows automated execution across supported actions in the software simulator without approval prompts.',
-    simulatorOnly: true,
+    short: 'Full control',
+    detail: 'Agents may execute probing, WCS updates, tool-change staging, Digital-Twin-checked jobs, overrides, and MDI without approval prompts. Physical tool swaps and firmware remain human-gated, and any alarm, emergency halt, or watchdog fault automatically drops back to Supervised Run.',
   },
 ];
 
 export function autonomyLevelLabel(level) {
-  return AUTONOMY_TIERS.find(t => t.id === level)?.label || level || '—';
+  const normalized = level === 'autonomous_sim' ? 'autonomous' : level;
+  return AUTONOMY_TIERS.find(t => t.id === normalized)?.label || normalized || '—';
 }
 
 function stateBadgeClass(proposalState) {
@@ -164,7 +158,13 @@ export function updateAgentActivityPill(actions) {
   btn.classList.toggle('is-running', active.status === 'running');
   btn.classList.toggle('is-waiting', active.status === 'waiting_human');
   btn.classList.toggle('is-error', active.status === 'error');
-  const prefix = active.status === 'waiting_human' ? 'Waiting: ' : active.status === 'error' ? 'Error: ' : '';
+  const prefix = active.status === 'waiting_human'
+    ? 'Waiting: '
+    : active.status === 'error'
+      ? 'Error: '
+      : active.status === 'done'
+        ? 'Done: '
+        : '';
   label.textContent = `${prefix}${active.summary || active.tool || 'Agent activity'}`;
   btn.title = `${active.summary || active.tool} (${active.status}) — click to view recent agent activity`;
 }
@@ -214,20 +214,23 @@ function agentActivityPanel(actions, timeFmt) {
 
 function autonomyCard(policy, status, date) {
   const isSim = status?.capability === 'simulator';
-  const current = policy?.level || 'propose';
+  const rawLevel = policy?.level || 'propose';
+  const current = rawLevel === 'autonomous_sim' ? 'autonomous' : rawLevel;
   const maxJog = Number.isFinite(policy?.max_agent_jog_mm) ? policy.max_agent_jog_mm : 5;
   const allowOverride = !!policy?.allow_feed_override;
   const allowMDI = !!policy?.allow_mdi;
 
   const tiers = AUTONOMY_TIERS.map(tier => {
-    const disabled = !!tier.simulatorOnly && !isSim;
     const checked = current === tier.id;
-    return `<label class="autonomy-tier${checked ? ' active' : ''}${disabled ? ' disabled' : ''}">
-      <input type="radio" name="level" value="${esc(tier.id)}" ${checked ? 'checked' : ''} ${disabled ? 'disabled' : ''}>
+    const shortLabel = tier.id === 'autonomous'
+      ? (isSim ? 'Full simulator control' : 'Full machine control')
+      : tier.short;
+    return `<label class="autonomy-tier${checked ? ' active' : ''}">
+      <input type="radio" name="level" value="${esc(tier.id)}" ${checked ? 'checked' : ''}>
       <span class="autonomy-tier-body">
         <span class="autonomy-tier-head">
           <strong>${esc(tier.label)}</strong>
-          <small>${esc(disabled ? 'Disabled on hardware' : tier.short)}</small>
+          <small>${esc(shortLabel)}</small>
         </span>
         <span class="autonomy-tier-desc">${esc(tier.detail)}</span>
       </span>

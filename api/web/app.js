@@ -551,9 +551,23 @@ async function readPendant(includeReadiness = true) {
 function sentenceCaseError(raw) {
   return sentenceCase(raw);
 }
+let noticeAutoClearTimer = null;
 function showError(error) { $('#error').textContent = sentenceCaseError(error?.message || error); $('#error').hidden=false; }
-function notify(message) { $('#notice').textContent=message; $('#notice').hidden=false; }
-function clearMessages() { $('#error').hidden=true; $('#notice').hidden=true; }
+function notify(message, autoClearMs = 0) {
+  if (noticeAutoClearTimer) { clearTimeout(noticeAutoClearTimer); noticeAutoClearTimer = null; }
+  $('#notice').textContent = message;
+  $('#notice').hidden = false;
+  if (autoClearMs > 0) {
+    noticeAutoClearTimer = setTimeout(() => {
+      noticeAutoClearTimer = null;
+      if ($('#notice')?.textContent === message) $('#notice').hidden = true;
+    }, autoClearMs);
+  }
+}
+function clearMessages() {
+  if (noticeAutoClearTimer) { clearTimeout(noticeAutoClearTimer); noticeAutoClearTimer = null; }
+  $('#error').hidden=true; $('#notice').hidden=true;
+}
 function showLogin() {
   workspaceUI?.dispose();workspaceUI=null;workspaceMode='';
   stopCameraTimer();
@@ -1618,7 +1632,7 @@ document.addEventListener('change',event=>{
     const maxJog = form.querySelector('#autonomy-max-jog');
     const allowOvr = form.querySelector('#autonomy-allow-override');
     const allowMDI = form.querySelector('#autonomy-allow-mdi');
-    if (lvl === 'autonomous' || lvl === 'autonomous_sim') {
+    if (lvl === 'autonomous') {
       if (maxJog) maxJog.value = '25';
       if (allowOvr) allowOvr.checked = true;
       if (allowMDI) allowMDI.checked = true;
@@ -2148,7 +2162,7 @@ document.addEventListener('click',event=>{
       state.followPaused = false;
       saveStoredFollowPref(true);
       updateFollowButton();
-      notify('Follow enabled: tabs will track physical agent actions.');
+      notify('Follow enabled: tabs will track physical agent actions.', 4000);
     } else if (state.followPaused) {
       state.followPaused = false;
       updateFollowButton();
@@ -3005,7 +3019,7 @@ document.querySelector('nav a[data-page="setup"]')?.addEventListener('click', ()
   }
 });
 $('#refresh').addEventListener('click',()=>runAction(async()=>{state.status=await api('/status?refresh=true');state.offline=false;state.initialLoadDone=true;if(!state.cameraChecked)ensureCameraStatus(false).catch(()=>{});await loadPage();}));
-window.addEventListener('hashchange',()=>{if(state.followNavigating){state.followNavigating=false;}else{yieldFollowOnManualNav();}applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice);state.pendingNotice='';}render();window.scrollTo(0,0);if(state.authenticated)loadPage();});
+window.addEventListener('hashchange',()=>{if(state.followNavigating){state.followNavigating=false;}else{yieldFollowOnManualNav();}applyHashRoute();clearMessages();if(state.pendingNotice){notify(state.pendingNotice, 6000);state.pendingNotice='';}render();window.scrollTo(0,0);if(state.authenticated)loadPage();});
 $('#login-form').addEventListener('submit',async event=>{event.preventDefault();state.token=$('#token').value;$('#token').value='';clearMessages();try{await connect();}catch(e){showError(e);}});
 $('#lock').addEventListener('click',()=>{state.status=null;state.readiness=null;state.tools=null;state.profile=null;showLogin();});
 

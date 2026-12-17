@@ -1280,10 +1280,10 @@ def scenario_agent_pendant(pw) -> None:
             page.locator('[data-action="reject-proposal"]').first.click()
             expect(page.locator("#approval-badge")).to_be_hidden(timeout=8000)
 
-            # 3. Switch autonomy to autonomous_sim -> save policy -> MCP manual_home executes directly
-            page.locator('input[name="level"][value="autonomous_sim"]').check()
+            # 3. Switch autonomy to autonomous -> save policy -> MCP manual_home executes directly
+            page.locator('input[name="level"][value="autonomous"]').check()
             page.locator('#autonomy-form button[type="submit"]').click()
-            expect(page.locator("#autonomy-pill")).to_contain_text("Autonomous Sim")
+            expect(page.locator("#autonomy-pill")).to_contain_text("Autonomous")
 
             home_resp = mcp_call(base, "tools/call", {"name": "manual_home", "arguments": {}}, req_id=4)
             home_body = json.loads(home_resp["result"]["content"][0]["text"])

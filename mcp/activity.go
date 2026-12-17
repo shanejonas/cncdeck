@@ -168,7 +168,7 @@ func classifyMCPTool(name string, rawArgs json.RawMessage) toolActivityMeta {
 	}
 }
 
-func summarizeToolResultStatus(res toolCallResult) (status string, routeOverride string, errMsg string) {
+func summarizeToolResultStatus(res toolCallResult) (status string, routeOverride string, errMsg string, asyncRecordID string) {
 	text := ""
 	for _, c := range res.Content {
 		if c.Type == "text" && strings.TrimSpace(c.Text) != "" {
@@ -178,24 +178,38 @@ func summarizeToolResultStatus(res toolCallResult) (status string, routeOverride
 	}
 	lower := strings.ToLower(text)
 	if strings.Contains(lower, `"approval_required"`) || strings.Contains(lower, `"requires_approval": true`) {
-		return "waiting_human", "#agent", ""
-	}
-	if strings.Contains(lower, `"waiting_for_cutter"`) || strings.Contains(lower, `"tool_change_wait"`) || strings.Contains(lower, "confirm the cutter") {
-		return "waiting_human", "#run", ""
+		return "waiting_human", "#agent", "", ""
 	}
 	if res.IsError {
 		var obj map[string]any
 		if json.Unmarshal([]byte(text), &obj) == nil {
 			for _, key := range []string{"error", "reason", "message"} {
 				if e, ok := obj[key].(string); ok && strings.TrimSpace(e) != "" {
-					return "error", "", strings.TrimSpace(e)
+					return "error", "", strings.TrimSpace(e), ""
 				}
 			}
 		}
 		if len(text) > 160 {
 			text = text[:160] + "…"
 		}
-		return "error", "", strings.TrimSpace(text)
+		return "error", "", strings.TrimSpace(text), ""
 	}
-	return "done", "", ""
+	var obj map[string]any
+	if json.Unmarshal([]byte(text), &obj) == nil {
+		recID, _ := obj["id"].(string)
+		recState, _ := obj["state"].(string)
+		recID = strings.TrimSpace(recID)
+		switch strings.ToLower(strings.TrimSpace(recState)) {
+		case "accepted", "running", "preparing", "uploading", "probing":
+			if recID != "" {
+				return "running", "", "", recID
+			}
+		case "tool_change_wait", "waiting_for_cutter":
+			return "waiting_human", "#run", "", recID
+		}
+	}
+	if strings.Contains(lower, `"waiting_for_cutter"`) || strings.Contains(lower, `"tool_change_wait"`) || strings.Contains(lower, "confirm the cutter") {
+		return "waiting_human", "#run", "", ""
+	}
+	return "done", "", "", ""
 }

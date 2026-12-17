@@ -402,10 +402,14 @@ details.machine-probing { margin-top: 0; }
 }
 .autonomy-tier input[type=radio] {
   position: absolute;
+  inset: 0;
   opacity: 0;
-  width: 1px;
-  height: 1px;
+  width: 100%;
+  height: 100%;
   min-height: 0;
+  margin: 0;
+  cursor: pointer;
+  z-index: 1;
 }
 .autonomy-tier-body { display: grid; gap: 6px; width: 100%; align-content: start; }
 .autonomy-tier-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
@@ -1329,7 +1333,7 @@ details.machine-chatter { margin-top: 0; }
   height: 7px;
   border-radius: 999px;
   flex-shrink: 0;
-  background: var(--green);
+  background: #64e3a4;
 }
 .topbar-agent-activity.is-running {
   border-color: #6b532d;

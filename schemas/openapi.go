@@ -986,7 +986,7 @@ func buildPaths() map[string]any {
 				nil, nil,
 				map[string]any{"200": jsonResponse("Autonomy policy", schemaRef("AutonomyPolicy"))}),
 			"put": op("Autonomy & Approvals", "setAutonomyPolicy", "Update autonomy policy",
-				"Updates the autonomy level (observe, propose, supervised_probe, supervised_run, autonomous_sim) and jog/override/MDI limits.",
+				"Updates the autonomy level (observe, propose, supervised_probe, supervised_run, autonomous) and jog/override/MDI limits.",
 				nil,
 				jsonRequestBody("Autonomy policy update", schemaRef("AutonomyPolicy"), true),
 				map[string]any{"200": jsonResponse("Saved autonomy policy", schemaRef("AutonomyPolicy"))}),
@@ -1815,7 +1815,7 @@ func buildSchemas() map[string]any {
 				"motion_enabled":   boolType(),
 				"autonomy": map[string]any{
 					"type": "string",
-					"enum": []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous_sim"},
+					"enum": []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous"},
 				},
 				"storage_error":  stringType(),
 				"identity_error": stringType(),
@@ -1922,7 +1922,7 @@ func buildSchemas() map[string]any {
 			"properties": map[string]any{
 				"level": map[string]any{
 					"type": "string",
-					"enum": []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous_sim"},
+					"enum": []string{"observe", "propose", "supervised_probe", "supervised_run", "autonomous"},
 				},
 				"max_agent_jog_mm":    numberType(),
 				"allow_feed_override": boolType(),
