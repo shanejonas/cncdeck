@@ -22,7 +22,7 @@ const (
 	minFAITrials                    = 50
 	maxFAITrials                    = 500
 	defaultLobeRPMMin               = 6000.0
-	defaultLobeRPMMax               = 15000.0
+	defaultLobeRPMMax               = 13000.0
 	defaultLobeStepRPM              = 250.0
 	maxLobeGridPoints               = 400
 	chatterClusterToleranceHz       = 180.0

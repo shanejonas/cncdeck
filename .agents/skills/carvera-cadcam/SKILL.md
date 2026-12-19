@@ -69,8 +69,9 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 - **Align cut vector with spindle tram:** Orient the unidirectional facing passes along the axis with the **least spindle tram nod** so adjacent stepovers blend smoothly without witness ridges.
 
 ### Single-Form Threadmilling
-- Always check `predict_stability_lobes` and `list_cutting_calibrations` before picking threadmilling RPM — 3-flute single-form threadmills on larger pitches (e.g., M5) can excite high-frequency spindle/frame resonance if tooth-passing harmonics land on a structural mode.
-- Climb helical upward pass from the bottom of the thread; for M5 and larger threads in 6061, prefer **2 radial passes** (e.g., 70% rough + 30% finish/spring pass) or shift RPM onto the tool's stability-lobe sweet spot.
+- **Always generate threadmilling toolpaths in CamCraft** (never hand-script raw threadmill G-code in Python). CamCraft emits helical Z-ramped lead-ins/lead-outs, 180° half-arcs, and orbit-scaled centerline feeds automatically.
+- **Progressive radial passes (`≤ 0.09 mm` radial stepover + spring pass):** For single-form 3F carbide threadmills in 6061 aluminum, configure CamCraft for **`≤ 0.09 mm` radial DOC per pass** plus **1 spring pass** (e.g., **M3: 3 + 1 passes**, **M4: 4 + 1 passes**, **M5: 5 + 1 passes**). Never take a 2-pass `0.22–0.30 mm` radial cut — because 60° V-groove area scales as $a_e^2$, a `3×` deeper radial cut creates **`~10×` more chip area** and friction-welds dry aluminum onto the cutter.
+- **Constant tooth-tip feed (`~200–220 mm/min`) & safe RPM (`≤ 13,000 RPM`):** Scale centerline feed with orbit radius (`F_center = F_edge × R_orbit / R_cut`, e.g., `F19 → F26 → F34 → F40 → F46` across 5 M5 passes). Check `predict_stability_lobes` and `list_cutting_calibrations` — never command `> 13,000 RPM` on Carvera Air (firmware clamps at `13,000 RPM`), and run dry with vacuum ON at `S9000–S10000` (or the stability-lobe sweet spot `≤ 13,000 RPM`) so multi-tool jobs stay fully autonomous.
 - **Pre-unclamp rule:** Always **test-thread physical screws while the part is still clamped on its work offset**! If any thread feels snug from aluminum springback, run a quick `+0.04 mm` pitch-diameter spring pass before unclamping.
 
 ---
@@ -112,8 +113,8 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 
 Before running any new or modified aluminum program on the mill, run these CNCdeck MCP tools against the staged program:
 
-1. **RPM Stability Lobes (`predict_stability_lobes`):** Query each cutter's stable RPM pockets against the machine's calibrated structural modes before posting CAM (or let Pareto tune `S` words automatically). Note stock Carvera Air firmware clamps commanded RPM at `13,000 RPM`.
-2. **CutSim + Preflight Review (`simulate_cut` + `review_job`):** Confirm `0` blockers and `0` `steep_tight_helix` / `holder_stock_overlap` / `rapid_into_uncut_stock` / `rapid_skims_stock` / `through_cut_into_parallels` warnings.
+1. **RPM Stability Lobes (`predict_stability_lobes`):** Query each cutter's stable RPM pockets against the machine's calibrated structural modes before posting CAM (or let Pareto tune `S` words automatically). Never command `> 13,000 RPM` on Carvera Air (firmware clamps at `13,000 RPM`).
+2. **CutSim + Preflight Review (`simulate_cut` + `review_job`):** Confirm `0` blockers and `0` `steep_tight_helix` / `holder_stock_overlap` / `rapid_into_uncut_stock` / `rapid_skims_stock` / `through_cut_into_parallels` / `threadmill_excessive_radial_step` / `threadmill_flat_leadin` / `spindle_rpm_exceeds_limit` warnings.
 3. **Adversarial Gauntlet (`run_adversarial_gauntlet`):** Stress-test all 7 real-shop perturbations (nominal baseline, `+0.40 mm` saw-cut tall stock, `0.35°` skewed stock, `+0.05 mm` cutter runout, `-0.25 mm` proud-collar TLO, `+25%` chip-packing helix load, and mid-job Restart-from-Line safety). Address any critical failures before cutting.
 4. **Virtual FAI (`run_virtual_fai`):** For critical bores, bosses, walls, or overall heights (especially Op 2 flips), pass the feature list and tolerances to verify predicted 95% CI, Cpk, and dominant error contributor (deflection, thermal drift, or probe/TLO stackup) before cutting metal.
 5. **Pareto Optimization (`optimize_pareto_gcode`):** Compare the 4 Pareto candidates (`Fastest Safe`, `Balanced`, `Mirror Quiet`, `Chatter Tuned`) and persist the chosen candidate with `save_program`.
@@ -123,6 +124,7 @@ Before running any new or modified aluminum program on the mill, run these CNCde
 
 ## 8. SolidCraft → CamCraft MCP Workflow
 
+- **Never hand-script raw G-code in Python for standard CAM operations:** Always generate and post toolpaths through **CamCraft** (and immediately re-stage the posted `.nc` files into CNCdeck Setup Sheets so stale files are never cut). Hand-written G-code scripts bypass CamCraft's built-in retract, wall-clearance, helical lead-in, and orbit-scaled feed invariants. If CamCraft lacks a needed option, extend or fix CamCraft instead of writing a Python G-code generator.
 - **SolidCraft modeling & checks:** Use `model.select` (`mode: one`) to pick faces and edges unambiguously by type, direction, feature, or size rather than raw indices. Run `inspect.interference` on multi-body or fixture assemblies before exporting to CAM.
 - **Exporting to CamCraft:** Export **STEP (`.step`)** with persistent face names whenever a design uses components/assemblies or if direct `.sc` import is rejected — CamCraft preserves the STEP B-rep face table. (Direct `.sc` import applies only to a single root-level B-rep body.)
 - **Programming in CamCraft:**

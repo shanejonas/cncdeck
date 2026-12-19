@@ -78,7 +78,7 @@ func (s *Server) registerTwinTools() {
 			"tool":        cutToolSchema,
 			"material":    materialProp,
 			"rpm_min":     map[string]any{"type": "number", "description": "Minimum RPM to evaluate (default 5000)."},
-			"rpm_max":     map[string]any{"type": "number", "description": "Maximum RPM to evaluate (default 15000)."},
+			"rpm_max":     map[string]any{"type": "number", "description": "Maximum RPM to evaluate (default 13000, Carvera Air firmware ceiling)."},
 			"step_rpm":    map[string]any{"type": "number", "description": "RPM sweep step size (default 250)."},
 		}),
 		func(_ context.Context, raw json.RawMessage) toolCallResult {

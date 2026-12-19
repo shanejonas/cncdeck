@@ -252,6 +252,11 @@ func TestComputeStabilityLobesStickoutAndDiameterPhysics(t *testing.T) {
 	if repDelrin.RecommendedDOCMM <= repShort.RecommendedDOCMM {
 		t.Fatalf("expected delrin stable DOC (%.3f) > aluminum_6061 (%.3f)", repDelrin.RecommendedDOCMM, repShort.RecommendedDOCMM)
 	}
+	// Verify default stability-lobe range stays at or below Carvera Air's 13,000 RPM ceiling.
+	repDefault := ComputeStabilityLobes(fp, shortTool, "aluminum_6061", 0, 0, 0)
+	if repDefault.RPMMax > 13000 || repDefault.RecommendedRPM > 13000 {
+		t.Fatalf("expected default stability lobes <= 13000 RPM, got max=%.0f recommended=%.0f", repDefault.RPMMax, repDefault.RecommendedRPM)
+	}
 }
 
 func TestComputeStabilityLobesWithCalibrationsAppliesKc11AndAvoidChatterHz(t *testing.T) {

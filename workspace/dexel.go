@@ -42,6 +42,8 @@ const (
 	lowEngagementBaselineDeg     = 90.0
 	maxDeflectionWarningMM       = 0.04
 	maxSpindlePowerWarningW      = 180.0
+	carveraAirMaxSpindleRPM      = 13000.0
+	maxThreadmillRadialStepMM    = 0.13
 )
 
 // CutTool describes cutter geometry used for material removal and engagement physics.
@@ -772,6 +774,16 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	var helixCenterX, helixCenterY, helixStartZ float64
 	var helixWarned bool
 
+	type threadHoleState struct {
+		committedMaxOrbit float64
+		activePassOrbit   float64
+		activePassWarned  bool
+	}
+	threadHoles := make(map[[2]int]*threadHoleState)
+	var prevThreadCenterX, prevThreadCenterY, prevThreadRadius float64
+	var prevThreadValid bool
+	rpmLimitWarned := make(map[[2]int]bool)
+
 	for moveIdx, m := range report.Moves {
 		if !isSimulatableMove(m) {
 			helixActive = false
@@ -998,6 +1010,81 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 		var rpmVal float64
 		if m.SpindleRPM != nil {
 			rpmVal = *m.SpindleRPM
+		}
+		if rpmVal > carveraAirMaxSpindleRPM+1.0 {
+			rk := [2]int{toolNum, int(math.Round(rpmVal))}
+			if !rpmLimitWarned[rk] {
+				rpmLimitWarned[rk] = true
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "spindle_rpm_exceeds_limit",
+					Severity:    "warning",
+					Message:     fmt.Sprintf("Line %d (%s): commanded S%.0f exceeds Carvera Air %.0f RPM firmware ceiling and will be clamped (risking unintended chatter resonance)", m.Line, m.Motion, rpmVal, carveraAirMaxSpindleRPM),
+					Metric:      rpmVal,
+					Limit:       carveraAirMaxSpindleRPM,
+					Coordinates: endPlate,
+				})
+			}
+		}
+		if tool.Kind == "threadmill" {
+			if m.Arc != nil && m.Arc.Plane == "G17" && m.Arc.Radius > 0.02 {
+				zMin := math.Min(stockPts[0][2], stockPts[len(stockPts)-1][2])
+				dzAbs := math.Abs(stockPts[len(stockPts)-1][2] - stockPts[0][2])
+				if zMin < sz-0.05 && dzAbs < 0.01 {
+					addWarning(PhysicsWarning{
+						Line:        m.Line,
+						Code:        "threadmill_flat_leadin",
+						Severity:    "warning",
+						Message:     fmt.Sprintf("Line %d (%s): flat threadmill arc inside stock with zero Z pitch (use helical Z-ramped lead-in/out to avoid slamming the V-tooth into the wall)", m.Line, m.Motion),
+						Metric:      dzAbs,
+						Limit:       0.01,
+						Coordinates: endPlate,
+					})
+					prevThreadValid = false
+				} else if zMin < sz-0.05 && dzAbs > 0.05 && m.Arc.Sweep >= math.Pi-0.05 {
+					pitchEst := dzAbs * (2.0 * math.Pi / m.Arc.Sweep)
+					if pitchEst >= 0.35 && pitchEst <= 3.0 {
+						cx, cy := m.Arc.Center[0], m.Arc.Center[1]
+						if prevThreadValid && math.Hypot(cx-prevThreadCenterX, cy-prevThreadCenterY) < 0.02 && math.Abs(m.Arc.Radius-prevThreadRadius) < 0.01 {
+							key := [2]int{int(math.Round(cx * 2)), int(math.Round(cy * 2))}
+							st, ok := threadHoles[key]
+							if !ok {
+								st = &threadHoleState{committedMaxOrbit: tool.DiameterMM * 0.025}
+								threadHoles[key] = st
+							}
+							if m.Arc.Radius > st.activePassOrbit+0.015 {
+								if st.activePassOrbit > st.committedMaxOrbit {
+									st.committedMaxOrbit = st.activePassOrbit
+								}
+								st.activePassOrbit = m.Arc.Radius
+								st.activePassWarned = false
+							}
+							radialStep := st.activePassOrbit - st.committedMaxOrbit
+							if matLimits.Kc11MPa >= 600 && !st.activePassWarned && radialStep > maxThreadmillRadialStepMM {
+								st.activePassWarned = true
+								addWarning(PhysicsWarning{
+									Line:        m.Line,
+									Code:        "threadmill_excessive_radial_step",
+									Severity:    "warning",
+									Message:     fmt.Sprintf("Line %d (%s): threadmill radial stepover %.3f mm exceeds safe %s limit %.2f mm (split into 5+ progressive passes <= 0.09 mm/pass with orbit-scaled feed)", m.Line, m.Motion, radialStep, matLimits.Name, maxThreadmillRadialStepMM),
+									Metric:      radialStep,
+									Limit:       maxThreadmillRadialStepMM,
+									Coordinates: endPlate,
+								})
+							}
+						}
+						prevThreadCenterX, prevThreadCenterY, prevThreadRadius, prevThreadValid = cx, cy, m.Arc.Radius, true
+					} else {
+						prevThreadValid = false
+					}
+				} else {
+					prevThreadValid = false
+				}
+			} else {
+				prevThreadValid = false
+			}
+		} else {
+			prevThreadValid = false
 		}
 
 		// Cutting move: G1, G2, or G3.

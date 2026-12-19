@@ -399,8 +399,9 @@ func sampleLoadValue(s PostRunTelemetrySample, maxPWM float64) (float64, bool) {
 	return 0, false
 }
 
-// suggestChatterAvoidanceRPMs returns candidate spindle RPMs (between 6,000 and
-// 15,000 RPM) whose 1x..3x tooth-passing harmonics stay well clear of chatterHz.
+// suggestChatterAvoidanceRPMs returns candidate spindle RPMs (between 7,000 and
+// 13,000 RPM, matching Carvera Air's firmware spindle ceiling) whose 1x..6x
+// tooth-passing harmonics stay well clear of chatterHz.
 func suggestChatterAvoidanceRPMs(chatterHz float64, flutes int, currentRPM float64) []int {
 	if chatterHz < 300 || flutes <= 0 {
 		return nil
@@ -411,7 +412,7 @@ func suggestChatterAvoidanceRPMs(chatterHz float64, flutes int, currentRPM float
 		diff float64
 	}
 	var list []cand
-	for rpm := 7000; rpm <= 15000; rpm += 500 {
+	for rpm := 7000; rpm <= 13000; rpm += 500 {
 		if currentRPM > 0 && math.Abs(float64(rpm)-currentRPM) < 400 {
 			continue
 		}

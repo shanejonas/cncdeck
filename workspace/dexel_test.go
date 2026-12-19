@@ -1277,6 +1277,66 @@ func TestSimulateCutDetectsRapidStepWallSkimAndClearsWithClearance(t *testing.T)
 	}
 }
 
+func TestSimulateCutDetectsThreadmillRadialOverloadFlatLeadInAndRPMLimit(t *testing.T) {
+	setup := testSimSetup(56, 70, 18.5)
+	tm := CutTool{Number: 52, DiameterMM: 4.0, Flutes: 3, Kind: "threadmill", FluteLengthMM: 15, StickoutMM: 19}
+
+	// 1. Reproduce Dec 18 failed M5 threadmill: S14500 (>13000 ceiling), flat Z=-12 lead-in,
+	//    and 2 aggressive radial passes (Pass 1 R=0.394 -> 0.294 mm radial step!).
+	badProg := []byte(
+		"G90 G21 G17 G54\nS14500 M3\nG0 Z15\nG0 X0 Y0\nG0 Z2\n" +
+			"G1 Z-12.000 F135\n" +
+			"G3 X0.394 Y0.000 I0.197 J0.000 F55\n" +
+			"G3 X0.394 Y0.000 Z-11.200 I-0.394 J0.000 F55\n" +
+			"G3 X0.394 Y0.000 Z-10.400 I-0.394 J0.000 F55\n" +
+			"G3 X0.394 Y0.000 Z-9.600 I-0.394 J0.000 F55\n" +
+			"G0 Z15\nM5\nM30\n",
+	)
+	badRes, err := SimulateCut(setup, badProg, CutSimOptions{ResolutionMM: 0.5, Material: "aluminum_6061", DefaultTool: tm})
+	if err != nil {
+		t.Fatalf("SimulateCut(badProg): %v", err)
+	}
+	for _, code := range []string{"spindle_rpm_exceeds_limit", "threadmill_flat_leadin", "threadmill_excessive_radial_step"} {
+		if badRes.WarningCounts[code] == 0 {
+			t.Fatalf("expected %s warning for aggressive 2-pass flat-leadin S14500 threadmill, got %v", code, badRes.WarningCounts)
+		}
+	}
+
+	// 2. Reproduce Dec 13 CamCraft succeeded M5 threadmill: S10000, helical Z-ramped lead-in/out,
+	//    5 progressive passes (0.087 mm radial step each) + 1 spring pass with 180-deg half-arcs.
+	var good strings.Builder
+	good.WriteString("G90 G21 G17 G54\nS10000 M3\nG0 Z15\nG0 X0 Y0\n")
+	passes := []struct {
+		r float64
+		f float64
+	}{
+		{0.187, 19}, {0.273, 26}, {0.360, 34}, {0.446, 40}, {0.533, 46}, {0.533, 46},
+	}
+	for _, p := range passes {
+		good.WriteString("G1 X0 Y0 Z-12.000 F120\n")
+		good.WriteString(fmt.Sprintf("G3 X0 Y%.3f Z-11.800 I0 J%.3f F%.0f\n", p.r, p.r/2.0, p.f))
+		z := -11.800
+		for turn := 0; turn < 6; turn++ {
+			z += 0.400
+			good.WriteString(fmt.Sprintf("G3 X0 Y%.3f Z%.3f I0 J%.3f F%.0f\n", -p.r, z, -p.r, p.f))
+			z += 0.400
+			good.WriteString(fmt.Sprintf("G3 X0 Y%.3f Z%.3f I0 J%.3f F%.0f\n", p.r, z, p.r, p.f))
+		}
+		good.WriteString(fmt.Sprintf("G3 X0 Y0 Z%.3f I0 J%.3f F%.0f\n", z+0.200, -p.r/2.0, p.f))
+	}
+	good.WriteString("G0 Z15\nM5\nM30\n")
+
+	goodRes, err := SimulateCut(setup, []byte(good.String()), CutSimOptions{ResolutionMM: 0.5, Material: "aluminum_6061", DefaultTool: tm})
+	if err != nil {
+		t.Fatalf("SimulateCut(goodProg): %v", err)
+	}
+	for _, code := range []string{"spindle_rpm_exceeds_limit", "threadmill_flat_leadin", "threadmill_excessive_radial_step"} {
+		if goodRes.WarningCounts[code] != 0 {
+			t.Fatalf("expected 0 %s warnings for CamCraft 5+1 pass helical S10000 threadmill, got %v (warnings=%+v)", code, goodRes.WarningCounts, goodRes.Warnings)
+		}
+	}
+}
+
 
 
 
