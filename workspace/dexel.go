@@ -19,6 +19,10 @@ const (
 	maxPhysicsWarningsPerCode    = 250
 	maxDexelSnapshots            = 100
 	rapidStockMarginMM           = 0.05
+	rapidSkimFloorClearanceMM    = 0.15
+	rapidSkimLateralClearanceMM  = 0.15
+	rapidSkimWallHeightMM        = 0.25
+	rapidSkimMinXYMM             = 1.0
 	defaultCADToleranceMM        = 0.05
 	assumedRapidFeedMMMin        = 2000.0
 	throughCutEpsilonMM          = 1e-6
@@ -144,6 +148,10 @@ type CutSimOptions struct {
 	// AllMoveStats keeps every move in MoveStats without capping at maxMoveCutStats.
 	// Used internally by feed optimization so large 3D programs are optimized end-to-end.
 	AllMoveStats bool `json:"-"`
+	// InitialGrid optionally seeds the dexel height field from a prior simulation grid.
+	InitialGrid *DexelGrid `json:"-"`
+	// PriorPrograms optionally pre-carves earlier operations into the stock grid before simulating program.
+	PriorPrograms [][]byte `json:"-"`
 }
 
 // DexelGrid stores a 2.5D height field over the stock footprint in stock-local coordinates.
@@ -611,6 +619,32 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 	if err != nil {
 		return CutSimResult{}, err
 	}
+	if opts.InitialGrid != nil && opts.InitialGrid.NX == grid.NX && opts.InitialGrid.NY == grid.NY && len(opts.InitialGrid.Heights) == len(grid.Heights) {
+		copy(grid.Heights, opts.InitialGrid.Heights)
+	}
+	if len(opts.PriorPrograms) > 0 {
+		preOpts := opts
+		preOpts.ResolutionMM = actualRes
+		preOpts.MaxSnapshots = 0
+		preOpts.TargetPart = nil
+		preOpts.AllMoveStats = false
+		preOpts.PriorPrograms = nil
+		for _, priorProg := range opts.PriorPrograms {
+			if len(priorProg) == 0 {
+				continue
+			}
+			curGrid := grid
+			curGrid.Heights = append([]float32(nil), grid.Heights...)
+			preOpts.InitialGrid = &curGrid
+			preRes, preErr := SimulateCut(setup, priorProg, preOpts)
+			if preErr != nil {
+				return CutSimResult{}, fmt.Errorf("prior program pre-carve: %w", preErr)
+			}
+			if len(preRes.Grid.Heights) == len(grid.Heights) {
+				copy(grid.Heights, preRes.Grid.Heights)
+			}
+		}
+	}
 
 	zero := 0.0
 	report, err := gcode.Inspect(program, gcode.Setup{
@@ -817,14 +851,26 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 			var worstInterference float64
 			var worstStockPt Vec3
 			hitRapid := false
+			checkSkim := xyLen > rapidSkimMinXYMM
+			var worstSkimClearance float64
+			var worstSkimPt Vec3
+			var worstSkimKind string
+			hitSkim := false
+			lateralMargin := math.Max(rapidSkimLateralClearanceMM, 0.55*math.Max(dx, dy))
+			rWall := radius + lateralMargin
+			rWall2 := rWall * rWall
+			searchRadius := radius
+			if checkSkim {
+				searchRadius = rWall
+			}
 
 			for s := 0; s < len(stockPts)-1; s++ {
 				a, b := stockPts[s], stockPts[s+1]
-				// Tool tip above stock top throughout segment cannot hit uncut stock.
-				if a[2] >= sz && b[2] >= sz {
+				// Tool tip well above stock top throughout segment cannot hit or skim stock.
+				if a[2] > sz+rapidSkimFloorClearanceMM && b[2] > sz+rapidSkimFloorClearanceMM {
 					continue
 				}
-				ca, cb, ok := clipSegmentXY(a, b, -halfSX-radius, halfSX+radius, -halfSY-radius, halfSY+radius)
+				ca, cb, ok := clipSegmentXY(a, b, -halfSX-searchRadius, halfSX+searchRadius, -halfSY-searchRadius, halfSY+searchRadius)
 				if !ok {
 					continue
 				}
@@ -840,18 +886,20 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 						steps = 100000
 					}
 				}
+				movingUp := b[2] > a[2]+0.1
 				for k := 0; k <= steps; k++ {
 					t := float64(k) / float64(steps)
 					px := a[0] + (b[0]-a[0])*t
 					py := a[1] + (b[1]-a[1])*t
 					pz := a[2] + (b[2]-a[2])*t
-					if pz >= sz {
+					if pz > sz+rapidSkimFloorClearanceMM {
 						continue
 					}
-					ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, radius, halfSX, halfSY, invDX, invDY, nx, ny)
+					ixMin, ixMax, iyMin, iyMax := footprintBounds(px, py, searchRadius, halfSX, halfSY, invDX, invDY, nx, ny)
 					if ixMin > ixMax || iyMin > iyMax {
 						continue
 					}
+					allowSkimSample := checkSkim && !(k == 0 && movingUp)
 					for iy := iyMin; iy <= iyMax; iy++ {
 						cy := -halfSY + (float64(iy)+0.5)*dy
 						dyc := cy - py
@@ -861,20 +909,46 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 							cx := -halfSX + (float64(ix)+0.5)*dx
 							dxc := cx - px
 							d2 := dxc*dxc + dy2
-							if d2 > r2 {
+							if d2 > rWall2 {
 								continue
 							}
-							toolZ := pz
-							if !isFlat {
-								toolZ = toolBottomZ(tool.Kind, math.Sqrt(d2), pz, tool)
-							}
 							h := float64(heights[rowOff+ix])
-							if h > toolZ+rapidStockMarginMM {
-								interference := h - toolZ
-								if !hitRapid || interference > worstInterference {
-									hitRapid = true
-									worstInterference = interference
-									worstStockPt = Vec3{cx, cy, toolZ}
+							if d2 <= r2 {
+								toolZ := pz
+								if !isFlat {
+									toolZ = toolBottomZ(tool.Kind, math.Sqrt(d2), pz, tool)
+								}
+								if h > toolZ+rapidStockMarginMM {
+									interference := h - toolZ
+									if !hitRapid || interference > worstInterference {
+										hitRapid = true
+										worstInterference = interference
+										worstStockPt = Vec3{cx, cy, toolZ}
+									}
+								} else if allowSkimSample && h >= toolZ-rapidSkimFloorClearanceMM {
+									clearance := toolZ - h
+									if clearance < 0 {
+										clearance = 0
+									}
+									if !hitSkim || clearance < worstSkimClearance {
+										hitSkim = true
+										worstSkimClearance = clearance
+										worstSkimPt = Vec3{cx, cy, toolZ}
+										worstSkimKind = "floor"
+									}
+								}
+							} else if allowSkimSample && h > pz+rapidSkimWallHeightMM {
+								// Lateral wall skim: a vertical step/wall rises above the cutter tip
+								// within lateral clearance of the cutter edge during a horizontal rapid.
+								gap := math.Sqrt(d2) - radius
+								if gap < 0 {
+									gap = 0
+								}
+								if !hitSkim || gap < worstSkimClearance {
+									hitSkim = true
+									worstSkimClearance = gap
+									worstSkimPt = Vec3{cx, cy, pz}
+									worstSkimKind = "wall"
 								}
 							}
 						}
@@ -890,6 +964,22 @@ func SimulateCut(setup Setup, program []byte, opts CutSimOptions) (CutSimResult,
 					Metric:      worstInterference,
 					Limit:       rapidStockMarginMM,
 					Coordinates: setup.Stock.Pose.Apply(worstStockPt),
+				})
+			} else if hitSkim {
+				skimMsg := fmt.Sprintf("Line %d (G0): horizontal rapid skims cut floor with %.3f mm Z clearance (retract Z before rapid)", m.Line, worstSkimClearance)
+				skimLimit := rapidSkimFloorClearanceMM
+				if worstSkimKind == "wall" {
+					skimMsg = fmt.Sprintf("Line %d (G0): horizontal rapid skims adjacent step wall with %.3f mm lateral clearance (retract above wall or step clear)", m.Line, worstSkimClearance)
+					skimLimit = rapidSkimLateralClearanceMM
+				}
+				addWarning(PhysicsWarning{
+					Line:        m.Line,
+					Code:        "rapid_skims_stock",
+					Severity:    "warning",
+					Message:     skimMsg,
+					Metric:      worstSkimClearance,
+					Limit:       skimLimit,
+					Coordinates: setup.Stock.Pose.Apply(worstSkimPt),
 				})
 			}
 			if m.Motion == "G0" {

@@ -190,6 +190,7 @@ export function pendantView(state, { fmt, date }) {
           ${checkPill('Cover', coverLive, 'Closed', 'Open')}
         </div>
         ${hasControls ? `<div class="actions">
+          ${toolWaitActive ? `<button type="button" data-action="finish-cutter" ${confirmingCutter ? 'disabled' : ''}>${confirmingCutter ? 'Confirming &amp; probing TLO…' : `Confirm ${esc(waitingShort)} installed`}</button>` : ''}
           <button type="button" class="secondary" data-action="select-machine-tool" ${isIdle && !preparingToolBusy ? '' : 'disabled'}>${preparingToolBusy ? 'Preparing tool…' : 'Change tool'}</button>
           ${validTool ? `<button type="button" class="quiet" data-action="calibrate-machine-tool" ${isIdle && !calibratingToolBusy ? '' : 'disabled'}>${calibratingToolBusy ? 'Measuring TLO…' : (isProbeTool(activeToolNum) ? 'Calibrate probe' : 'Measure TLO')}</button>` : ''}
         </div>` : ''}

@@ -1150,6 +1150,133 @@ func TestSimulateCutDetectsSteepTightUnpeckedHelixAndClearsWithPecks(t *testing.
 	}
 }
 
+func TestSimulateCutPriorProgramsPrecarve(t *testing.T) {
+	setup := testSimSetup(56, 70, 18.5)
+
+	tool := CutTool{Number: 11, DiameterMM: 6.35, Flutes: 1, Kind: "endmill"}
+	prior := []byte("G90 G21\nS12000 M3\nG0 Z5\nG0 X-20 Y-20\nG1 Z-4 F150\nG1 X20 Y-20 F600\nG1 X20 Y-15 F600\nG1 X-20 Y-15 F600\nG1 X-20 Y-10 F600\nG1 X20 Y-10 F600\nG0 Z15\nM5\nM30\n")
+	followClean := []byte("G90 G21\nS12000 M3\nG0 Z5\nG0 X-10 Y-15\nG0 Z-2.5\nG1 Z-4.5 F150\nG1 X10 Y-15 F500\nG0 Z15\nM5\nM30\n")
+	followUncut := []byte("G90 G21\nS12000 M3\nG0 Z5\nG0 X-10 Y20\nG0 Z-2.5\nG1 Z-4.5 F150\nG1 X10 Y20 F500\nG0 Z15\nM5\nM30\n")
+
+	withoutPrior, err := SimulateCut(setup, followClean, CutSimOptions{ResolutionMM: 1.0, Material: "aluminum_6061", DefaultTool: tool})
+	if err != nil {
+		t.Fatalf("SimulateCut(withoutPrior): %v", err)
+	}
+	if withoutPrior.WarningCounts["rapid_into_uncut_stock"] == 0 {
+		t.Fatalf("expected rapid_into_uncut_stock without prior pre-carve, got %v", withoutPrior.WarningCounts)
+	}
+
+	withPrior, err := SimulateCut(setup, followClean, CutSimOptions{ResolutionMM: 1.0, Material: "aluminum_6061", DefaultTool: tool, PriorPrograms: [][]byte{prior}})
+	if err != nil {
+		t.Fatalf("SimulateCut(withPrior): %v", err)
+	}
+	if withPrior.WarningCounts["rapid_into_uncut_stock"] != 0 {
+		t.Fatalf("expected 0 rapid_into_uncut_stock with prior pre-carve, got %v", withPrior.WarningCounts)
+	}
+
+	stillBlocked, err := SimulateCut(setup, followUncut, CutSimOptions{ResolutionMM: 1.0, Material: "aluminum_6061", DefaultTool: tool, PriorPrograms: [][]byte{prior}})
+	if err != nil {
+		t.Fatalf("SimulateCut(stillBlocked): %v", err)
+	}
+	if stillBlocked.WarningCounts["rapid_into_uncut_stock"] == 0 {
+		t.Fatalf("expected rapid_into_uncut_stock on still-uncut region even with prior pre-carve, got %v", stillBlocked.WarningCounts)
+	}
+}
+
+func TestSimulateCutDetectsRapidFloorSkimAndClearsWithRetract(t *testing.T) {
+	setup := testSimSetup(56, 70, 18.5)
+	tool := CutTool{Number: 11, DiameterMM: 6.35, Flutes: 1, Kind: "endmill"}
+
+	// Reproduce Op 2C.1 missing layer-end Z retract: mill across floor at Z=-1.0,
+	// then G0 diagonally back across the milled floor without lifting Z.
+	dragProg := []byte(
+		"G90 G21\nS12000 M3\nG0 Z5\nG0 X-20 Y-20\n" +
+			"G1 Z-1.0 F150\nG1 X20 Y-20 F600\nG1 X20 Y-16 F600\nG1 X-20 Y-16 F600\n" +
+			"G0 X20 Y-20\n" +
+			"G0 Z15\nM5\nM30\n",
+	)
+	dragRes, err := SimulateCut(setup, dragProg, CutSimOptions{ResolutionMM: 0.5, Material: "aluminum_6061", DefaultTool: tool})
+	if err != nil {
+		t.Fatalf("SimulateCut(dragProg): %v", err)
+	}
+	if dragRes.WarningCounts["rapid_skims_stock"] == 0 {
+		t.Fatalf("expected rapid_skims_stock warning for un-retracted diagonal floor rapid, got %v", dragRes.WarningCounts)
+	}
+
+	// Same layer with a +1.0 mm Z retract before returning must clear rapid_skims_stock.
+	cleanProg := []byte(
+		"G90 G21\nS12000 M3\nG0 Z5\nG0 X-20 Y-20\n" +
+			"G1 Z-1.0 F150\nG1 X20 Y-20 F600\nG1 X20 Y-16 F600\nG1 X-20 Y-16 F600\n" +
+			"G0 Z0.0\nG0 X20 Y-20\n" +
+			"G0 Z15\nM5\nM30\n",
+	)
+	cleanRes, err := SimulateCut(setup, cleanProg, CutSimOptions{ResolutionMM: 0.5, Material: "aluminum_6061", DefaultTool: tool})
+	if err != nil {
+		t.Fatalf("SimulateCut(cleanProg): %v", err)
+	}
+	if cleanRes.WarningCounts["rapid_skims_stock"] != 0 {
+		t.Fatalf("expected 0 rapid_skims_stock with Z retract before return rapid, got %v (warnings=%+v)", cleanRes.WarningCounts, cleanRes.Warnings)
+	}
+}
+
+func TestSimulateCutDetectsRapidStepWallSkimAndClearsWithClearance(t *testing.T) {
+	setup := testSimSetup(56, 70, 18.5)
+	flat := CutTool{Number: 11, DiameterMM: 6.35, Flutes: 1, Kind: "endmill"}
+	ball := CutTool{Number: 20, DiameterMM: 3.175, Flutes: 2, Kind: "ballnose"}
+
+	// Pre-carve a lower step (Y <= 13.0) down to Z=-8.5, leaving a tall vertical tower wall at Y > 13.0 (Z=0.0).
+	var stepBuilder strings.Builder
+	stepBuilder.WriteString("G90 G21\nS12000 M3\nG0 Z5\n")
+	for _, y := range []float64{-20, -15, -10, -5, 0, 5, 9.825} {
+		stepBuilder.WriteString(fmt.Sprintf("G0 X-30 Y%.3f\nG1 Z-8.5 F200\nG1 X30 Y%.3f F600\nG0 Z2\n", y, y))
+	}
+	stepBuilder.WriteString("G0 Z15\nM5\nM30\n")
+	prior := []byte(stepBuilder.String())
+
+	// Reproduce Op 2C.4 T20 ball-nose return rapid: cutter edge flush against Y=13.0 tower wall
+	// (Y = 13.0 - 1.5875 = 11.4125) at Z=-5.6 (still below Z=0 tower top).
+	skimWall := []byte(
+		"G90 G21\nS12000 M3\nG0 Z5\nG0 X-20 Y11.4125\n" +
+			"G1 Z-8.5 F150\nG1 X20 Y11.4125 F500\n" +
+			"G0 Z-5.6\nG0 X-20 Y11.4125\n" +
+			"G0 Z15\nM5\nM30\n",
+	)
+	skimRes, err := SimulateCut(setup, skimWall, CutSimOptions{
+		ResolutionMM:  0.5,
+		Material:      "aluminum_6061",
+		DefaultTool:   ball,
+		Tools:         map[int]CutTool{11: flat, 20: ball},
+		PriorPrograms: [][]byte{prior},
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(skimWall): %v", err)
+	}
+	if skimRes.WarningCounts["rapid_skims_stock"] == 0 {
+		t.Fatalf("expected rapid_skims_stock warning for ball-nose rapid flush against tower wall, got %v", skimRes.WarningCounts)
+	}
+
+	// Stepping laterally clear by 1.0 mm (Y=10.4125) OR retracting above tower top (Z=+2.0) clears the warning.
+	clearWall := []byte(
+		"G90 G21\nS12000 M3\nG0 Z5\nG0 X-20 Y11.4125\n" +
+			"G1 Z-8.5 F150\nG1 X20 Y11.4125 F500\n" +
+			"G0 Z2.0\nG0 X-20 Y11.4125\n" +
+			"G0 Z15\nM5\nM30\n",
+	)
+	clearRes, err := SimulateCut(setup, clearWall, CutSimOptions{
+		ResolutionMM:  0.5,
+		Material:      "aluminum_6061",
+		DefaultTool:   ball,
+		Tools:         map[int]CutTool{11: flat, 20: ball},
+		PriorPrograms: [][]byte{prior},
+	})
+	if err != nil {
+		t.Fatalf("SimulateCut(clearWall): %v", err)
+	}
+	if clearRes.WarningCounts["rapid_skims_stock"] != 0 {
+		t.Fatalf("expected 0 rapid_skims_stock when retracting above tower wall, got %v (warnings=%+v)", clearRes.WarningCounts, clearRes.Warnings)
+	}
+}
+
 
 
 

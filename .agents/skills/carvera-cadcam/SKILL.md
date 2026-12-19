@@ -49,6 +49,7 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 ### 3D Ball-Nose Mirror Finish
 - **Leave real finishing stock:** Roughing must leave **`0.15–0.25 mm`** on 3D surfaces so the finishing ball nose takes a clean continuous chip (leaving `< 0.05 mm` risks skipping over roughing ridges).
 - **Climb-only constant-scallop passes:** Use **100% climb milling** (same cut direction on every Z-slice, retract/return in air outside the wall — never zig-zag conventional+climb on visible curved faces).
+- **Step-wall return clearance:** On 3D root fillets or reliefs bordering a taller vertical step/tower wall, **retract above the taller wall top** (or step laterally clear of the wall by **`≥ 0.5 mm`**) before executing any horizontal `G0` return move so the cutter shank/flute never skims the finished vertical wall.
 - **Scallop target:** Keep surface step **`ds ≤ 0.075–0.080 mm`** on a `1/8"` (`R = 1.5875 mm`) ball nose → theoretical cusp height `ds² / (8 · R) ≤ 0.45–0.50 µm` (mirror-smooth to fingertip).
 - **Analytic arcs:** Emit true **`G2`/`G3`** circular arcs on spherical/cylindrical slices (zero polygon faceting, zero Smoothieware lookahead stutter) and choose RPM via `predict_stability_lobes`.
 
@@ -100,6 +101,7 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 ## 6. G-Code & CNCdeck Preflight Hygiene
 
 - **Z-only first move:** Always start every program with a Z-only rapid (`G0 Z15.000`) before any XY motion.
+- **Mandatory layer-end Z retract (zero floor-drag rapids):** At the end of EVERY facing, step-down, or roughing layer, emit a positive **`G0 Z` retract** (at least `+1.0 mm` above the just-cut floor, or above any adjacent step wall) before rapiding back to the start of the next layer. Never issue a horizontal/diagonal `G0 X... Y...` at cutting Z across a freshly milled surface.
 - **Explicit XYZ after `M6`:** Always emit explicit `X`, `Y`, and `Z` on the first move after any `M6` tool change so CNCdeck's preflight path checker tracks 100% of moves (`geometry_complete: true`).
 - **Sliced/continuation programs:** Convert any sub-`Z = 0` rapid approaches (`G0 ... Z<0`) entering previously machined pockets into feed-controlled `G1 ... F600` moves (and verify every following cutting move sets its own explicit `F`).
 - **End-of-job clearance park:** End every program after `M5` by retracting and parking the gantry cleanly clear of the vise (e.g., `G0 Z45.000` → `G0 X130.000 Y90.000 Z45.000` in work coords for multi-tool programs, or `G53 G0 Z-2.000` → `G53 G0 X-2.000 Y-2.000` on single-tool programs).
@@ -110,8 +112,8 @@ Never run an unpecked tight helical bore deep into aluminum without flood/air-bl
 
 Before running any new or modified aluminum program on the mill, run these CNCdeck MCP tools against the staged program:
 
-1. **RPM Stability Lobes (`predict_stability_lobes`):** Query each cutter's stable RPM pockets against the machine's calibrated structural modes before posting CAM (or let Pareto tune `S` words automatically).
-2. **CutSim + Preflight Review (`simulate_cut` + `review_job`):** Confirm `0` blockers and `0` `steep_tight_helix` / `holder_stock_overlap` / `rapid_into_uncut_stock` / `through_cut_into_parallels` warnings.
+1. **RPM Stability Lobes (`predict_stability_lobes`):** Query each cutter's stable RPM pockets against the machine's calibrated structural modes before posting CAM (or let Pareto tune `S` words automatically). Note stock Carvera Air firmware clamps commanded RPM at `13,000 RPM`.
+2. **CutSim + Preflight Review (`simulate_cut` + `review_job`):** Confirm `0` blockers and `0` `steep_tight_helix` / `holder_stock_overlap` / `rapid_into_uncut_stock` / `rapid_skims_stock` / `through_cut_into_parallels` warnings.
 3. **Adversarial Gauntlet (`run_adversarial_gauntlet`):** Stress-test all 7 real-shop perturbations (nominal baseline, `+0.40 mm` saw-cut tall stock, `0.35°` skewed stock, `+0.05 mm` cutter runout, `-0.25 mm` proud-collar TLO, `+25%` chip-packing helix load, and mid-job Restart-from-Line safety). Address any critical failures before cutting.
 4. **Virtual FAI (`run_virtual_fai`):** For critical bores, bosses, walls, or overall heights (especially Op 2 flips), pass the feature list and tolerances to verify predicted 95% CI, Cpk, and dominant error contributor (deflection, thermal drift, or probe/TLO stackup) before cutting metal.
 5. **Pareto Optimization (`optimize_pareto_gcode`):** Compare the 4 Pareto candidates (`Fastest Safe`, `Balanced`, `Mirror Quiet`, `Chatter Tuned`) and persist the chosen candidate with `save_program`.

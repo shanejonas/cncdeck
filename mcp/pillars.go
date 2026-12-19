@@ -1352,7 +1352,12 @@ func (s *Server) registerPillarTools() {
 			); !ok {
 				return res
 			}
-			v, err := s.ctrl.RunFAIPlan(ctx, plan, true)
+			// Detach from short MCP transport timeouts so a multi-feature probing plan
+			// finishes cleanly, persists its full report, and parks safely while still
+			// honoring HALT / E-stop and a 15-minute ceiling.
+			faiCtx, faiCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Minute)
+			defer faiCancel()
+			v, err := s.ctrl.RunFAIPlan(faiCtx, plan, true)
 			if err != nil {
 				return toolErrMsg(err.Error())
 			}

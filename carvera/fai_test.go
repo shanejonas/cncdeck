@@ -436,3 +436,64 @@ func TestStagedFAIPlansCRUDAndVirtualFAICarryover(t *testing.T) {
 		t.Fatalf("expected ErrFAIPlanNotFound on second delete, got %v", err)
 	}
 }
+
+func TestFAISurfaceZWithNonZeroWCSOriginAndTLO(t *testing.T) {
+	ctx := context.Background()
+	// Reproduce real Op 2 G55 FAI: establish G55 Z origin = -42.172 using T999990 TLO = -48.418
+	// on surface Z = -90.623 with PlateThicknessMM = 0.033 (sets G55 Z0 at -90.656 - TLO = -42.238),
+	// then probe the same surface in FAI -> WCS Z must read +0.033 mm (not raw machine Z -90.623!).
+	surfaceZ := -90.623
+	c, sim := openMachiningController(t, simulator.Faults{
+		ToolNumber:  intPtr(999990),
+		ToolOffset:  floatPtr(-48.418),
+		ProbeDelay:  5 * time.Millisecond,
+		MotionDelay: 5 * time.Millisecond,
+		ProbeTargets: &simulator.ProbeTargets{
+			BallRadius: 1.0,
+			SurfaceZ:   &surfaceZ,
+		},
+	})
+	sim.SetPosition([3]float64{-132.474, -97.214, -85.0})
+	rev, err := c.ReviewGeneralProbe(ctx, GeneralProbeSpec{
+		Routine:          "z_surface",
+		WCS:              "G55",
+		SetOrigin:        true,
+		PlateThicknessMM: 0.033,
+		SearchDistanceMM: 12.0,
+		ClearanceMM:      4.0,
+	})
+	if err != nil {
+		t.Fatalf("ReviewGeneralProbe(G55 datum): %v", err)
+	}
+	if _, err := c.RunGeneralProbe(ctx, rev.ID, true); err != nil {
+		t.Fatalf("RunGeneralProbe(G55 datum): %v", err)
+	}
+
+	rep, err := c.RunFAIPlan(ctx, FAIPlan{
+		Name: "G55 Surface Z Datum Check",
+		Features: []FAIFeatureSpec{
+			{
+				ID:               "tower-z",
+				Name:             "Tower Deck Z",
+				Kind:             "surface_z",
+				NominalMM:        0.0,
+				TolerancePlusMM:  0.08,
+				ToleranceMinusMM: 0.08,
+				ProbeSpec: GeneralProbeSpec{
+					WCS:              "G55",
+					SearchDistanceMM: 12.0,
+					ClearanceMM:      4.0,
+				},
+			},
+		},
+	}, true)
+	if err != nil {
+		t.Fatalf("RunFAIPlan failed: %v", err)
+	}
+	if !rep.Passed || len(rep.Features) != 1 {
+		t.Fatalf("expected passing G55 surface_z report, got %+v", rep)
+	}
+	if math.Abs(rep.Features[0].MeasuredMM-0.033) > 0.005 {
+		t.Fatalf("MeasuredMM = %.4f, want +0.0330 (WCS Z, not raw machine Z)", rep.Features[0].MeasuredMM)
+	}
+}

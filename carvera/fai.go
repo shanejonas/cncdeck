@@ -287,7 +287,7 @@ func extractFAIMeasurement(feat FAIFeatureSpec, res GeneralProbeResult) (measure
 		if res.SurfaceZ == nil {
 			return 0, false, errors.New("probe result did not include surface Z")
 		}
-		workZ := *res.SurfaceZ - res.Plan.existingOrigin[2] - res.Plan.TLO
+		workZ := *res.SurfaceZ - res.Plan.ExistingOrigin[2] - res.Plan.TLO
 		return workZ, false, nil
 	default:
 		return 0, false, fmt.Errorf("unsupported FAI feature kind %q", feat.Kind)

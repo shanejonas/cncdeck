@@ -1175,6 +1175,7 @@ type activeMediaSession struct {
 	latestSnapPath   string
 	policy           MediaRecordingPolicy
 	cameraSource     string
+	hubFed           bool
 	audioSource      string
 	autoStartedAudio bool
 	ops              []workspace.OperationRange
@@ -1382,7 +1383,9 @@ func (mr *mediaRecorder) liveSnapshot(ctx context.Context) (data []byte, ct stri
 	}
 	snapPath := sess.latestSnapPath
 	videoActive := sess.videoProc != nil
-	isUSB := isUSBCameraSource(sess.cameraSource)
+	// When recording consumes frames from the shared cameraHub, mediaRecorder does
+	// not own the USB device directly and must not block snapshots after the hub stops.
+	isUSB := isUSBCameraSource(sess.cameraSource) && !sess.hubFed
 	fallback := slices.Clone(sess.lastValidSnap)
 	fallbackAt := sess.lastValidSnapAt
 	mr.mu.Unlock()
@@ -1500,6 +1503,7 @@ func (mr *mediaRecorder) onJobBegin(jobID, jobName, programSHA256 string) {
 		latestSnapPath: filepath.Join(jobDir, "latest.jpg"),
 		policy:         pol,
 		cameraSource:   camSrc,
+		hubFed:         mr.ctrl != nil && mr.ctrl.camera != nil,
 		audioSource:    audSrc,
 		ops:            ops,
 		teleCh:         make(chan TelemetrySample, 64),
@@ -2503,7 +2507,7 @@ func (mr *mediaRecorder) close() {
 		mr.active = nil
 	}
 	mr.mu.Unlock()
-	if sess != nil {
+	if sess != nil && sess.finishCh != nil {
 		sess.finishOnce.Do(func() { close(sess.finishCh) })
 	}
 	mr.bgWG.Wait()

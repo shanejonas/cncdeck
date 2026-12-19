@@ -359,15 +359,15 @@ func (h *cameraHub) snapshotIfActive(ctx context.Context, rawSource string, maxA
 	}
 
 	h.mu.Lock()
-	if !h.capturing || h.activeSource != source {
-		h.mu.Unlock()
-		return nil, "", false, nil
-	}
-	if len(h.latestFrame.Data) > 0 && time.Since(h.latestFrame.CapturedAt) <= maxAge {
+	if h.activeSource == source && len(h.latestFrame.Data) > 0 && time.Since(h.latestFrame.CapturedAt) <= maxAge {
 		data := slices.Clone(h.latestFrame.Data)
 		ct := h.latestFrame.ContentType
 		h.mu.Unlock()
 		return data, ct, true, nil
+	}
+	if !h.capturing || h.activeSource != source {
+		h.mu.Unlock()
+		return nil, "", false, nil
 	}
 	isUSB := h.activeKind == "avfoundation" || h.activeKind == "v4l2"
 	if !isUSB {

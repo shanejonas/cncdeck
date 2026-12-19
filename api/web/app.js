@@ -65,7 +65,7 @@ function readStoredFollowPref() {
 function saveStoredFollowPref(on) {
   try { localStorage.setItem(FOLLOW_STORAGE_KEY, on ? '1' : '0'); } catch {}
 }
-const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],agentActivity:[],followAgent:readStoredFollowPref(),followPaused:false,followNavigating:false,setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiPlans:[],faiPlanDraft:null,faiFeaturesDraft:'[]',faiRunningPlanId:'',busy:false,offline:false,authenticated:false,token:'',source:'community'};
+const state = {page:'pendant',subtabs:{setup:'vise',prepare:'sim',inspect:'sheets',tools:'crib',system:'profile'},routeParams:{wcs:'',simtab:'',job:''},initialLoadDone:false,workspaceSetup:null,status:null,readiness:null,tools:null,toolLibrary:[],toolDraft:null,toolFilter:'all',toolSearch:'',toolImportFile:null,toolImportResult:null,toolImportPreview:null,toolImportOpen:false,toolImportAutoAssign:true,profile:null,configurations:[],files:[],jobs:[],selectedJobId:'',jobFile:null,machining:null,confirmingCutter:false,confirmingCutterAt:0,pendingAction:null,dismissedCutterErrorAt:'',manual:null,postAlarmNeedsHome:false,jogStep:1,firmware:null,firmwareOperations:[],artifact:null,toolCheck:null,input:null,diff:null,program:null,programText:'',programName:'',pendingSimProgram:null,events:[],autonomy:null,approvals:[],agentActivity:[],followAgent:readStoredFollowPref(),followPaused:false,followNavigating:false,setupSheets:[],setupSheetDraft:null,mdiResult:null,overrideSliders:{feed:100,spindle:100},cameraChecked:false,cameraStatus:null,cameraDataURL:'',cameraCapturedAt:'',cameraError:'',cameraLoading:false,cameraAutoRefresh:false,visionCheckpoints:[],checkpointImages:{},visionError:'',vacuum:null,telemetry:null,shadowTwin:null,mediaPolicy:null,recordings:[],selectedRecording:null,selectedMediaSeg:0,pendingMediaSeek:null,replayAudioFilter:'raw',replayAudioNoiseReductionDB:null,timelapseMode:'stepdowns',generatingTimelapseJobId:'',activeTimelapseFile:'',timelapseVersion:0,postRunReport:null,appliedCalibrations:{},savedCalibrationsCount:null,scrollToReplay:false,machineFingerprint:null,simulatorChaos:null,probeCalibration:null,faiReports:[],faiPlans:[],faiPlanDraft:null,faiFeaturesDraft:'[]',faiRunningPlanId:'',busy:false,offline:false,authenticated:false,token:'',source:'community'};
 const isPendingAction = (action, id = '') =>
   !!state.pendingAction && state.pendingAction.action === action && (!id || !state.pendingAction.id || String(state.pendingAction.id) === String(id));
 async function withPendingAction(action, id, label, fn) {
@@ -270,7 +270,7 @@ function restoreFields() {
 function headers() { return {'X-CNCdeck-Client':'web', ...(state.token ? {Authorization:`Bearer ${state.token}`} : {})}; }
 const newRequestKey=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('');
 async function api(path, method = 'GET', body = undefined, raw = false) {
-  const timeoutMs = path === '/machining/stock/probe' ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run' || path === '/metrology/fai/run' || /^\/metrology\/fai\/plans\/[^/]+\/run$/.test(path)) ? 370000 : path.endsWith('/timelapse') ? 210000 : 145000;
+  const timeoutMs = (path === '/machining/stock/probe' || path === '/metrology/fai/run' || /^\/metrology\/fai\/plans\/[^/]+\/run$/.test(path)) ? 735000 : (path === '/workspace/jaws/indication/run' || path === '/machining/probe-routines/run' || path === '/metrology/surface-maps/run' || path === '/metrology/probe-calibration/run') ? 370000 : path.endsWith('/timelapse') ? 210000 : 145000;
   const res = await fetch(path, {method, credentials:'omit', redirect:'error', headers:{...headers(), ...(body !== undefined ? {'Content-Type':raw ? 'application/octet-stream' : 'application/json'} : {}), ...(method==='POST' && (path.startsWith('/jobs?') || path.startsWith('/machining/manual/') || path === '/machining/restart/prepare' || /^\/machining\/jobs\/[^/]+\/start$/.test(path)) ? {'Idempotency-Key':newRequestKey()} : {})}, body:body === undefined ? undefined : raw ? body : JSON.stringify(body), signal:AbortSignal.timeout(timeoutMs)});
   if (res.status === 401) { showLogin(); throw new Error('The API token was not accepted. Enter the token configured on the daemon.'); }
   const text = await res.text();
@@ -1410,7 +1410,7 @@ function machineDisplayState() {
   const status=state.status;
   const d=state.readiness?.diagnostic;
   return JSON.stringify([status?.connected,status?.stale,status?.report?.state,status?.report?.spindle?.[0],
-    state.machining?.cutter,state.readiness?.homed,state.readiness?.lid_closed,
+    state.machining?.cutter,state.confirmingCutter,state.readiness?.homed,state.readiness?.lid_closed,
     d?.spindle_on,d?.laser_on,d?.emergency_stop,d?.probe_triggered,d?.ext_on,state.manual]);
 }
 async function runAction(action) {
@@ -1786,6 +1786,8 @@ $('#machine-tool-form').addEventListener('submit',event=>{
   const tool=chosenMachineTool();
   toolDialog.close();
   runAction(()=>withPendingAction('prepare-machine-tool', tool, 'Preparing tool…', async()=>{
+    state.confirmingCutter = false;
+    state.confirmingCutterAt = 0;
     await api('/machining/cutter','POST',{tool,confirmed:true});
     await (state.page==='run'?Promise.all([readJobs(),readMachine()]):readMachine());
   }));
@@ -1971,9 +1973,27 @@ function faiRunSummaryNotice(report) {
   if (report?.passed) return `First-article inspection passed (${passCount}/${total} features within tolerance).`;
   return `First-article inspection finished: ${passCount}/${total} passed (${failCount} failed — inspect report below).`;
 }
+function isCutterWaitActive() {
+  const r = state.status?.report;
+  const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
+  const liveToolWait = r?.state === 'Tool';
+  const cutterTarget = state.machining?.cutter?.result?.tool;
+  const cutterDoneOnLive = r?.state === 'Idle' && cutterTarget != null && r?.tool?.[0] === cutterTarget;
+  const cutterWait = liveToolWait || (state.machining?.cutter?.state === 'tool_change_wait' && !cutterDoneOnLive);
+  return activeJob?.state === 'tool_change_wait' || cutterWait;
+}
+function syncConfirmingCutterState() {
+  if (!state.confirmingCutter) return;
+  const elapsed = Date.now() - (state.confirmingCutterAt || 0);
+  if (!isCutterWaitActive() || elapsed > 45000) {
+    state.confirmingCutter = false;
+    state.confirmingCutterAt = 0;
+  }
+}
 function canRenderLiveStateChange() {
   if (state.busy || editingFormInsideContent()) return false;
   return state.page === 'run'
+    || (state.page === 'pendant' && !contJogActive)
     || state.page === 'tools'
     || (state.page === 'inspect' && state.subtabs.inspect === 'metrology' && !state.faiPlanDraft);
 }
@@ -2212,6 +2232,8 @@ document.addEventListener('click',event=>{
   const b=event.target.closest('[data-action]');if(!b)return;
   const action=b.dataset.action;
   if(action==='halt-machining'){
+    state.confirmingCutter = false;
+    state.confirmingCutterAt = 0;
     api('/control/halt','POST').then(async()=>{
       state.status=await api('/status');
       if(state.page==='pendant'||state.page==='run'){
@@ -2716,12 +2738,17 @@ document.addEventListener('click',event=>{
     if(action==='finish-cutter'){
       if(state.confirmingCutter) return;
       state.confirmingCutter = true;
+      state.confirmingCutterAt = Date.now();
       render();
       try {
         await api('/machining/cutter/continue','POST',{confirmed:true});
-        await Promise.all([readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
-      } finally {
+        const [st] = await Promise.all([api('/status').catch(()=>null), readJobs().catch(()=>{}), readMachine().catch(()=>{})]);
+        if(st){state.status=st;state.offline=false;}
+        syncConfirmingCutterState();
+      } catch (err) {
         state.confirmingCutter = false;
+        state.confirmingCutterAt = 0;
+        throw err;
       }
     }
     if(action==='calibrate-machine-tool'){
@@ -3201,17 +3228,21 @@ async function followEvents(signal) {
             if(e.data){
               state.status = state.status ? { ...state.status, ...e.data } : e.data;
               state.offline=false;
+              syncConfirmingCutterState();
               if(curState && curState!==prevState){
                 lastMachineState=curState;
-                if(curState!=='Tool' && state.confirmingCutter && curState==='Idle') state.confirmingCutter=false;
                 updateLive();
                 // Immediately refresh setup/tool-change state when the controller enters or exits Tool state
                 // (e.g. when an agent triggers POST /machining/cutter externally).
                 if((curState==='Tool'||prevState==='Tool') && machiningEnabled()){
                   api('/machining/setup').then(m=>{
                     if(m) state.machining=m;
+                    syncConfirmingCutterState();
+                    updateGlobalRunBar();
                     if(canRenderLiveStateChange()) render();
                   }).catch(()=>{
+                    syncConfirmingCutterState();
+                    updateGlobalRunBar();
                     if(canRenderLiveStateChange()) render();
                   });
                 } else if(canRenderLiveStateChange()){
@@ -3229,6 +3260,7 @@ async function followEvents(signal) {
               ]).then(([m, st])=>{
                 if(m) state.machining=m;
                 if(st){state.status=st;state.offline=false;if(!st.connected)state.readiness=null;}
+                syncConfirmingCutterState();
                 updateLive();
                 if(canRenderLiveStateChange()) render();
               }).catch(()=>{});
@@ -3247,6 +3279,7 @@ async function followEvents(signal) {
                 if(st){state.status=st;state.offline=false;}
                 if(Array.isArray(j)){
                   state.jobs=j;
+                  syncConfirmingCutterState();
                   const finishedIds=[...prevActiveIds].filter(id=>{
                     const cur=j.find(x=>x.id===id);
                     return cur && ['completed','halted','failed','canceled'].includes(cur.state);
@@ -3325,7 +3358,7 @@ function filesDisplayState() {
   // Exclude volatile verify_progress and active-job updated_at ticks so live SD-verification bars update in place without clobbering focus or clicks.
   const stableJobs=(state.jobs||[]).map(j=>j ? {id:j.id,state:j.state,name:j.name,file:j.file,error:j.error,updated_at:isActiveJobState(j.state)?'':j.updated_at,required_tools:j.required_tools} : j);
   const recSummary=(state.recordings||[]).map(r=>`${r.job_id}:${r.sample_count||0}:${Array.isArray(r.alerts)?r.alerts.length:(r.alerts||0)}`);
-  return JSON.stringify([stableJobs,recSummary,state.machining,state.generatingTimelapseJobId,state.timelapseVersion,status?.connected,status?.stale,status?.report?.state,status?.report?.tool,Number(status?.report?.progress?.[3])===1]);
+  return JSON.stringify([stableJobs,recSummary,state.machining,state.confirmingCutter,state.generatingTimelapseJobId,state.timelapseVersion,status?.connected,status?.stale,status?.report?.state,status?.report?.tool,Number(status?.report?.progress?.[3])===1]);
 }
 function editingFormInsideContent() {
   const active = document.activeElement;
@@ -3343,7 +3376,7 @@ function pendantDisplayState() {
     state.readiness?.homed, state.vacuum?.ext_on,
     state.manual?.id, state.manual?.state, state.manual?.requested_action,
     state.approvals.filter(p => p.state === 'pending').map(p => p.id),
-    state.machining?.cutter?.state,
+    state.machining?.cutter?.state, state.machining?.cutter?.result?.tool, state.confirmingCutter,
     (state.jobs || []).find(j => isActiveJobState(j.state))?.state,
   ]);
 }
@@ -3353,9 +3386,10 @@ async function poll() {
     const oldFiles=state.page==='run'?filesDisplayState():null;
     const oldPendant=state.page==='pendant'?pendantDisplayState():null;
     const prevReadinessKey=JSON.stringify([state.status?.connected,state.status?.generation,state.status?.report?.state]);
-    const oldLiveKey=JSON.stringify([state.status?.connected,state.status?.stale,state.status?.report?.state,state.status?.report?.tool?.[0],state.machining?.cutter?.state]);
+    const oldLiveKey=JSON.stringify([state.status?.connected,state.status?.stale,state.status?.report?.state,state.status?.report?.tool?.[0],state.machining?.cutter?.state,state.confirmingCutter]);
     state.status=await api('/status');
     if(!state.status?.connected) state.readiness=null;
+    syncConfirmingCutterState();
     const nextReadinessKey=JSON.stringify([state.status?.connected,state.status?.generation,state.status?.report?.state]);
     const stateOrConnectionChanged=prevReadinessKey!==nextReadinessKey;
     state.offline=false;
@@ -3394,6 +3428,7 @@ async function poll() {
       const oldVac=JSON.stringify([state.vacuum?.ext_on,state.vacuum?.cooldown_active]);
       const prevActiveIds=new Set((state.jobs||[]).filter(j=>isActiveJobState(j.state)).map(j=>j.id));
       await Promise.all([readMachine(refreshReadiness), readJobs()]);
+      syncConfirmingCutterState();
       const finishedIds=[...prevActiveIds].filter(id=>{
         const cur=(state.jobs||[]).find(x=>x.id===id);
         return cur && ['completed','halted','failed','canceled'].includes(cur.state);
@@ -3414,6 +3449,7 @@ async function poll() {
         pendantTasks.push(api('/telemetry?limit=30').then(t=>{state.telemetry=t;}).catch(()=>{}));
       }
       await Promise.all(pendantTasks);
+      syncConfirmingCutterState();
       updateJobProgress(state.status, state.jobs);
       updateGlobalRunBar();
       const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
@@ -3436,11 +3472,12 @@ async function poll() {
         );
       }
       if(tasks.length) await Promise.all(tasks);
+      syncConfirmingCutterState();
       updateJobProgress(state.status, state.jobs);
       updateGlobalRunBar();
       const activeJob = (state.jobs || []).find(j => isActiveJobState(j.state));
       chatterMonitor.maybeAutoStartForJob(activeJob);
-      const newLiveKey=JSON.stringify([state.status?.connected,state.status?.stale,state.status?.report?.state,state.status?.report?.tool?.[0],state.machining?.cutter?.state]);
+      const newLiveKey=JSON.stringify([state.status?.connected,state.status?.stale,state.status?.report?.state,state.status?.report?.tool?.[0],state.machining?.cutter?.state,state.confirmingCutter]);
       const liveReactivePage = state.page==='tools' || (state.page==='inspect' && state.subtabs.inspect==='metrology' && !state.faiPlanDraft);
       if(liveReactivePage && !editingFormInsideContent() && oldLiveKey!==newLiveKey) render();
     }

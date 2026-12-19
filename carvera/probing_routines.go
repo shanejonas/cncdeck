@@ -65,7 +65,7 @@ type GeneralProbeReview struct {
 	StagePosition    *workspace.Vec3  `json:"stage_position_machine_mm,omitempty"`
 	StageNote        string           `json:"stage_note,omitempty"`
 	Waypoints        []ProbeWaypoint  `json:"waypoints"`
-	existingOrigin   workspace.Vec3
+	ExistingOrigin   workspace.Vec3   `json:"existing_origin_machine_mm,omitempty"`
 	existingRotation float64
 }
 
@@ -432,7 +432,7 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 		return review, fmt.Errorf("%s requires active tool T999990 (3D probe)", spec.Routine)
 	}
 	if wcsOff := t.Offsets[spec.WCS]; len(wcsOff) >= 3 {
-		review.existingOrigin = workspace.Vec3{wcsOff[0], wcsOff[1], wcsOff[2]}
+		review.ExistingOrigin = workspace.Vec3{wcsOff[0], wcsOff[1], wcsOff[2]}
 	} else if spec.SetOrigin || (spec.AutoStage && (spec.StageTarget == "wcs_xyz" || spec.TargetWCSXYZMM != nil)) {
 		return review, fmt.Errorf("%s offset is unavailable in $# report", spec.WCS)
 	}
@@ -453,7 +453,7 @@ func (c *Controller) inspectGeneralProbe(ctx context.Context, spec GeneralProbeS
 	probeOrigin := review.Start
 	var stageWaypoints []ProbeWaypoint
 	if spec.AutoStage {
-		stagePos, transitZ, note, err := c.planGeneralProbeAutoStage(&spec, review.Start, review.TLO, profilePtr, review.existingOrigin, review.existingRotation)
+		stagePos, transitZ, note, err := c.planGeneralProbeAutoStage(&spec, review.Start, review.TLO, profilePtr, review.ExistingOrigin, review.existingRotation)
 		if err != nil {
 			return review, err
 		}
@@ -1006,7 +1006,7 @@ func (c *Controller) execZSurface(t *transaction, p GeneralProbeReview, res *Gen
 	}
 	surfaceZ := hit[2] - p.Spec.PlateThicknessMM
 	res.SurfaceZ = &surfaceZ
-	origin := p.existingOrigin
+	origin := p.ExistingOrigin
 	origin[2] = surfaceZ - p.TLO
 	return &origin, nil
 }
@@ -1144,7 +1144,7 @@ func (c *Controller) execBoreCenter(t *transaction, p GeneralProbeReview, res *G
 	center := [2]float64{centerX, centerY}
 	res.CenterXY = &center
 	res.DiameterMM = &diameter
-	origin := p.existingOrigin
+	origin := p.ExistingOrigin
 	origin[0], origin[1] = centerX, centerY
 	return &origin, nil
 }
@@ -1353,7 +1353,7 @@ func (c *Controller) execWebPocket(t *transaction, p GeneralProbeReview, res *Ge
 
 	res.CenterAxis = &center
 	res.SpanMM = &span
-	origin := p.existingOrigin
+	origin := p.ExistingOrigin
 	origin[axisIdx] = center
 	return &origin, nil
 }

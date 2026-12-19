@@ -63,6 +63,18 @@ func onlyLidOpenProblem(p JobReview) bool {
 	return len(p.Problems) == 1 && p.Problems[0] == lidOpenReviewProblem
 }
 
+// ReviewPriorJobIDs returns the prior job IDs attached to the active pending job review, if matching.
+func (c *Controller) ReviewPriorJobIDs(reviewID string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.jobPreview == nil || c.jobPreview.ID != reviewID || len(c.jobPreview.priorJobIDs) == 0 {
+		return nil
+	}
+	out := make([]string, len(c.jobPreview.priorJobIDs))
+	copy(out, c.jobPreview.priorJobIDs)
+	return out
+}
+
 func (c *Controller) ReviewJob(ctx context.Context, jobID string, opts ...JobReviewOptions) (JobReview, error) {
 	var opt JobReviewOptions
 	if len(opts) > 0 {

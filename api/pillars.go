@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"cncdeck/carvera"
 	"cncdeck/gcode"
@@ -473,7 +475,9 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
-		v, err := s.Machine.RunSavedFAIPlan(r.Context(), r.PathValue("id"), q.Confirmed)
+		faiCtx, faiCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Minute)
+		defer faiCancel()
+		v, err := s.Machine.RunSavedFAIPlan(faiCtx, r.PathValue("id"), q.Confirmed)
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /metrology/fai/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -489,7 +493,9 @@ func (s Server) pillarRoutes(mux *http.ServeMux) {
 			respond(w, nil, err)
 			return
 		}
-		v, err := s.Machine.RunFAIPlan(r.Context(), q.Plan, q.Confirmed)
+		faiCtx, faiCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Minute)
+		defer faiCancel()
+		v, err := s.Machine.RunFAIPlan(faiCtx, q.Plan, q.Confirmed)
 		respond(w, v, err)
 	})
 	mux.HandleFunc("GET /metrology/surface-maps", func(w http.ResponseWriter, r *http.Request) {

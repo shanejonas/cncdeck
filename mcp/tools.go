@@ -1520,6 +1520,13 @@ func (s *Server) registerTools() {
 					if cals, cErr := s.ctrl.CuttingCalibrations(); cErr == nil && len(cals) > 0 {
 						opts.Calibrations = cals
 					}
+					if priorIDs := s.ctrl.ReviewPriorJobIDs(args.ReviewID); len(priorIDs) > 0 {
+						for _, pid := range priorIDs {
+							if _, priorBytes, pbErr := s.ctrl.JobProgram(ctx, pid); pbErr == nil && len(priorBytes) > 0 {
+								opts.PriorPrograms = append(opts.PriorPrograms, priorBytes)
+							}
+						}
+					}
 					simRes, sErr := workspace.SimulateCut(setup, progBytes, opts)
 					if sErr != nil {
 						return toolErrJSON(map[string]any{

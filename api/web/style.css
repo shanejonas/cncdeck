@@ -747,6 +747,31 @@ details.machine-probing { margin-top: 0; }
 .fai-plan-foot { margin: 10px 0 0; }
 .fai-plan-card .num, .metro-fai-report .num { text-align: right; font-variant-numeric: tabular-nums; }
 .fai-plan-card td.mono, .metro-fai-report td.mono { font-variant-numeric: tabular-nums; }
+.metro-fai-report td .actions {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.fai-comp-tool-sel {
+  width: auto;
+  min-width: 68px;
+  max-width: 96px;
+  min-height: 32px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+.metro-fai-report td .actions button {
+  white-space: nowrap;
+  min-height: 32px;
+  padding: 5px 10px;
+  font-size: 12px;
+}
+@media (max-width: 1100px), (pointer: coarse) {
+  .fai-comp-tool-sel,
+  .metro-fai-report td .actions button { min-height: 44px; }
+}
 .fai-editor-box {
   border: 1px solid var(--line);
   border-radius: 9px;

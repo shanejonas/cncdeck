@@ -194,3 +194,53 @@ func TestCameraHubHTTPFanOutAndSourceConflict(t *testing.T) {
 		t.Fatalf("expected conflict error when subscribing to a different source while active")
 	}
 }
+
+func TestCameraHubServesRecentFrameAfterStopAndHubFedRecorderNotUSBOwned(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(context.Background(), Config{
+		Capability:   Simulation,
+		Database:     filepath.Join(dir, "state.db"),
+		CameraSource: "avfoundation://0",
+		PollInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("open controller: %v", err)
+	}
+	defer c.Close()
+
+	// Seed a fresh frame on cameraHub right after capturing stopped (post-recording MP4 close window).
+	jpegBytes := testMinimalJPEG('R')
+	c.camera.mu.Lock()
+	c.camera.capturing = false
+	c.camera.activeSource = "avfoundation://0"
+	c.camera.latestFrame = CameraFrame{
+		Data:        jpegBytes,
+		ContentType: "image/jpeg",
+		CapturedAt:  time.Now(),
+	}
+	c.camera.mu.Unlock()
+
+	data, ct, handled, err := c.camera.snapshotIfActive(context.Background(), "avfoundation://0", 3*time.Second)
+	if err != nil || !handled || ct != "image/jpeg" || !bytes.Equal(data, jpegBytes) {
+		t.Fatalf("expected recent cached frame after hub stop, got handled=%v ct=%q len=%d err=%v", handled, ct, len(data), err)
+	}
+
+	// Simulate an active mediaRecorder session finalizing on a controller that uses cameraHub.
+	c.media.mu.Lock()
+	c.media.active = &activeMediaSession{
+		cameraSource:   "avfoundation://0",
+		hubFed:         true,
+		latestSnapPath: filepath.Join(dir, "missing-latest.jpg"),
+	}
+	c.media.mu.Unlock()
+	defer func() {
+		c.media.mu.Lock()
+		c.media.active = nil
+		c.media.mu.Unlock()
+	}()
+
+	_, _, ok, usbOwned := c.media.liveSnapshot(context.Background())
+	if ok || usbOwned {
+		t.Fatalf("expected hub-fed mediaRecorder not to claim direct USB ownership (ok=%v usbOwned=%v)", ok, usbOwned)
+	}
+}
