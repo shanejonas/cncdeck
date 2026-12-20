@@ -696,8 +696,13 @@ func TestChaosAPIAndVirtualWorkpieceProbing(t *testing.T) {
 	if resp := c.command("M490.2"); !strings.Contains(resp, "ok") {
 		t.Fatalf("M490.2 failed: %q", resp)
 	}
-	time.Sleep(150 * time.Millisecond)
-	r := c.status()
+	// M6 and M490.2 both publish intermediate status frames. Wait until the
+	// selected tool is active before checking its measured offset.
+	var r protocol.Report
+	waitSimState(t, c, 2*time.Second, func(report protocol.Report) bool {
+		r = report
+		return r.State == "Idle" && len(r.Tool) >= 2 && r.Tool[0] == 20
+	}, "T20 measurement to finish")
 	// T20 base TLO is 27.756 + 0.250 shift = ~28.006 ± 0.004
 	if len(r.Tool) < 2 || math.Abs(r.Tool[1]-28.006) > 0.01 {
 		t.Fatalf("expected shifted T20 TLO ~28.006, got %v", r.Tool)
@@ -711,10 +716,9 @@ func TestChaosAPIAndVirtualWorkpieceProbing(t *testing.T) {
 		t.Fatalf("M3 failed: %q", resp)
 	}
 	s.SetCoverOpen(true)
-	r = c.status()
-	if r.State != "Alarm" || r.Fields["H"] != "21" {
-		t.Fatalf("expected Alarm H:21 on cover open during Run, got state=%s H=%q", r.State, r.Fields["H"])
-	}
+	waitSimState(t, c, 2*time.Second, func(report protocol.Report) bool {
+		return report.State == "Alarm" && report.Fields["H"] == "21"
+	}, "cover-open alarm H:21")
 
 	// Verify ChaosSnapshot serializes cleanly to JSON.
 	snap := s.ChaosSnapshot()
