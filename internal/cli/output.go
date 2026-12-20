@@ -290,6 +290,31 @@ func (h *human) status(m map[string]any) {
 		h.row("TLO (mm)", t[1])
 	}
 }
+func (h *human) studio(m map[string]any) {
+	h.line("Makera %s — saved Studio project", value(m["machine"]))
+	stock := object(m["stock"])
+	h.row("Stock (mm)", fmt.Sprintf("%s × %s × %s  %s", value(stock["x_mm"]), value(stock["y_mm"]), value(stock["z_mm"]), value(stock["material"])))
+	h.row("Studio estimate", seconds(m["studio_seconds"]))
+	var rows [][]string
+	for i, entry := range array(m["operations"]) {
+		op := object(entry)
+		rows = append(rows, []string{
+			strconv.Itoa(i + 1), value(op["kind"]), "T" + value(op["tool"]), value(op["diameter_mm"]),
+			value(op["start_depth_mm"]) + "–" + value(op["end_depth_mm"]),
+			value(op["objects"]), value(op["tabs"]), seconds(op["studio_seconds"]),
+		})
+	}
+	h.line("")
+	h.table([]string{"#", "OPERATION", "TOOL", "Ø MM", "DEPTH MM", "FEATURES", "TABS", "ESTIMATE"}, rows)
+	h.notes("Check in Studio", m["warnings"])
+	h.line("\nSaved estimates only. Verify paths and setup in Studio before machining.")
+}
+
+func seconds(v any) string {
+	n, _ := strconv.ParseFloat(value(v), 64)
+	return fmt.Sprintf("%.2f s", n)
+}
+
 func (h *human) program(m map[string]any) {
 	h.line("Program inspection")
 	h.row("SHA-256", m["sha256"])
@@ -447,6 +472,8 @@ func humanOutput(command string, v any) string {
 		h.tools(object(m["inspection"]))
 	case "inspect":
 		h.program(m)
+	case "studio":
+		h.studio(m)
 	case "preflight":
 		h.program(object(m["program"]))
 		h.notes("Machine setup needs attention", m["setup_problems"])
@@ -1416,7 +1443,7 @@ Usage: cncdeck [--json] COMMAND [options]
   config              backup | list | show | diff
   profile             save | show
   inputs              verify | begin | sample | show
-  inspect FILE        Inspect G-code entirely offline
+  inspect FILE        Inspect G-code or a Z1 Studio .mks project offline
   preflight FILE      Inspect G-code against the current machine setup
   workspace           Fixture/stock editor data, CAD cache and simulation
   firmware            check | download | install | operations | verify
@@ -1440,6 +1467,7 @@ Examples:
   cncdeck status --json
   cncdeck approvals list --state pending
   cncdeck inspect part.nc
+  cncdeck inspect part.mks --json
 
 HTTP listens on 0.0.0.0:8080 by default, without token authentication.
 To require a token, use serve --require-api-token and set CNCDECK_API_TOKEN.

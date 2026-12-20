@@ -1,0 +1,27 @@
+{
+  "project": {
+    "machine": {"g_ID":"Z1"},
+    "emUnit":0, "b4DType":false, "emSchemeType":30,
+    "stStockInfo":{
+      "StockShape":1, "length":80, "width":65, "height":3,
+      "materialobj":{"materialSubcategoryName":"6061 Aluminum"}
+    },
+    "lstCoordinate":{"0":{"name":"TOP", "active":true, "path":[
+      {
+        "type":0, "emPathState":1, "processingTime":7.125,
+        "nSelectObjCount":1, "selectedmeshes":["a"], "gcodemeshuuidmap":{"0":["path-a"]},
+        "depth":{"startDepth":0,"endDepth":2},
+        "tools":[{"toolNumber":4,"toolName":"Flat","diameter":3.175,"feedrate":500,
+          "plungeFeedrate":200,"stepDown":0.2,"spindleSpeed":12000}]
+      },
+      {
+        "type":1, "contourPosition":0, "emPathState":1, "processingTime":25.5,
+        "nSelectObjCount":1, "selectedmeshes":["b"], "gcodemeshuuidmap":{"0":["path-b"]},
+        "depth":{"startDepth":0,"endDepth":3},
+        "tools":[{"toolNumber":4,"toolName":"Flat","diameter":3.175,"feedrate":500,
+          "plungeFeedrate":200,"stepDown":0.2,"spindleSpeed":12000}],
+        "support_tab_list":[{"length":5,"width":1},{"length":5,"width":1}]
+      }
+    ]}}
+  }
+}

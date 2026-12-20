@@ -9,12 +9,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"cncdeck/carvera"
 	"cncdeck/gcode"
 	"cncdeck/internal/appconfig"
+	"cncdeck/studio"
 )
 
 func readProgram(name string) ([]byte, error) {
@@ -36,7 +38,21 @@ func (a *cli) inspect(args []string) error {
 		return e
 	}
 	if f.NArg() != 1 {
-		return errors.New("usage: cncdeck inspect [--setup FILE.json] PROGRAM.nc")
+		return errors.New("usage: cncdeck inspect [--setup FILE.json] PROGRAM.nc | PROJECT.mks")
+	}
+	if strings.EqualFold(filepath.Ext(f.Arg(0)), ".mks") {
+		if *setup != "" {
+			return errors.New("--setup applies only to G-code. Studio inspection reads the saved project metadata")
+		}
+		b, err := readProgram(f.Arg(0))
+		if err != nil {
+			return err
+		}
+		report, err := studio.Inspect(b)
+		if err != nil {
+			return err
+		}
+		return a.print("studio", report)
 	}
 	var s gcode.Setup
 	if *setup != "" {

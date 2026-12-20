@@ -274,6 +274,15 @@ inputs; checks compare expectations without changing them. `inspect` is entirely
 offline, while `preflight` combines the program with current read-only machine
 observations and saved limits. Neither uploads or executes the program.
 
+For a saved Makera Z1 project, run `cncdeck inspect part.mks` or add `--json`.
+This reads stock, tools, depths, tab counts and Studio's saved times in seconds.
+It supports metric Custom 3-Axis projects with a single top setup, rectangular
+stock and calculated pockets or inside/outside contours. A grouped operation
+can understate the time for multiple features. Check the warnings before using
+the total. The reader inspects `makera.prj` only. It cannot confirm that the
+binary geometry matches, regenerate paths, predict real cycle time or control
+a Z1. Use `--setup` only with G-code.
+
 See [stationary setup commands and limitations](docs/SETUP.md) for all four input
 checks, configuration diffs, connection profiles, TLO/probe checks, and inspection
 coverage. The software does not provide a “safe to run” verdict.
