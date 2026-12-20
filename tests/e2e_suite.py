@@ -993,10 +993,16 @@ def scenario_machine_chatter_vision(pw) -> None:
                 # Job upload & download in #run (simulator now has full machining job UI parity)
                 page.locator('nav a[href="#run"]').click()
                 page.locator("#job-program").wait_for(state="attached")
+                # The initial Run view replaces the file input when its data arrives.
+                # Refresh waits for that render before we pick a file.
+                refresh = page.locator("#refresh")
+                refresh.click()
+                expect(refresh).to_be_enabled()
                 payload = b"G21 G90 G17 G54\nG0 Z10\nG0 X10 Y10\nG1 Z-1 F120\nG1 X20 Y10 F300\nG0 Z10\nM5\nM30\n"
                 page.locator("#job-program").set_input_files(
                     {"name": "e2e-test.nc", "mimeType": "text/plain", "buffer": payload}
                 )
+                expect(page.locator(".job-file-pick span")).to_have_text("e2e-test.nc")
                 page.get_by_role("button", name="Upload program", exact=True).click()
                 expect(page.locator(".jobs-programs table")).to_contain_text("e2e-test.nc", timeout=8000)
                 with page.expect_download() as file_dl:
