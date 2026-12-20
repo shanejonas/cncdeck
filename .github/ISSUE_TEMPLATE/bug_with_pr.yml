@@ -1,0 +1,31 @@
+name: Bug Report (with Fix PR)
+description: Report a reproducible bug paired with a pull request that fixes it.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Please read [CONTRIBUTING.md](https://github.com/timbot/cncdeck/blob/main/CONTRIBUTING.md) first.**
+        To keep issue volume manageable, bug reports must be accompanied by a fix PR. Standalone bug reports without a PR and AI-generated spam ("CVEs", speculative reports) will be closed automatically.
+  - type: input
+    id: pr_link
+    attributes:
+      label: Linked Fix PR
+      description: Link to the pull request that fixes this bug (required).
+      placeholder: "https://github.com/timbot/cncdeck/pull/..."
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What broke and how to reproduce
+      description: Concrete steps, command/API call, expected behavior, and observed behavior.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Machine / Firmware / OS
+      placeholder: "e.g., Carvera Air (2.2.0c framed) or Simulator, macOS / Linux, Go 1.26"
+    validations:
+      required: true

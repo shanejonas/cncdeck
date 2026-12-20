@@ -1,9 +1,37 @@
 # CNCdeck
 
-CNCdeck is a Go library, daemon, web interface, CLI, and protocol simulator for a Carvera Air. Hardware
-access is **stationary by default**. Firmware installation is a separate opt-in
-maintenance operation: its reset may trigger automatic homing or startup G-code.
-A profiled Air running 2.2.0c can use `--live-jobs` to indicate a fixed jaw, locate stock, set G54, prepare tools and run reviewed programs. `--live-indication` enables just the fixed-jaw workflow.
+**[MIT License](LICENSE)** · **[@timbot on X](https://x.com/timbot)**
+
+**CNCdeck** is a single-binary Go controller daemon, embedded web UI, CLI, MCP server, and physics-aware Digital Twin simulator for desktop CNC mills—currently built and validated for the **Makera Carvera Air** (community firmware `2.2.0c` framed protocol and legacy text protocol).
+
+Hardware access is **stationary by default**. Motion, fixed-jaw indication, live jobs, and firmware updates require explicit opt-in flags (`--live-indication`, `--live-jobs`, `--firmware-updates`).
+
+![CNCdeck 3D Cut Simulation and CAD Target Diff](docs/images/prepare-cut-sim.png)
+
+## Highlights
+
+- **Single binary, zero runtime dependencies:** Pure Go (`CGO_ENABLED=0`) with embedded SQLite (`modernc.org/sqlite`) and an embedded strict-CSP web interface (Three.js + `occt-import-js` WebAssembly STEP/STL loader). No Node.js, C compiler, or external CDNs required.
+- **3D Workspace, Workholding & Probing:** Parametric fixture plate and modular vise modeling, 5-step fixed-jaw indication, automated 3D touch-probe routines (`z_surface`, `xy_corner`, `bore_center`, `boss_center`, `web_pocket`, stock skew angle, and Z surface heightmaps), and non-destructive G-code XY rotation / Z-warping.
+- **3D Dexel Cut Simulation, Physics & Optimization:** Material-removal simulation with CAD target diff heatmaps, Kienzle cutting force / cantilever deflection / spindle power modeling, OptiPath feed shaping, 7-scenario Adversarial Gauntlet stress-testing, analytical chatter stability lobes, and 4-strategy Pareto CAM optimization.
+- **Live Operations, Telemetry & Flight Replay:** Shop-tablet pendant & gamepad jogging, EXT-port SSR shop-vacuum automation, real-time spindle RPM/load/thermal watchdog, daemon-side acoustic chatter FFT with live feed auto-nudge, synchronized A/V flight recordings with vacuum-noise spectral filtering, mid-job Restart-from-Line, and staged First-Article Inspection (FAI) with Virtual FAI predictions.
+- **Agent-Native MCP Server:** Built-in JSON-RPC 2.0 MCP server (`POST /mcp` and `cncdeck mcp` over stdio) with configurable autonomy levels (`observe`, `propose`, `supervised_probe`, `supervised_run`, `autonomous_sim`), a human-in-the-loop approval drawer, and Follow Mode UI tracking.
+- **Full-Fidelity Digital Twin Simulator:** Run `cncdeck serve` with no machine target to test every workflow—including probing, multi-tool jobs, synthetic camera/audio streams, and fault injection—without touching physical hardware.
+
+## Screenshots
+
+| Control & Pendant | 3D Setup & Workholding |
+| --- | --- |
+| ![Control & pendant](docs/images/control-pendant.png) | ![Setup & stock 3D workspace](docs/images/setup-workspace-3d.png) |
+
+| 3D Probe Grid & Z Height Heatmap | Live Telemetry & Shadow Twin |
+| --- | --- |
+| ![3D probe grid and Z height heatmap](docs/images/probe-surface-heatmap.png) | ![Live telemetry and Shadow Twin](docs/images/run-live-telemetry.png) |
+
+| Staged Metrology & First-Article Inspection | Tool Library & 3D Probe Calibration |
+| --- | --- |
+| ![Metrology and FAI plans](docs/images/inspect-metrology-fai.png) | ![Tool library and 3D probe calibration](docs/images/tool-library.png) |
+
+---
 
 Requires Go 1.26 or newer. macOS and Linux are supported. SQLite uses a pure Go
 driver; building does not require a C compiler. This repository independently
@@ -12,6 +40,8 @@ implements the protocol; it contains no CNC-Proxy or QuickLZ code.
 The project name is **CNCdeck**; its command and Go module are `cncdeck`.
 The project domain is `cncdeck.com`. The application runs locally and does not
 depend on that domain.
+
+A profiled Carvera Air running `2.2.0c` can use `--live-jobs` to indicate a fixed jaw, locate stock, set G54, prepare tools, and run reviewed programs. `--live-indication` enables just the fixed-jaw workflow. Firmware installation is a separate opt-in maintenance operation: its reset may trigger automatic homing or startup G-code.
 
 ## Local data
 
@@ -514,3 +544,19 @@ versions. Fixed-jaw indication and four-contact stock probing have also run on
 the Carvera Air with the physical XYZ probe. The browser job workflow is tested
 in the simulator. See [hardware validation](docs/HARDWARE.md) for the scope of
 the recorded physical checks.
+
+## Contributing
+
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request.
+
+- **New machine / controller support is welcome** if you own the physical hardware and can test against it.
+- **Bug reports must be paired with a fix PR.** Standalone issues without a corresponding PR are generally not worked on.
+- **AI-generated spam** (including automated "CVE" / security slop reports and low-effort drive-by PRs) will be closed immediately without review. See [SECURITY.md](SECURITY.md).
+
+## License
+
+CNCdeck is released under the [MIT License](LICENSE). See [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) for Go module and embedded browser dependency licenses (including MIT, BSD-3-Clause, and LGPL-2.1 notices for `occt-import-js` / OpenCASCADE).
+
+## Author
+
+Built by Tim Smith ([@timbot on X](https://x.com/timbot)).

@@ -1,0 +1,32 @@
+name: New Machine / Controller Support
+description: Propose adding support for a new CNC machine or controller that you physically own and can test against.
+labels: ["machine-support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We welcome contributions adding support for new CNC machines and controllers **when you own the physical hardware and can verify it in person**.
+        Please see [CONTRIBUTING.md](https://github.com/timbot/cncdeck/blob/main/CONTRIBUTING.md) for what a new machine driver should include.
+  - type: input
+    id: machine
+    attributes:
+      label: Machine & Controller / Firmware
+      placeholder: "e.g., Makera Carvera (full-size), grblHAL on ..., FluidNC on ..."
+    validations:
+      required: true
+  - type: checkboxes
+    id: hardware_ownership
+    attributes:
+      label: Hardware verification commitment
+      options:
+        - label: I physically own and have hands-on access to this machine/controller.
+          required: true
+        - label: I plan to submit the implementation PR with anonymized hardware fixtures and an offline simulator profile.
+          required: true
+  - type: textarea
+    id: protocol_notes
+    attributes:
+      label: Protocol, transport, and integration notes
+      description: Transport (TCP/serial/HTTP), status reporting format, homing/probing/tool-change model, and any protocol quirks.
+    validations:
+      required: true

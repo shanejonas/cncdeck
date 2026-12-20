@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Read CONTRIBUTING.md first
+    url: https://github.com/timbot/cncdeck/blob/main/CONTRIBUTING.md
+    about: Bug reports must be paired with a fix PR. AI spam and standalone support requests are auto-closed.
