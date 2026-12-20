@@ -17,6 +17,7 @@ import (
 	"cncdeck/gcode"
 	"cncdeck/internal/appconfig"
 	"cncdeck/studio"
+	"cncdeck/z1"
 )
 
 func readProgram(name string) ([]byte, error) {
@@ -33,14 +34,18 @@ func readProgram(name string) ([]byte, error) {
 }
 func (a *cli) inspect(args []string) error {
 	f := a.flags("inspect")
+	compare := f.Bool("z1", false, "compare Z1 Studio export time against known G1 feed moves")
 	setup := f.String("setup", "", "optional JSON setup; no machine connection is made")
 	if e := parseFlags(f, args); e != nil {
 		return e
 	}
 	if f.NArg() != 1 {
-		return errors.New("usage: cncdeck inspect [--setup FILE.json] PROGRAM.nc | PROJECT.mks")
+		return errors.New("usage: cncdeck inspect [--setup FILE.json] [--z1] PROGRAM.nc | PROJECT.mks")
 	}
 	if strings.EqualFold(filepath.Ext(f.Arg(0)), ".mks") {
+		if *compare {
+			return errors.New("--z1 compares the time in an exported .nc file. Omit it to inspect a .mks project")
+		}
 		if *setup != "" {
 			return errors.New("--setup applies only to G-code. Studio inspection reads the saved project metadata")
 		}
@@ -77,7 +82,17 @@ func (a *cli) inspect(args []string) error {
 	if e != nil {
 		return e
 	}
-	return a.print("inspect", r)
+	if !*compare {
+		return a.print("inspect", r)
+	}
+	timing, err := z1.Compare(b)
+	if err != nil {
+		return err
+	}
+	return a.print("inspect", struct {
+		gcode.Report
+		Timing z1.Timing `json:"z1"`
+	}{r, timing})
 }
 
 func setupRequest(base, method, path string, body any, out any) error {

@@ -323,6 +323,15 @@ func (h *human) program(m map[string]any) {
 	h.row("Units", m["units_used"])
 	h.row("Coordinate systems", m["coordinate_systems"])
 	h.row("Requested tools", array(m["requested_tools"]))
+	if timing := object(m["z1"]); len(timing) != 0 {
+		h.line("\nZ1 time check")
+		h.row("Studio header", seconds(timing["studio_seconds"]))
+		h.row("Linear feed subtotal", seconds(timing["linear_feed_seconds"]))
+		h.row("G1 moves timed", timing["linear_feed_moves"])
+		h.notes("Timing assumptions", timing["notes"])
+		h.notes("Review before quoting", timing["warnings"])
+		h.line("")
+	}
 	var rows [][]string
 	for _, axis := range []string{"X", "Y", "Z"} {
 		if e := object(object(m["machine_bounds_mm"])[axis]); len(e) > 0 {
@@ -1468,6 +1477,7 @@ Examples:
   cncdeck approvals list --state pending
   cncdeck inspect part.nc
   cncdeck inspect part.mks --json
+  cncdeck inspect --z1 export.nc
 
 HTTP listens on 0.0.0.0:8080 by default, without token authentication.
 To require a token, use serve --require-api-token and set CNCDECK_API_TOKEN.

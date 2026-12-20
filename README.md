@@ -283,6 +283,14 @@ the total. The reader inspects `makera.prj` only. It cannot confirm that the
 binary geometry matches, regenerate paths, predict real cycle time or control
 a Z1. Use `--setup` only with G-code.
 
+For an exported program, `cncdeck inspect --z1 part.nc --json` adds a `z1`
+time check to the normal inspection. It compares the Studio header with the
+subtotal for known G1 moves at their programmed feeds. A separate pass assumes
+G54 and G17 and resumes work coordinates after manual tool changes. It excludes
+rapids, arcs, tool changes, acceleration and moves with unknown endpoints. The
+ordinary report keeps its original setup and issues. A time discrepancy can
+flag an underestimate. Agreement does not predict actual cycle time.
+
 See [stationary setup commands and limitations](docs/SETUP.md) for all four input
 checks, configuration diffs, connection profiles, TLO/probe checks, and inspection
 coverage. The software does not provide a “safe to run” verdict.

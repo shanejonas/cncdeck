@@ -7,11 +7,58 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"cncdeck/studio"
 )
+
+func TestZ1ExportKeepsTheOrdinaryInspection(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "export.nc")
+	data := `;@MKR|BEGIN
+;@MKR|SCHEMA|v=1.0.0
+;@MKR|MACHINE|id=Z1
+;@MKR|CAM|id=MakeraStudio
+;@MKR|UNIT|value=mm
+;@MKR|TIME|seconds=2
+;@MKR|END
+G90 G21
+T2 M6
+G0 X0 Y0 Z1
+G1 X10 F60
+`
+	if err := os.WriteFile(name, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	inspect := func(options ...string) string {
+		t.Helper()
+		out.Reset()
+		c := cli{Out: &out, Err: io.Discard}
+		if err := c.run(append([]string{"inspect", name}, options...)); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	if strings.Contains(inspect(), "Z1 time check") || !strings.Contains(inspect("--z1"), "10.00 s") {
+		t.Fatal("unexpected timing output")
+	}
+	var plain, extra map[string]any
+	if err := json.Unmarshal([]byte(inspect("--json")), &plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(inspect("--z1", "--json")), &extra); err != nil {
+		t.Fatal(err)
+	}
+	if object(extra["z1"])["linear_feed_seconds"] != float64(10) {
+		t.Fatal(extra)
+	}
+	delete(extra, "z1")
+	if !reflect.DeepEqual(plain, extra) || plain["geometry_complete"] != false || len(array(plain["issues"])) == 0 {
+		t.Fatal("timing changed the normal inspection")
+	}
+}
 
 func TestOfflineStudioInspect(t *testing.T) {
 	data, err := os.ReadFile("../../studio/testdata/project.json")
