@@ -291,6 +291,16 @@ rapids, arcs, tool changes, acceleration and moves with unknown endpoints. The
 ordinary report keeps its original setup and issues. A time discrepancy can
 flag an underestimate. Agreement does not predict actual cycle time.
 
+Use `cncdeck inspect --z1-log studio.txt` to read a local Studio debug log
+without opening the app. Add `--json` for scripts. It needs a Z1 model message
+before Play. It lists program byte counts when present, operator tool
+confirmations and the time from Play to the first probe completion and first
+clearance message. Each new Play starts another row. Times include waits.
+Clearance can occur before the end of a job. A row cannot verify completion,
+the exact file or a billable cycle. Keep the original log private. The report
+omits names, absolute times, device details and raw messages. The reader
+accepts the English log format up to 128 MiB, 64 KiB per line and 1,000 plays.
+
 See [stationary setup commands and limitations](docs/SETUP.md) for all four input
 checks, configuration diffs, connection profiles, TLO/probe checks, and inspection
 coverage. The software does not provide a “safe to run” verdict.

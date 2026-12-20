@@ -60,6 +60,44 @@ G1 X10 F60
 	}
 }
 
+func TestStudioLogInspect(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "private-name.txt")
+	log := `Debug | 2025-01-02 | "[INFO]11:00:00.000 - Normal info: model = Z1, Idle\n"
+Debug | 2025-01-02 | "[INFO]11:00:01.000 - Playing file: private-program.nc"
+Debug | 2025-01-02 | "[INFO]11:00:02.500 - Normal info: Probe completed.\n"
+`
+	if err := os.WriteFile(name, []byte(log), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	c := cli{Out: &out, Err: io.Discard}
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"inspect", "--z1-log", name}, "1.50 s"},
+		{[]string{"inspect", name, "--z1-log", "--json"}, `"first_probe_seconds":1.5`},
+	} {
+		out.Reset()
+		if err := c.run(test.args); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), test.want) || strings.Contains(out.String(), "private-") || strings.Contains(out.String(), "first_clearance_seconds") {
+			t.Fatal(out.String())
+		}
+	}
+	for _, args := range [][]string{
+		{"inspect", "--z1-log", name, "--z1"},
+		{"inspect", "--z1-log", name, "--setup", name},
+		{"inspect", "--z1-log", name + ".missing"},
+		{"inspect", "--z1-log", t.TempDir()},
+	} {
+		if err := c.run(args); err == nil || strings.Contains(err.Error(), "private-") {
+			t.Fatal("expected a private error", err)
+		}
+	}
+}
+
 func TestOfflineStudioInspect(t *testing.T) {
 	data, err := os.ReadFile("../../studio/testdata/project.json")
 	if err != nil {

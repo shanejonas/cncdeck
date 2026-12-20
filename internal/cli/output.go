@@ -310,7 +310,24 @@ func (h *human) studio(m map[string]any) {
 	h.line("\nSaved estimates only. Verify paths and setup in Studio before machining.")
 }
 
+func (h *human) studioLog(m map[string]any) {
+	h.line("Makera Z1 — Studio playback markers")
+	var rows [][]string
+	for i, entry := range array(m["plays"]) {
+		play := object(entry)
+		rows = append(rows, []string{
+			strconv.Itoa(i + 1), value(play["program_bytes"]), value(play["tool_confirmations"]),
+			seconds(play["first_probe_seconds"]), seconds(play["first_clearance_seconds"]),
+		})
+	}
+	h.table([]string{"PLAY", "FILE BYTES", "TOOL CONFIRMATIONS", "FIRST PROBE DONE", "FIRST CLEARANCE"}, rows)
+	h.notes("About these times", m["notes"])
+}
+
 func seconds(v any) string {
+	if v == nil {
+		return "—"
+	}
 	n, _ := strconv.ParseFloat(value(v), 64)
 	return fmt.Sprintf("%.2f s", n)
 }
@@ -483,6 +500,8 @@ func humanOutput(command string, v any) string {
 		h.program(m)
 	case "studio":
 		h.studio(m)
+	case "z1-log":
+		h.studioLog(m)
 	case "preflight":
 		h.program(object(m["program"]))
 		h.notes("Machine setup needs attention", m["setup_problems"])
@@ -1478,6 +1497,7 @@ Examples:
   cncdeck inspect part.nc
   cncdeck inspect part.mks --json
   cncdeck inspect --z1 export.nc
+  cncdeck inspect --z1-log studio.txt
 
 HTTP listens on 0.0.0.0:8080 by default, without token authentication.
 To require a token, use serve --require-api-token and set CNCDECK_API_TOKEN.

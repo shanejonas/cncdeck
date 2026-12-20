@@ -35,12 +35,19 @@ func readProgram(name string) ([]byte, error) {
 func (a *cli) inspect(args []string) error {
 	f := a.flags("inspect")
 	compare := f.Bool("z1", false, "compare Z1 Studio export time against known G1 feed moves")
+	log := f.Bool("z1-log", false, "summarize playback markers from a local Z1 Studio log")
 	setup := f.String("setup", "", "optional JSON setup; no machine connection is made")
 	if e := parseFlags(f, args); e != nil {
 		return e
 	}
 	if f.NArg() != 1 {
-		return errors.New("usage: cncdeck inspect [--setup FILE.json] [--z1] PROGRAM.nc | PROJECT.mks")
+		return errors.New("usage: cncdeck inspect [--setup FILE.json] [--z1] PROGRAM.nc | PROJECT.mks | --z1-log STUDIO.txt")
+	}
+	if *log {
+		if *compare || *setup != "" {
+			return errors.New("--z1-log reads a log by itself. Omit --z1 and --setup")
+		}
+		return a.inspectStudioLog(f.Arg(0))
 	}
 	if strings.EqualFold(filepath.Ext(f.Arg(0)), ".mks") {
 		if *compare {
@@ -93,6 +100,23 @@ func (a *cli) inspect(args []string) error {
 		gcode.Report
 		Timing z1.Timing `json:"z1"`
 	}{r, timing})
+}
+
+func (a *cli) inspectStudioLog(name string) error {
+	file, err := os.Open(name)
+	if err != nil {
+		return errors.New("cannot open the Studio log")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > z1.MaxLogBytes {
+		return errors.New("expected a local Studio log file up to 128 MiB")
+	}
+	report, err := z1.ReadLog(file)
+	if err != nil {
+		return err
+	}
+	return a.print("z1-log", report)
 }
 
 func setupRequest(base, method, path string, body any, out any) error {
