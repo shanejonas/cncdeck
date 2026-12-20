@@ -1,5 +1,5 @@
-// Package z1 compares the time in a Makera Studio export with the programmed
-// linear feed moves. It has no machine transport or control operations.
+// Package z1 checks timing in saved Makera Studio exports and logs.
+// It has no machine transport or control operations.
 package z1
 
 import (
@@ -36,8 +36,12 @@ func Compare(data []byte) (Timing, error) {
 	if err != nil {
 		return Timing{}, err
 	}
+	total, count, incomplete := linearSubtotal(report)
+	if math.IsInf(total, 1) {
+		return Timing{}, errors.New("linear time exceeds numeric range")
+	}
 	t := Timing{
-		StudioSeconds: seconds, Warnings: []string{},
+		StudioSeconds: seconds, LinearSeconds: total, LinearMoves: count, Warnings: []string{},
 		Notes: []string{
 			"Separate timing pass assumes G54 and G17 and resumes after tool changes.",
 			"Excludes rapids, arcs, unknown positions, acceleration and tool changes.",
@@ -46,7 +50,17 @@ func Compare(data []byte) (Timing, error) {
 	if len(report.Units) != 1 || report.Units[0] != "mm" {
 		t.Warnings = append(t.Warnings, "Program units do not confirm the metric header.")
 	}
-	incomplete := report.MovesTruncated || len(report.Moves) != report.MotionBlocks
+	if incomplete || count == 0 {
+		t.Warnings = append(t.Warnings, "Some moves could not be timed. Use this subtotal only to check for missing time.")
+	}
+	if total > seconds {
+		t.Warnings = append(t.Warnings, "Linear moves alone exceed the saved time. Review toolpaths before quoting.")
+	}
+	return t, nil
+}
+
+func linearSubtotal(report gcode.Report) (seconds float64, count int, incomplete bool) {
+	incomplete = report.MovesTruncated || len(report.Moves) != report.MotionBlocks
 	for _, m := range report.Moves {
 		if m.Motion == "G0" {
 			continue
@@ -56,19 +70,10 @@ func Compare(data []byte) (Timing, error) {
 			incomplete = true
 			continue
 		}
-		t.LinearMoves++
-		t.LinearSeconds += duration
+		count++
+		seconds += duration
 	}
-	if math.IsInf(t.LinearSeconds, 1) {
-		return Timing{}, errors.New("linear time exceeds numeric range")
-	}
-	if incomplete || t.LinearMoves == 0 {
-		t.Warnings = append(t.Warnings, "Some moves could not be timed. Use this subtotal only to check for missing time.")
-	}
-	if t.LinearSeconds > t.StudioSeconds {
-		t.Warnings = append(t.Warnings, "Linear moves alone exceed the saved time. Review toolpaths before quoting.")
-	}
-	return t, nil
+	return seconds, count, incomplete
 }
 
 func linearTime(m gcode.Move) (float64, bool) {
@@ -105,20 +110,26 @@ func savedTime(data []byte) (float64, error) {
 			break
 		}
 		kind, rest, _ := strings.Cut(record, "|")
-		field, wanted := fields[kind]
-		if !wanted {
-			continue
+		if err := saveField(values, kind, fields[kind], rest); err != nil {
+			return 0, err
 		}
-		value, valid := headerField(rest, field)
-		if !valid || values[kind] != "" {
-			return 0, fmt.Errorf("invalid or duplicate Studio %s field", kind)
-		}
-		values[kind] = value
 	}
 	if err := scanner.Err(); err != nil {
 		return 0, fmt.Errorf("read Studio header: %w", err)
 	}
 	return 0, errors.New("incomplete Studio export header")
+}
+
+func saveField(values map[string]string, kind, name, fields string) error {
+	if name == "" {
+		return nil
+	}
+	value, valid := headerField(fields, name)
+	if !valid || values[kind] != "" {
+		return fmt.Errorf("invalid or duplicate Studio %s field", kind)
+	}
+	values[kind] = value
+	return nil
 }
 
 func headerField(fields, name string) (string, bool) {
