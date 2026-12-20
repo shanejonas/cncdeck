@@ -1006,11 +1006,16 @@ func TestSimulatorProbeFaultModesAndFixtures(t *testing.T) {
 		if resp := ct.command("G38.2 Z-15 F60"); !strings.Contains(resp, "-18.000:1]") {
 			t.Fatalf("expected Box Top hit, got %q", resp)
 		}
-		if resp := ct.command("G38.2 A-5 F60"); !strings.Contains(strings.ToLower(resp), "error") {
-			t.Fatalf("expected invalid probe axis error, got %q", resp)
+		for _, cmd := range []string{"G38.2 A-5 F60", "G38.2 X0 F60", "G38.3 ZNaN F60", "G38.2 Y+Inf F60"} {
+			resp := ct.command(cmd)
+			if !strings.HasPrefix(resp, "error: invalid probe") || strings.Contains(resp, "ok") {
+				t.Fatalf("expected only an error for %q, got %q", cmd, resp)
+			}
 		}
-		if resp := ct.command("G38.2 X0 F60"); !strings.Contains(strings.ToLower(resp), "error") {
-			t.Fatalf("expected invalid probe zero travel error, got %q", resp)
+		// An extra ok sent separately would be read as the reply to this probe.
+		sTgt.SetPosition([3]float64{-110, -110, -10})
+		if resp := ct.command("G38.2 Z-15 F60"); !strings.Contains(resp, "-18.000:1]") {
+			t.Fatalf("expected a fresh probe result after errors, got %q", resp)
 		}
 	})
 }

@@ -3,7 +3,6 @@ package simulator
 import (
 	"fmt"
 	"math"
-	"strings"
 )
 
 // ProbeTargets defines geometric surfaces in machine coordinates for G38.2 and
@@ -43,19 +42,7 @@ type ProbePocket struct {
 	TopZ float64
 }
 
-func (p *peer) targetProbe(cmd string, targets ProbeTargets) {
-	var code string
-	var axis byte
-	var travel float64
-	if _, err := fmt.Sscanf(cmd, "%s %c%f", &code, &axis, &travel); err != nil || travel == 0 {
-		p.text("error: invalid probe command\n")
-		return
-	}
-	i := strings.IndexByte("XYZ", axis)
-	if i < 0 {
-		p.text("error: invalid probe axis\n")
-		return
-	}
+func (p *peer) targetProbe(i int, travel float64, targets ProbeTargets) {
 	p.s.mu.Lock()
 	start := p.s.position
 	end := start
@@ -138,20 +125,7 @@ func (p *peer) targetProbe(cmd string, targets ProbeTargets) {
 // workpieceProbe evaluates G38.2/G38.3 probing against a VirtualWorkpiece with
 // skewed rectangular stock, saw-cut slope + ripple, vise step Z, and multiple
 // bores and pockets.
-func (p *peer) workpieceProbe(cmd string, wp VirtualWorkpiece) {
-	var code string
-	var axis byte
-	var travel float64
-	if _, err := fmt.Sscanf(cmd, "%s %c%f", &code, &axis, &travel); err != nil || travel == 0 {
-		p.text("error: invalid probe command\n")
-		return
-	}
-	i := strings.IndexByte("XYZ", axis)
-	if i < 0 {
-		p.text("error: invalid probe axis\n")
-		return
-	}
-
+func (p *peer) workpieceProbe(i int, travel float64, wp VirtualWorkpiece) {
 	p.s.mu.Lock()
 	start := p.s.position
 	end := start

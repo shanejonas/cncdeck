@@ -2,7 +2,6 @@ package simulator
 
 import (
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -12,17 +11,7 @@ type StockFixture struct {
 	Top      float64
 }
 
-func (p *peer) stockProbe(cmd string, stock StockFixture) {
-	var code string
-	var axis byte
-	var travel float64
-	if _, err := fmt.Sscanf(cmd, "%s %c%f", &code, &axis, &travel); err != nil {
-		return
-	}
-	i := strings.IndexByte("XYZ", axis)
-	if i < 0 {
-		return
-	}
+func (p *peer) stockProbe(i int, travel float64, stock StockFixture) {
 	p.s.mu.Lock()
 	start := p.s.position
 	end := start

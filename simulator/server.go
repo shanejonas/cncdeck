@@ -1477,6 +1477,19 @@ func (p *peer) probe(cmd string) {
 		case "no-contact":
 			p.text("[PRB:0,0,5:0]\n")
 		default:
+			// Reject bad moves here so an error cannot also reach the final ok.
+			var code string
+			var axis byte
+			var travel float64
+			if _, err := fmt.Sscanf(cmd, "%s %c%f", &code, &axis, &travel); err != nil || travel == 0 || math.IsNaN(travel) || math.IsInf(travel, 0) {
+				p.text("error: invalid probe command\n")
+				return
+			}
+			i := strings.IndexByte("XYZ", axis)
+			if i < 0 {
+				p.text("error: invalid probe axis\n")
+				return
+			}
 			if f.ProbeTargets != nil {
 				targets := *f.ProbeTargets
 				if targets.Box == nil && dynBox != nil {
@@ -1484,32 +1497,29 @@ func (p *peer) probe(cmd string) {
 					targets.Box = &cp
 					targets.SurfaceZ = nil
 				}
-				p.targetProbe(cmd, targets)
+				p.targetProbe(i, travel, targets)
 				break
 			}
 			if wp != nil {
-				p.workpieceProbe(cmd, *wp)
+				p.workpieceProbe(i, travel, *wp)
 				break
 			}
 			if f.StockFixture != nil {
-				p.stockProbe(cmd, *f.StockFixture)
+				p.stockProbe(i, travel, *f.StockFixture)
 				break
 			}
 			if f.JawFixture != nil {
-				p.fixtureProbe(cmd, *f.JawFixture, f.Probe == "blocked-descent")
+				p.fixtureProbe(i, travel, *f.JawFixture, f.Probe == "blocked-descent" && code == "G38.3")
 				break
 			}
 			if f.JawStart == nil {
 				p.text("[PRB:0,0,5:1]\n")
 				break
 			}
-			var axis byte
-			var travel float64
-			if _, err := fmt.Sscanf(cmd, "G38.2 %c%f", &axis, &travel); err != nil || (axis != 'X' && axis != 'Y') {
+			if code != "G38.2" || i == 2 {
 				p.text("error: unsupported simulated jaw search\n")
 				return
 			}
-			a := strings.IndexByte("XY", axis)
 			p.s.mu.Lock()
 			pos := p.s.position
 			sign := 1.0
@@ -1517,7 +1527,7 @@ func (p *peer) probe(cmd string) {
 				sign = -1
 			}
 			// A flat face with 0.001 mm normal deviation per mm along its length.
-			pos[a] = f.JawStart[a] + sign + 0.001*(pos[1-a]-f.JawStart[1-a])
+			pos[i] = f.JawStart[i] + sign + 0.001*(pos[1-i]-f.JawStart[1-i])
 			p.s.position = pos
 			p.s.mu.Unlock()
 			p.text(fmt.Sprintf("[PRB:%.3f,%.3f,%.3f:1]\n", pos[0], pos[1], pos[2]))
@@ -1526,17 +1536,7 @@ func (p *peer) probe(cmd string) {
 	}()
 }
 
-func (p *peer) fixtureProbe(cmd string, j JawFixture, blocked bool) {
-	var code string
-	var axis byte
-	var travel float64
-	if _, err := fmt.Sscanf(cmd, "%s %c%f", &code, &axis, &travel); err != nil {
-		return
-	}
-	i := strings.IndexByte("XYZ", axis)
-	if i < 0 {
-		return
-	}
+func (p *peer) fixtureProbe(i int, travel float64, j JawFixture, blocked bool) {
 	p.s.mu.Lock()
 	start := p.s.position
 	end := start
@@ -1547,7 +1547,7 @@ func (p *peer) fixtureProbe(cmd string, j JawFixture, blocked bool) {
 		at = j.TopZ
 		hit = true
 	}
-	if i == 2 && blocked && code == "G38.3" {
+	if i == 2 && blocked {
 		at = start[2] + travel/2
 		hit = true
 	}
